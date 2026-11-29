@@ -129,6 +129,12 @@ const mexcMessage = (e: MexcPrivateError) => e.message.replace(/^[^:]*:\s*/, '')
 export class UncertainSubmissionError extends Error {
   /** Sanitized request/response of the attempt, when the venue reports it (evidence only). */
   diagnostics?: import('../paper/simulator').VenueDiagnostics;
+  /**
+   * True when the venue confirmed it holds the order (accepted, or found by client ID) and only its
+   * final outcome is not visible yet. The transmission is not in doubt, so the Live guard does not
+   * halt the account; the intent stays unresolved and is reconciled by client order ID.
+   */
+  accepted = false;
   constructor(readonly clientOrderId: string, cause: string) {
     super(`Submission ${clientOrderId} is uncertain (${cause}); it must be reconciled by client order ID before any retry.`);
     this.name = 'UncertainSubmissionError';

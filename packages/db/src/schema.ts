@@ -1280,6 +1280,21 @@ export const exchangeConnections = pgTable(
     entriesHalted: boolean('entries_halted').notNull().default(false),
     haltReason: text('halt_reason'),
     haltedAt: timestamp('halted_at', { withTimezone: true }),
+    /** Who halted: OPERATOR (admin), INVESTOR, or SYSTEM (Live guard / sync). Null when not halted. */
+    haltOrigin: text('halt_origin'),
+    /** The order (client order ID) or drift that caused a SYSTEM halt. */
+    haltRef: text('halt_ref'),
+    /**
+     * AUTO: a temporary automatic block that the worker lifts once a reconciliation confirms recovery
+     * (order resolved, positions protected, no drift, a successful sync after the halt). MANUAL: an
+     * intentional or unresolved halt that only an administrator resumes.
+     */
+    haltRecovery: text('halt_recovery'),
+    /** Latest recovery evaluation: what is still unresolved, or why the halt stays manual. */
+    haltRecoveryNote: text('halt_recovery_note'),
+    haltCheckedAt: timestamp('halt_checked_at', { withTimezone: true }),
+    /** The most recent ended halt: { origin, reason, ref, haltedAt, resumedAt, resumedBy: AUTO|OPERATOR, note }. */
+    lastHalt: jsonb('last_halt').notNull().default({}),
     lastSyncAt: timestamp('last_sync_at', { withTimezone: true }),
     lastSyncError: text('last_sync_error'),
     /** Last sync that completed every MEXC query (lastSyncAt also moves on a failed attempt). */
@@ -1328,6 +1343,8 @@ export const exchangeConnections = pgTable(
       'exchange_connections_limits_valid',
       sql`(${t.approvedAt} IS NULL) OR (${t.maxOrderContracts} > 0 AND ${t.maxOrderNotionalUsdt} > 0 AND ${t.maxExposureUsdt} >= ${t.maxOrderNotionalUsdt} AND ${t.maxLeverage} BETWEEN 1 AND 125)`
     ),
+    check('exchange_connections_halt_origin_valid', sql`${t.haltOrigin} IS NULL OR ${t.haltOrigin} IN ('OPERATOR', 'INVESTOR', 'SYSTEM')`),
+    check('exchange_connections_halt_recovery_valid', sql`${t.haltRecovery} IS NULL OR ${t.haltRecovery} IN ('AUTO', 'MANUAL')`),
     check('exchange_connections_activation_needs_approval', sql`${t.liveEnabled} = false OR (${t.approvedAt} IS NOT NULL AND ${t.status} = 'VERIFIED')`)
   ]
 );

@@ -1,4 +1,5 @@
 import { connectionDto, getDb, haltConnectionEntries, schema } from '@trendpilot/db';
+import type { ExchangeId } from '@trendpilot/domain';
 import { DomainError, ErrorCode } from '@trendpilot/domain';
 import { eq } from 'drizzle-orm';
 import { json, readJson, route } from '@/server/http';
@@ -13,7 +14,7 @@ export const POST = route<{ id: string }>(async (req, { correlationId, params })
   const b = (await readJson(req).catch(() => ({}))) as Record<string, unknown>;
   const [c] = await db.select().from(schema.exchangeConnections).where(eq(schema.exchangeConnections.id, params.id));
   if (!c) throw new DomainError(404, ErrorCode.NOT_FOUND, 'Exchange connection not found.');
-  await haltConnectionEntries(db, c.ownerId, `OPERATOR ${String(b.reason || 'halt').slice(0, 150)}`, user.id, correlationId, c.exchange === 'BITUNIX' ? 'BITUNIX' : 'MEXC');
+  await haltConnectionEntries(db, c.ownerId, `OPERATOR ${String(b.reason || 'halt').slice(0, 150)}`, user.id, correlationId, c.exchange as ExchangeId); // the connection's own exchange only (a Lighter halt never lands on MEXC)
   const [u] = await db.select().from(schema.exchangeConnections).where(eq(schema.exchangeConnections.id, params.id));
   return json(correlationId, { connection: connectionDto(u!) });
 });

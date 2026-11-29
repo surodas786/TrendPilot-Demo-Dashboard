@@ -67,6 +67,27 @@ describe('trading window (CFG-04)', () => {
     expect(close.failed).not.toContain('OUTSIDE_TRADING_WINDOW');
   });
 
+  it('controlled time advancement across Dhaka midnight (18:00 UTC) and UTC midnight (06:00 Dhaka): no daily gap', () => {
+    // Every minute for 48 h from Monday 12:00 Dhaka, all weekdays selected.
+    const start = dhaka(MON, '12:00').getTime();
+    const minutes = Array.from({ length: 48 * 60 }, (_, i) => new Date(start + i * 60_000));
+    const local = (at: Date) => at.toLocaleTimeString('en-GB', { timeZone: DHAKA, hour: '2-digit', minute: '2-digit', hour12: false });
+    // All day: never blocked, at either midnight or anywhere else.
+    expect(minutes.filter((at) => !entryGate(ALL_WEEKDAYS, null, at, DHAKA).ok)).toEqual([]);
+    // Overnight 22:00–02:00: open exactly on [22:00, 02:00) Dhaka, every night, including over midnight.
+    const overnight = { start: '22:00', end: '02:00' };
+    for (const at of minutes) {
+      const t = local(at);
+      expect([entryGate(ALL_WEEKDAYS, overnight, at, DHAKA).ok, t]).toEqual([t >= '22:00' || t < '02:00', t]);
+    }
+    // A window ending at midnight (18:00–00:00) closes at 00:00 and reopens at 18:00, every day.
+    const evening = { start: '18:00', end: '00:00' };
+    for (const at of minutes) {
+      const t = local(at);
+      expect([entryGate(ALL_WEEKDAYS, evening, at, DHAKA).ok, t]).toEqual([t >= '18:00', t]);
+    }
+  });
+
   it('summaries', () => {
     expect(tradingWindowSummary(null)).toBe('All day');
     expect(tradingWindowSummary({ start: '09:00', end: '17:00' })).toBe('09:00–17:00');

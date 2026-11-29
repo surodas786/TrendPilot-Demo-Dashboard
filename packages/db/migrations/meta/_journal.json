@@ -267,6 +267,13 @@
       "when": 1795718400000,
       "tag": "0037_m27_exit_plan_per_side_admin",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1795804800000,
+      "tag": "0038_m28_connection_halt_origin",
+      "breakpoints": true
     }
   ]
 }

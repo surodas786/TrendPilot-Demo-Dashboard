@@ -9,6 +9,7 @@ import { request } from '@/lib/api';
 import { Button } from '../ui/Button';
 import { StatusPill } from '../ui/StatusPill';
 import { TextField } from '../ui/TextField';
+import { HaltDiagnosis, type HaltView, type LastHaltView } from '../live/HaltDiagnosis';
 
 type Cap = { state: 'VERIFIED' | 'PILOT_ACCEPTED' | 'PENDING'; evidence: string; by: string; at: string };
 type Limits = { maxOrderContracts: string; maxOrderNotionalUsdt: string; maxLeverage: number; maxExposureUsdt: string };
@@ -39,6 +40,8 @@ export interface LiveAdminData {
     liveEnabled: boolean;
     entriesHalted: boolean;
     haltReason: string | null;
+    halt?: HaltView | null;
+    lastHalt?: LastHaltView | null;
     lastSyncAt: string | null;
     lastSyncError: string | null;
     drift: { kind: string; symbol: string; detail: string }[];
@@ -246,6 +249,7 @@ export function LiveAdmin({ initial }: { initial: LiveAdminData }) {
                       </>
                     )}
                   </div>
+                  <HaltDiagnosis halt={x.halt} reason={x.haltReason} lastHalt={x.lastHalt} testId="admin-halt-diagnosis" />
                   {x.drift.length > 0 && (
                     <ul className="mt-2 list-disc pl-5 text-xs text-loss">
                       {x.drift.map((dr, i) => (

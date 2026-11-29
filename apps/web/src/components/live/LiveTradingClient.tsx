@@ -10,6 +10,7 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusPill } from '../ui/StatusPill';
 import { connectionStatusLabel, positionModeLabel } from './connectionLabels';
 import { TextField } from '../ui/TextField';
+import { HaltDiagnosis, type HaltView, type LastHaltView } from './HaltDiagnosis';
 
 export interface LiveStatus {
   platform: { transportEnabled: boolean; liveEnabled: boolean; entriesHalted: boolean; haltReason: string | null };
@@ -26,6 +27,8 @@ export interface LiveStatus {
     liveEnabled: boolean;
     entriesHalted: boolean;
     haltReason: string | null;
+    halt?: HaltView | null;
+    lastHalt?: LastHaltView | null;
     lastSyncAt: string | null;
     lastSyncError: string | null;
     lastSyncOkAt: string | null;
@@ -150,7 +153,7 @@ export function LiveTradingClient({ initial }: { initial: LiveStatus }) {
             </div>
           ))}
         </div>
-        {c?.haltReason && c.entriesHalted && <p className="mt-2 text-xs text-warn">Halt reason: {c.haltReason}. An administrator resumes entries after review.</p>}
+        {c && <HaltDiagnosis halt={c.halt} reason={c.haltReason} lastHalt={c.lastHalt} testId="live-halt-diagnosis" />}
         <p className="mt-3 text-xs text-subtle">Turning Live off or halting stops new Live entries only. Your stop losses, take profit, trailing take profit, close-on-signal and manual closes keep working on open Live positions.</p>
         {c && (
           <div className="mt-4 flex flex-wrap gap-2">

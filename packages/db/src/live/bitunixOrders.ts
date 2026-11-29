@@ -218,6 +218,9 @@ export function checkTradingSettings(s: TradingSetting | null, side: 'LONG' | 'S
   return null;
 }
 
+/** Confirmation polling per read (order final, fills listed, leg listed, TP/SL listed). */
+export const BITUNIX_CONFIRM_DEFAULT = { attempts: 8, delayMs: 500 } as const;
+
 const FINAL = new Set(['FILLED', 'CANCELED', 'CANCELLED', 'PART_FILLED_CANCELED', 'EXPIRED']);
 
 /* ───────────────────────── Venue ───────────────────────── */
@@ -234,7 +237,10 @@ const bitunixMessage = (e: BitunixPrivateError) => e.message.replace(/^[^:]*:\s*
 
 export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconcileGraceMs: number } {
   const sleep = o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  const confirm = o.confirm ?? { attempts: 5, delayMs: 400 };
+  // Bitunix's REST reads lag its order acceptance: production (20–27 Nov 2026) showed accepted
+  // market orders reported final, and their new leg listed, only 2–5 s after acceptance. 8 × 500 ms
+  // per read covers that while staying well inside the 30 s job lease.
+  const confirm = o.confirm ?? BITUNIX_CONFIRM_DEFAULT;
   const verified = (c: BitunixCapabilityId) => livePilotVerified(c, o.capabilities);
   const r = o.requester;
 
@@ -285,6 +291,16 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
 
   const legs = async (symbol: string): Promise<BitunixPosition[]> => (await readPendingPositions(r, { symbol })).items.filter((p) => p.symbol === symbol && D(p.qty).gt(0));
 
+  /** Polls until `pick` finds the leg: the position list can lag a fill or a TP/SL by seconds. */
+  const legWhen = async (symbol: string, pick: (ps: BitunixPosition[]) => BitunixPosition | undefined): Promise<BitunixPosition | undefined> => {
+    for (let i = 0; i < confirm.attempts; i++) {
+      const found = pick(await legs(symbol));
+      if (found) return found;
+      if (i < confirm.attempts - 1) await sleep(confirm.delayMs);
+    }
+    return undefined;
+  };
+
   /** Hedge mode, read from Bitunix now. */
   const hedgeOrRefusal = async (): Promise<string | null> => {
     const m = parseBitunixPositionMode(await r.get('/api/v1/futures/account/position_mode')).mode;
@@ -328,8 +344,12 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
   const openResult = async (symbol: string, ord: BitunixOrder, clientId: string, side: 'LONG' | 'SHORT', stop: { price: string; basis: string }): Promise<SimResult> => {
     if (!ord.tradeQty || D(ord.tradeQty).isZero()) return { status: 'REJECTED', orderId: ord.orderId, clientOrderId: clientId, reason: `BITUNIX_ORDER_${ord.status}` };
     const fill = await fillOf(ord);
-    const leg = (await legs(symbol)).filter((p) => p.side === side);
-    const pos = leg.length === 1 ? leg[0] : undefined;
+    // Hedge mode holds one leg per side: wait for it to be listed rather than recording no positionRef
+    // (without it the protection check cannot tie the stop to the leg — 26 Nov 2026 PROTECTION_FAILURE).
+    const pos = await legWhen(symbol, (ps) => {
+      const leg = ps.filter((p) => p.side === side);
+      return leg.length === 1 ? leg[0] : undefined;
+    });
     return { status: 'FILLED', orderId: ord.orderId, clientOrderId: clientId, fill, positionRef: pos?.positionId ?? null, stop: await attachedStop(symbol, pos?.positionId ?? null, side, stop, pos?.qty ?? null) };
   };
 
@@ -383,6 +403,9 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       const ord = await untilFinal(req.clientOrderId);
       if (!ord) {
         const u = new UncertainSubmissionError(req.clientOrderId, 'order not final after confirmation polling');
+        // Bitunix accepted this order (or already held it): its outcome is pending, not its
+        // transmission. Reconciliation by clientId settles it; it is no reason to halt the account.
+        u.accepted = true;
         if (diagnostics) u.diagnostics = diagnostics;
         throw u;
       }
@@ -411,7 +434,8 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       const c = await o.contractFor(instrumentId);
       const s: BitunixTpsl | undefined = (await readPendingTpsl(r)).items.find((t) => t.id === stopIdOf(stopOrderId));
       if (!s || s.slPrice === null) return null; // gone, or a take-profit only: not protection
-      const leg = s.positionId ? (await legs(c.symbol)).find((p) => p.positionId === s.positionId) : undefined;
+      // The TP/SL is there: give the position list time to show its leg before calling it unprotected.
+      const leg = s.positionId ? await legWhen(c.symbol, (ps) => ps.find((p) => p.positionId === s.positionId)) : undefined;
       if (!leg) return null;
       // A position TP/SL without a quantity covers the whole leg; Bitunix closes it with a market order.
       return { status: 'ACTIVE', side: leg.side === 'LONG' ? 'SHORT' : 'LONG', contracts: s.slQty ?? leg.qty, triggerPrice: s.slPrice, basis: basisOf(s.slStopType), reduceOnly: true };

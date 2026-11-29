@@ -9,6 +9,7 @@ import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusPill } from '../ui/StatusPill';
 import { TextField } from '../ui/TextField';
+import { HaltDiagnosis, type HaltView, type LastHaltView } from './HaltDiagnosis';
 
 export interface LighterConnectionView {
   id: string;
@@ -20,6 +21,8 @@ export interface LighterConnectionView {
   venue: { environment: string; accountIndex: number; apiKeyIndex: number } | null;
   entriesHalted?: boolean;
   haltReason?: string | null;
+  halt?: HaltView | null;
+  lastHalt?: LastHaltView | null;
 }
 
 export interface LighterAccountView {
@@ -100,6 +103,7 @@ export function LighterConnectionCard({ initial, account: initialAccount, trade 
           </Row>
           <Row label="Account">{c.venue ? `${c.venue.environment === 'MAINNET' ? 'Mainnet' : c.venue.environment} · account ${c.venue.accountIndex}` : c.accountRef}</Row>
           <Row label="API key index">{c.venue?.apiKeyIndex ?? '—'}</Row>
+          <HaltDiagnosis halt={c.halt} reason={c.haltReason} lastHalt={c.lastHalt} testId="lighter-halt-diagnosis" />
           <Row label="Key registered on Lighter">{v.apiKey ? (v.apiKey.registered ? 'Yes' : 'No') : '—'}</Row>
           <Row label="Saved key is that key">{v.apiKey?.keyMatch === 'MATCH' ? 'Proven' : v.apiKey?.keyMatch === 'MISMATCH' ? 'No — wrong key' : 'Not proven yet'}</Row>
           <Row label="Balance (USDC)">

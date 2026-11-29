@@ -32,7 +32,8 @@
     "lighter-readiness": "tsx src/cli/lighter-readiness.ts",
     "route-readiness": "tsx src/cli/route-readiness.ts",
     "close-incident-trace": "tsx src/cli/close-incident-trace.ts",
-    "exit-halt": "tsx src/cli/exit-halt.ts"
+    "exit-halt": "tsx src/cli/exit-halt.ts",
+    "halt-incidents": "tsx src/cli/halt-incidents.ts"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.0.2",
