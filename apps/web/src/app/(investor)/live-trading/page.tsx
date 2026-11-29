@@ -2,6 +2,7 @@ import { PageContainer } from '@/components/layout/PageContainer';
 import { BitunixConnectionCard } from '@/components/live/BitunixConnectionCard';
 import { LighterConnectionCard } from '@/components/live/LighterConnectionCard';
 import { LiveTradingClient } from '@/components/live/LiveTradingClient';
+import { MakerExecutionsCard } from '@/components/live/MakerExecutionsCard';
 import { liveStatusFor } from '@/server/live';
 import { requirePageRole } from '@/server/pageSession';
 
@@ -23,6 +24,9 @@ export default async function LiveTradingPage() {
       </div>
       <div className="mt-4">
         <LighterConnectionCard initial={status.lighter} account={status.lighterAccount} trade={status.lighterTrade} />
+      </div>
+      <div className="mt-4">
+        <MakerExecutionsCard />
       </div>
     </PageContainer>
   );

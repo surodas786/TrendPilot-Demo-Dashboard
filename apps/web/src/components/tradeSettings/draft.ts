@@ -72,6 +72,34 @@ export interface Draft extends ExitDraft {
   allowAdds: boolean;
   maxAdds: string;
   risk: Record<keyof RiskSettings, string>;
+  /** Order execution (maker execution, Bitunix Live only). Strings mirror the inputs. */
+  execEntryMode: 'MARKET' | 'MAKER_FIRST';
+  execWaitSeconds: string;
+  execDeviationPct: string;
+  execRepricing: boolean;
+  execRepriceSeconds: string;
+  execRepriceAttempts: string;
+  execTpMode: 'MARKET' | 'MAKER_LIMIT';
+}
+
+const EXEC_MARKET_DRAFT = { execEntryMode: 'MARKET', execWaitSeconds: '', execDeviationPct: '', execRepricing: false, execRepriceSeconds: '', execRepriceAttempts: '', execTpMode: 'MARKET' } as const;
+
+/** Whole seconds / attempts as typed ('' = not entered; anything else is sent for the validator to report). */
+const intOrNull = (v: string): number | null => (v.trim() === '' ? null : Number(v.trim()));
+
+/** The execution part of the payload: null (market, the behaviour before maker execution) or the settings. */
+export function executionPayload(d: Draft) {
+  if (d.execEntryMode === 'MARKET' && d.execTpMode === 'MARKET') return null;
+  const maker = d.execEntryMode === 'MAKER_FIRST';
+  return {
+    entry: {
+      mode: d.execEntryMode,
+      makerWaitSeconds: maker ? intOrNull(d.execWaitSeconds) : null,
+      maxAdverseDeviationPct: maker && d.execDeviationPct.trim() !== '' ? d.execDeviationPct.trim() : null,
+      repricing: { enabled: maker && d.execRepricing, intervalSeconds: maker && d.execRepricing ? intOrNull(d.execRepriceSeconds) : null, maxAttempts: maker && d.execRepricing ? intOrNull(d.execRepriceAttempts) : null }
+    },
+    takeProfit: { mode: d.execTpMode }
+  };
 }
 
 export const RISK_FIELDS: { key: keyof RiskSettings; label: string; unit: string; integer?: boolean }[] = [
@@ -157,7 +185,8 @@ export function newDraft(i: InstrumentDto | undefined, v: StrategyVersionDto | u
     windowEnd: '',
     allowAdds: false,
     maxAdds: '1',
-    risk: emptyRisk()
+    risk: emptyRisk(),
+    ...EXEC_MARKET_DRAFT
   };
 }
 
@@ -235,7 +264,18 @@ export function draftFromBlock(b: OrderBlockDto): Draft {
     windowEnd: b.tradingWindow?.end ?? '',
     allowAdds: b.allowAdds,
     maxAdds: b.maxAdds === null ? '1' : String(b.maxAdds),
-    risk: Object.fromEntries(RISK_FIELDS.map((f) => [f.key, b.risk[f.key] === null ? '' : String(b.risk[f.key])])) as Draft['risk']
+    risk: Object.fromEntries(RISK_FIELDS.map((f) => [f.key, b.risk[f.key] === null ? '' : String(b.risk[f.key])])) as Draft['risk'],
+    ...(b.execution
+      ? {
+          execEntryMode: b.execution.entry.mode,
+          execWaitSeconds: b.execution.entry.makerWaitSeconds === null ? '' : String(b.execution.entry.makerWaitSeconds),
+          execDeviationPct: b.execution.entry.maxAdverseDeviationPct ?? '',
+          execRepricing: b.execution.entry.repricing.enabled,
+          execRepriceSeconds: b.execution.entry.repricing.intervalSeconds === null ? '' : String(b.execution.entry.repricing.intervalSeconds),
+          execRepriceAttempts: b.execution.entry.repricing.maxAttempts === null ? '' : String(b.execution.entry.repricing.maxAttempts),
+          execTpMode: b.execution.takeProfit.mode
+        }
+      : EXEC_MARKET_DRAFT)
   };
 }
 
@@ -260,7 +300,8 @@ export function settingsPayload(d: Draft) {
         const v = d.risk[f.key].trim();
         return [f.key, v === '' ? null : f.integer ? Number(v) : v];
       })
-    ) as RiskSettings
+    ) as RiskSettings,
+    execution: executionPayload(d)
   };
 }
 

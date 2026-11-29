@@ -217,7 +217,11 @@ describe('Admin Live and Operations show Bitunix on its own', () => {
     expect(bx.capabilities).toEqual([
       { id: 'BITUNIX_OPEN_WITH_ATTACHED_STOP', state: 'PILOT_ACCEPTED' },
       { id: 'BITUNIX_HEDGE_CLOSE_BY_POSITION', state: 'PILOT_ACCEPTED' },
-      { id: 'BITUNIX_TPSL_RESIZE', state: 'PENDING' }
+      { id: 'BITUNIX_TPSL_RESIZE', state: 'PENDING' },
+      // Maker execution (opt-in feature): listed, never part of the market-order blocking below.
+      { id: 'BITUNIX_POST_ONLY_ENTRY', state: 'PENDING' },
+      { id: 'BITUNIX_ORDER_CANCEL', state: 'PENDING' },
+      { id: 'BITUNIX_LIMIT_TP_COEXISTENCE', state: 'PENDING' }
     ]);
     expect(d.control.capabilities.BITUNIX_OPEN_WITH_ATTACHED_STOP).toMatchObject({ state: 'PILOT_ACCEPTED', evidence: 'test: mocked exchange' });
     expect(bx.blocking.map((b) => b.reason)).toEqual(['CAPABILITY_PENDING']);

@@ -19,3 +19,4 @@ export * from './signals';
 export * from './strategy';
 export * from './weekdays';
 export * from './tradingWindow';
+export * from './makerExecution';

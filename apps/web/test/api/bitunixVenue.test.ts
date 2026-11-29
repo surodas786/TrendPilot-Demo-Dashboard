@@ -231,7 +231,8 @@ describe('order transport', () => {
     expect(await t.post('/api/v1/futures/trade/place_order', body)).toEqual({ orderId: '1', clientId: 'tp-1' });
     expect(sent[0]!.body).toBe(JSON.stringify(body)); // the exact bytes that were signed
     expect(sent[0]!.headers).toMatchObject({ 'api-key': creds.apiKey, timestamp: '1794820330397', 'Content-Type': 'application/json' });
-    for (const p of ['/api/v1/futures/trade/cancel_orders', '/api/v1/futures/account/change_leverage', '/api/v1/futures/account/change_position_mode', '/api/v1/futures/trade/flash_close_position', '/api/v1/futures/trade/close_all_position'])
+    // cancel_orders / batch_order are allowed for maker execution (own orders by client ID); cancel-all never.
+    for (const p of ['/api/v1/futures/trade/cancel_all_orders', '/api/v1/futures/trade/modify_order', '/api/v1/futures/account/change_leverage', '/api/v1/futures/account/change_position_mode', '/api/v1/futures/trade/flash_close_position', '/api/v1/futures/trade/close_all_position'])
       await expect(t.post(p, {})).rejects.toMatchObject({ kind: 'REFUSED' });
     expect(sent).toHaveLength(1);
     await expect(t.get('/api/v1/futures/account/change_margin_mode')).rejects.toBeInstanceOf(BitunixPrivateError);

@@ -1,4 +1,4 @@
-import { connectionFor, effectiveExitPlan, fixtureQuote, latestCommonExit, lighterLiveRefusalFor, getDb, getInstrument, latestQuote, getVersion, orderBlocksFor, partialCloseProtection, recordAudit, type BlockRemovalReason, type Executor, type InstrumentDto, type PartialCloseProtection, type PublicUser } from '@trendpilot/db';
+import { connectionFor, executionSaveIssue, listMakerEntries, makerSupportForInstrument, takeProfitLegsFor, effectiveExitPlan, fixtureQuote, latestCommonExit, lighterLiveRefusalFor, getDb, getInstrument, latestQuote, getVersion, orderBlocksFor, partialCloseProtection, recordAudit, type BlockRemovalReason, type Executor, type InstrumentDto, type PartialCloseProtection, type PublicUser } from '@trendpilot/db';
 import {
   assertModeAllowed,
   catalogIssues,
@@ -28,7 +28,8 @@ import {
   type Quote,
   type BlockMode,
   type ModeChangeBlocker,
-  type ExchangeId
+  type ExchangeId,
+  type ExecutionSettings
 } from '@trendpilot/domain';
 import { now } from './clock';
 import { validationError } from './http';
@@ -38,7 +39,7 @@ import { validationError } from './http';
  * every repository call is scoped through orderBlocksFor(…, owner.id).
  */
 
-async function catalogCheck(db: Executor, instrumentId: string, s: { strategyVersionId: string; leverage: number; direction: OrderBlockDto['direction'] }, mode?: BlockMode): Promise<Issue[]> {
+async function catalogCheck(db: Executor, instrumentId: string, s: { strategyVersionId: string; leverage: number; direction: OrderBlockDto['direction']; execution?: ExecutionSettings | null }, mode?: BlockMode): Promise<Issue[]> {
   const [instrument, version] = await Promise.all([getInstrument(db, instrumentId), getVersion(db, s.strategyVersionId)]);
   const issues: Issue[] = [];
   if (!instrument) issues.push({ path: 'instrumentId', message: 'Select a trading pair.' });
@@ -47,6 +48,11 @@ async function catalogCheck(db: Executor, instrumentId: string, s: { strategyVer
   if (instrument && mode === 'PAPER') {
     const reason = paperUnsupportedReason(instrument.exchange);
     if (reason) issues.push({ path: 'instrumentId', message: reason });
+  }
+  // Maker execution only where the exchange adapter implements it (Bitunix); never applied elsewhere.
+  if (instrument) {
+    const ex = executionSaveIssue(instrument.exchange, s.execution);
+    if (ex) issues.push(ex);
   }
   if (instrument && version) {
     // CFG-02: the version must be approved for this pair (contract mapping).
@@ -461,4 +467,24 @@ export async function removeBlocks(owner: PublicUser, ids: string[], correlation
     }
   }
   return { removed, kept };
+}
+
+/* ───────────────────────── Maker execution (read-only views) ───────────────────────── */
+
+/** Whether maker execution is available for a pair and mode for this investor, and why not. */
+export async function executionSupport(owner: PublicUser, instrumentId: string, mode: string) {
+  if (mode !== 'PAPER' && mode !== 'LIVE') throw new DomainError(422, ErrorCode.VALIDATION_FAILED, 'mode must be PAPER or LIVE');
+  return makerSupportForInstrument(getDb(), owner.id, instrumentId, mode);
+}
+
+/** The investor's maker-first entries (newest first) with their child orders. */
+export async function myMakerEntries(owner: PublicUser, limit = 20) {
+  return listMakerEntries(getDb(), owner.id, { limit });
+}
+
+/** Take-profit execution of one of the investor's positions (404 when not theirs). */
+export async function myTakeProfitLegs(owner: PublicUser, positionId: string) {
+  const r = await takeProfitLegsFor(getDb(), owner.id, positionId).catch(() => null);
+  if (!r) throw notFound();
+  return r;
 }

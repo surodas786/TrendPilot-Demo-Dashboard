@@ -184,7 +184,9 @@ export async function adminLiveData() {
     const accounts = connections.filter((c) => c.exchange === ex).map((c) => ({ email: c.owner.email, blockers: blockersById.get(c.id) ?? [] }));
     const blocking: { reason: string; text: string }[] = [...platform];
     // Only the capabilities the order path actually checks (MEXC read-only rows are evidence, not gates).
-    const gating = new Set<string>(ex === 'MEXC' ? ORDER_CAPABILITIES : ex === 'BITUNIX' ? BITUNIX_CAPABILITIES.map((c) => c.id) : [...LIGHTER_ACCOUNT_CAPABILITIES, 'LIGHTER_OPEN_WITH_LINKED_STOP', 'LIGHTER_REDUCE_ONLY_CLOSE']);
+    // Maker-execution capabilities gate only that opt-in feature (market orders do not need them).
+    const MAKER_ONLY = new Set<string>(['BITUNIX_POST_ONLY_ENTRY', 'BITUNIX_ORDER_CANCEL', 'BITUNIX_LIMIT_TP_COEXISTENCE']);
+    const gating = new Set<string>(ex === 'MEXC' ? ORDER_CAPABILITIES : ex === 'BITUNIX' ? BITUNIX_CAPABILITIES.map((c) => c.id).filter((id) => !MAKER_ONLY.has(id)) : [...LIGHTER_ACCOUNT_CAPABILITIES, 'LIGHTER_OPEN_WITH_LINKED_STOP', 'LIGHTER_REDUCE_ONLY_CLOSE']);
     const pending = capabilities.filter((x) => x.state === 'PENDING' && gating.has(x.id)).map((x) => x.id);
     if (pending.length)
       blocking.push({ reason: 'CAPABILITY_PENDING', text: `No operator record (VERIFIED or PILOT_ACCEPTED) for ${pending.join(', ')}: the ${exchangeLabel(ex)} adapter refuses ${pending.length === 1 ? 'that order type' : 'those order types'} (CAPABILITY_UNVERIFIED).` });

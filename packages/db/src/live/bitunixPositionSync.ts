@@ -2,7 +2,8 @@ import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { Decimal, type ExitReason } from '@trendpilot/domain';
 import type { Db } from '../client';
 import { recordExitFill } from '../paper/exits';
-import { exchangeAccountEvents, exchangePositions, fills, instruments, orderIntents, paperAccounts, positionExits, positions } from '../schema';
+import { exchangeAccountEvents, exchangePositions, fills, instruments, orderIntents, paperAccounts, positionExits, positions, venueOrders } from '../schema';
+import { bookTakeProfitTrades } from './takeProfitLimits';
 import { isTrendPilotClientId, readHistoryTrades, type BitunixTrade } from './bitunixAccount';
 import { bitunixVenue } from './bitunixOrders';
 import { BitunixPrivateError, type BitunixRequester } from './bitunixPrivate';
@@ -166,14 +167,27 @@ export async function linkBitunixPositions(db: Db, conn: ConnectionRow, r: Bitun
     const booked = new Set((await db.select({ id: positionExits.exchangeFillId }).from(positionExits).where(eq(positionExits.positionId, p.id))).map((f) => f.id));
     // A close realizes P&L (or is reduce-only); an opening/adding order does not. Bitunix's documented
     // sides cannot tell them apart in Hedge mode (close long and open long are both BUY).
-    const groups = groupByOrder(trades).filter((g) => !opening.has(`bitunix:${g.orderId}`) && (!g.realized.isZero() || g.reduceOnly));
+    // Maker take-profit legs of this position: booked per trade (`bitunix-trade:<tradeId>`, the keys
+    // the take-profit job uses) with their target, never as one external close per order.
+    const legs = await db.select().from(venueOrders).where(and(eq(venueOrders.positionId, p.id), eq(venueOrders.purpose, 'TP_LIMIT')));
+    const legOf = (g: { orderId: string; clientId: string | null }) => legs.find((l) => l.exchangeOrderId === g.orderId || (!!g.clientId && l.clientOrderId === g.clientId));
+    for (const g of groupByOrder(trades)) {
+      const leg = legOf(g);
+      if (!leg) continue;
+      const own = trades.filter((t) => t.orderId === g.orderId).map((t) => ({ tradeId: t.tradeId, orderId: t.orderId, qty: t.qty, price: t.price, fee: t.fee, roleType: t.roleType, realizedPnl: t.realizedPNL, filledAt: new Date(t.ctimeMs ?? now.getTime()) }));
+      const r = await bookTakeProfitTrades(db, p.id, { ...leg, exchangeOrderId: leg.exchangeOrderId ?? g.orderId }, own, venue, now);
+      for (let i = 0; i < r.booked; i++) base.booked.push({ fillId: `bitunix-trade:${g.orderId}`, contracts: '0', reason: 'TAKE_PROFIT' });
+    }
+    const [afterLegs] = await db.select().from(positions).where(eq(positions.id, p.id));
+    platformQty = D(afterLegs?.contracts ?? p.contracts);
+    const groups = groupByOrder(trades).filter((g) => !opening.has(`bitunix:${g.orderId}`) && !legOf(g) && (!g.realized.isZero() || g.reduceOnly));
     const stopEvents = await db
       .select({ at: exchangeAccountEvents.businessTime })
       .from(exchangeAccountEvents)
       .where(and(eq(exchangeAccountEvents.connectionId, conn.id), eq(exchangeAccountEvents.exchangePositionId, ref), inArray(exchangeAccountEvents.kind, ['TPSL_TRIGGERED', 'TPSL_EXECUTED'])));
     const liquidated = mirror.status === 'CLOSED' && (await db.select({ d: exchangeAccountEvents.detail }).from(exchangeAccountEvents).where(and(eq(exchangeAccountEvents.connectionId, conn.id), eq(exchangeAccountEvents.dedupKey, `close:${ref}`)))).some((e) => (e.d as { liquidated?: boolean }).liquidated);
 
-    let cur = p;
+    let cur = afterLegs ?? p;
     for (const g of groups) {
       const fillId = `bitunix:${g.orderId}`;
       if (booked.has(fillId)) continue;

@@ -1,4 +1,5 @@
 import { and, eq, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
 import type { Db, Executor } from './client';
 import { jobs } from './schema';
 
@@ -92,4 +93,22 @@ export async function failJob(db: Executor, job: JobRow, error: unknown, now: Da
     })
     .where(and(eq(jobs.id, job.id), eq(jobs.claimToken, job.claimToken!)));
   return dead ? 'DEAD' : 'RETRY';
+}
+
+/**
+ * One pending job per (kind, entity): moves an already pending job earlier, otherwise queues a new
+ * one (unique dedupe key per run). Used by the polling state machines (maker entry, take-profit
+ * limits); a private order push calls it to run the next check at once.
+ */
+export async function scheduleEntityJob(tx: Executor, kind: string, entityId: string, at: Date, payload: Record<string, unknown> = {}): Promise<void> {
+  const [pending] = await tx
+    .select({ id: jobs.id, runAfter: jobs.runAfter })
+    .from(jobs)
+    .where(and(eq(jobs.kind, kind), eq(jobs.status, 'PENDING'), sql`${jobs.payload}->>'entityId' = ${entityId}`))
+    .limit(1);
+  if (pending) {
+    if (pending.runAfter.getTime() > at.getTime()) await tx.update(jobs).set({ runAfter: at, updatedAt: sql`now()` }).where(eq(jobs.id, pending.id));
+    return;
+  }
+  await enqueueJob(tx, { kind, dedupeKey: `${kind}:${entityId}:${randomUUID()}`, payload: { ...payload, entityId }, runAfter: at });
 }

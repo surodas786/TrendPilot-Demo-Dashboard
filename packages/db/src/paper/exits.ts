@@ -31,6 +31,7 @@ import { resolveAccountVenue } from '../live/liveMode';
 import type { ExecutionVenue } from '../venue/types';
 import { AUTO_CLOSE_RETRY, classifyCloseRejection } from '../venue/closeRejection';
 import { listStopFills, triggerStops, type CloseResult, type VenueQuote } from './simulator';
+import { activeTakeProfitOrders, clearTakeProfitLegsForClose, scheduleTakeProfitSync, wantsLimitTakeProfit } from '../live/takeProfitLimits';
 
 /**
  * Paper exits (EXT-01 stop loss, EXT-02/03 fixed and split TP, EXT-04 trailing stop, EXT-05
@@ -367,6 +368,8 @@ export async function recordExitFill(
       .set({ trailingTargetStatus: 'CANCELLED' })
       .where(and(eq(positions.id, p.id), inArray(positions.trailingTargetStatus, ['PENDING', 'REQUESTED'])));
   }
+  // Maker take profit: resize / re-place the resting legs for the new quantity, or clean them up on close.
+  if (p.mode === 'LIVE' && wantsLimitTakeProfit(p)) await scheduleTakeProfitSync(tx, p.id, input.now);
   return { recorded: true, remaining: remaining.toFixed(), closed };
 }
 
@@ -500,6 +503,29 @@ export async function processPaperClose(db: Db, job: JobRow, now: Date, hooks: C
     const grace = (venue as { reconcileGraceMs?: number }).reconcileGraceMs ?? 0;
     const waited = now.getTime() - (intent.submittedAt?.getTime() ?? 0);
     if (!result && grace > 0 && waited < grace) throw new Error(`Close ${intent.clientOrderId} not visible at the venue yet (${Math.round(waited / 1000)} s); reconciling before any resubmission.`);
+  }
+  if (!result && pos.mode === 'LIVE' && venue.maker && D(intent.contracts).gte(pos.contracts) && (await activeTakeProfitOrders(db, pos.id)).length) {
+    // Maker take profit: an urgent close of the whole remainder first cancels the position's resting
+    // legs (confirmed, bounded) and books any fill that raced the cancel; the close then sends only
+    // what is still open (the venue caps it at the leg; a Hedge CLOSE cannot open the other side).
+    await clearTakeProfitLegsForClose(db, venue, pos.id, now);
+    const [after] = await db.select().from(positions).where(eq(positions.id, pos.id));
+    if (!after || after.status !== 'OPEN' || D(after.contracts).lte(0)) {
+      return db.transaction(async (tx) => {
+        const [cur] = await tx.select().from(orderIntents).where(eq(orderIntents.id, intent.id)).for('update');
+        if (cur?.state === 'SUBMITTING') {
+          await tx.update(orderIntents).set({ state: 'CANCELLED', stateReason: 'POSITION_ALREADY_FLAT: closed by take-profit fills before the market close', resolvedAt: now, updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+          await releaseTarget(tx, cur);
+          await scheduleReversal(tx, cur, now);
+        }
+        await completeJob(tx, job);
+        return { ...base, positionId: pos.id, state: 'CANCELLED', reason: 'POSITION_ALREADY_FLAT', reconciled };
+      });
+    }
+    if (D(after.contracts).lt(intent.contracts)) {
+      intent.contracts = after.contracts;
+      await db.update(orderIntents).set({ contracts: after.contracts, updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+    }
   }
   if (!result) {
     const q = await quoteFor(db, pos.instrumentId, now);
@@ -787,6 +813,9 @@ export async function evaluatePositionExits(tx: Executor, p: PositionRow, quote:
   const touch: TargetRow[] = [];
   for (const t of targets) {
     if (t.status === 'DONE' || t.status === 'CANCELLED' || D(t.plannedContracts).lte(0)) continue;
+    // A resting Post Only closing limit at the exchange holds this target (maker take profit): the
+    // software trigger must not close the same share again.
+    if (t.execution === 'EXCHANGE_LIMIT') continue;
     const rule = t.triggerRule as TargetTriggerRule;
     if (rule === 'TOUCH') {
       touch.push(t);

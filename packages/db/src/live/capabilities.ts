@@ -41,6 +41,9 @@ export type CapabilityId =
   | 'BITUNIX_OPEN_WITH_ATTACHED_STOP'
   | 'BITUNIX_HEDGE_CLOSE_BY_POSITION'
   | 'BITUNIX_TPSL_RESIZE'
+  | 'BITUNIX_POST_ONLY_ENTRY'
+  | 'BITUNIX_ORDER_CANCEL'
+  | 'BITUNIX_LIMIT_TP_COEXISTENCE'
   | LighterCapabilityId;
 
 export type LighterCapabilityId =
@@ -230,8 +233,55 @@ export const BITUNIX_CAPABILITIES: Capability[] = [
       'Whether modify keeps the same orderId and applies atomically (no unprotected gap)',
       'A TP/SL that also carries a take profit is not modified by TrendPilot (its TP part would change too)'
     ]
+  },
+  {
+    id: 'BITUNIX_POST_ONLY_ENTRY',
+    summary: 'Maker-first entry: POST /api/v1/futures/trade/place_order LIMIT + effect POST_ONLY at the touch of the Bitunix book (GET /api/v1/futures/market/depth), stop loss attached; fills by get_order_detail + history trades (roleType)',
+    docs: 'https://www.bitunix.com/api-docs/futures/trade/place_order.html',
+    documented: 'PARTIAL',
+    mock: 'VERIFIED',
+    readOnly: 'NOT_APPLICABLE',
+    livePilot: 'PENDING',
+    gaps: [
+      'No error code is documented for a Post Only order that would take liquidity: TrendPilot treats an accepted order that ends CANCELED with no fill (without a cancel request) or an API error mentioning post only as a Post Only rejection',
+      'Whether the attached slPrice creates a TP/SL for a PARTIAL fill of a resting limit, and whether a second (fallback) order adds a second TP/SL or extends the first: coverage is verified against the leg after every fill, never assumed',
+      'history trades roleType: the docs label both TAKER and MAKER as "maker"; the field value is used verbatim (MAKER / TAKER), anything else is UNKNOWN',
+      'Depth REST response carries no timestamp: freshness is the receipt time of a REST read made right before the decision'
+    ]
+  },
+  {
+    id: 'BITUNIX_ORDER_CANCEL',
+    summary: 'POST /api/v1/futures/trade/cancel_orders {symbol, orderList:[{clientId}]} for TrendPilot’s own resting orders only (never cancel_all_orders); outcome confirmed by get_order_detail',
+    docs: 'https://www.bitunix.com/api-docs/futures/trade/cancel_orders.html',
+    documented: 'PARTIAL',
+    mock: 'VERIFIED',
+    readOnly: 'NOT_APPLICABLE',
+    livePilot: 'PENDING',
+    gaps: [
+      '"Successful interface response is not necessarily equal to the success of the operation": every cancel is confirmed by the order status (or private push) before any replacement or market fallback',
+      'Maximum orders per cancel request is not documented (TrendPilot sends at most 5)',
+      'Whether a fill can arrive after the cancel acknowledgement (handled: the final filled quantity is read after the order is final)'
+    ]
+  },
+  {
+    id: 'BITUNIX_LIMIT_TP_COEXISTENCE',
+    summary: 'Resting Post Only CLOSE limits (BUY+CLOSE / SELL+CLOSE + positionId, batch_order ≤ 5) for fixed / split take-profit targets next to the leg’s stop-loss TP/SL, without blocking market closes',
+    docs: 'https://www.bitunix.com/api-docs/futures/trade/batch_order.html',
+    documented: 'NO',
+    mock: 'VERIFIED',
+    readOnly: 'NOT_APPLICABLE',
+    livePilot: 'PENDING',
+    gaps: [
+      'Not documented whether pending CLOSE limits reserve ("freeze") position quantity, and whether the position TP/SL or a market CLOSE is refused or shrunk while they rest',
+      'Not documented whether Bitunix cancels resting CLOSE limits when the position closes (TrendPilot cancels its own legs and never relies on it)',
+      'Limit TP stays unavailable until a supervised pilot shows the stop loss still triggers and closes the whole leg, and a market close succeeds, while every split leg rests'
+    ]
   }
 ];
+
+/** Capabilities a maker-execution feature needs on Bitunix (all must be live-pilot VERIFIED). */
+export const MAKER_ENTRY_CAPABILITIES: CapabilityId[] = ['BITUNIX_OPEN_WITH_ATTACHED_STOP', 'BITUNIX_POST_ONLY_ENTRY', 'BITUNIX_ORDER_CANCEL'];
+export const MAKER_TP_CAPABILITIES: CapabilityId[] = ['BITUNIX_HEDGE_CLOSE_BY_POSITION', 'BITUNIX_ORDER_CANCEL', 'BITUNIX_LIMIT_TP_COEXISTENCE'];
 
 const LIGHTER_DOC = 'https://docs.lighter.xyz';
 

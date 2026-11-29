@@ -39,6 +39,7 @@ import { TextField } from '../ui/TextField';
 import { MultipleEntriesSection } from './MultipleEntriesSection';
 import { PreviewPanel, type PreviewResult } from './PreviewPanel';
 import { RiskSection } from './RiskSection';
+import { ExecutionSection } from './ExecutionSection';
 import { ExitPlanEditor } from './ExitPlanEditor';
 import {
   BASIS_LABELS,
@@ -682,6 +683,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
         </Section>
 
         <MultipleEntriesSection draft={draft} errors={errors} showErrors={touched} onChange={update} />
+        <ExecutionSection draft={draft} errors={errors} showErrors={touched} onChange={update} exchange={instrument?.exchange ?? null} mode={mode} />
         <RiskSection draft={draft} errors={errors} showErrors={touched} onChange={update} currency={ccy} />
 
         <section className="space-y-3">

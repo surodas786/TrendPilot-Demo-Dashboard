@@ -4,6 +4,7 @@ import { DomainError, ErrorCode, type Issue } from './errors';
 import { ALLOWED_MODES } from './liveTransport';
 import { tradingWindowSchema, type TradingWindow } from './tradingWindow';
 import { canonicalWeekdays, WEEKDAYS, type Weekday } from './weekdays';
+import { EXECUTION_MARKET, executionSettingsSchema, type ExecutionSettings } from './makerExecution';
 
 /** CFG-03 order block schema. Requirement IDs: CFG-03, CFG-04, UI-03. */
 export const MODES = ['PAPER', 'LIVE'] as const;
@@ -217,7 +218,14 @@ const settingsBase = z.object({
   tradingWindow: tradingWindowSchema.nullable().optional(),
   allowAdds: z.boolean(),
   maxAdds: z.number().int().nullable(),
-  risk: riskSchema
+  risk: riskSchema,
+  /**
+   * Order execution (fee reduction): market (existing behaviour) or maker-first entry with a
+   * bounded market fallback, and market or resting Post Only limit take profit. Omitted or null =
+   * market for both (existing blocks are never migrated). Offered only where the exchange adapter
+   * implements and verifies it (server-side check per contract).
+   */
+  execution: executionSettingsSchema.nullable().optional()
 });
 
 type SettingsBase = z.output<typeof settingsBase>;
@@ -463,9 +471,11 @@ export interface EffectiveExitPlanDto extends ExitPlanSettings {
 }
 
 /** API representation of an order block (§10: decimals as strings, opaque IDs). */
-export interface OrderBlockDto extends Omit<OrderBlockSettings, 'tradingWindow' | 'syncAdminExit'> {
+export interface OrderBlockDto extends Omit<OrderBlockSettings, 'tradingWindow' | 'syncAdminExit' | 'execution'> {
   /** null = All day. */
   tradingWindow: TradingWindow | null;
+  /** Order execution (market for blocks saved before the setting existed). */
+  execution: ExecutionSettings;
   syncAdminExit: boolean;
   /** What new entries use (custom or the admin definition). */
   effectiveExit: EffectiveExitPlanDto;
@@ -545,7 +555,8 @@ export function settingsOf(dto: OrderBlockDto): OrderBlockSettingsInput {
     tradingWindow: dto.tradingWindow,
     allowAdds: dto.allowAdds,
     maxAdds: dto.maxAdds,
-    risk: dto.risk
+    risk: dto.risk,
+    execution: dto.execution ?? EXECUTION_MARKET
   };
 }
 
@@ -567,6 +578,7 @@ export const AUDITED_FIELDS = [
   'allowAdds',
   'maxAdds',
   'risk',
+  'execution',
   'status'
 ] as const;
 

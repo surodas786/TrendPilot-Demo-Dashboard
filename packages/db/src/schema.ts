@@ -316,6 +316,11 @@ export const orderBlocks = pgTable(
      * Reversible (clear the column). A block without any history is deleted instead.
      */
     archivedAt: timestamp('archived_at', { withTimezone: true }),
+    /**
+     * Order execution settings (migration 0039): null = market entry and market take profit (the
+     * behaviour before maker execution existed). Snapshotted with each intent; see makerExecution.ts.
+     */
+    execution: jsonb('execution'),
     revision: integer('revision').notNull().default(1),
     createdAt: createdAt(),
     updatedAt: updatedAt()
@@ -1061,11 +1066,20 @@ export const positionTargets = pgTable(
     triggerRule: text('trigger_rule').notNull().default('TOUCH'),
     armedAt: timestamp('armed_at', { withTimezone: true }),
     armedPrice: price('armed_price'),
+    /**
+     * SOFTWARE: the price-triggered market close (existing path). EXCHANGE_LIMIT: a resting Post
+     * Only closing limit at the exchange holds this target's unfilled share; the software trigger
+     * skips it (migration 0039).
+     */
+    execution: text('execution').notNull().default('SOFTWARE'),
+    /** Why the target is (back) on the software path, or the last exchange-limit event. */
+    executionNote: text('execution_note'),
     createdAt: createdAt(),
     updatedAt: updatedAt()
   },
   (t) => [
     uniqueIndex('position_targets_level_key').on(t.positionId, t.levelId),
+    check('position_targets_execution_valid', sql`${t.execution} IN ('SOFTWARE', 'EXCHANGE_LIMIT')`),
     check('position_targets_trigger_rule_valid', sql`${t.triggerRule} IN ('TOUCH', 'ARM_PULLBACK')`),
     check('position_targets_status_valid', sql`${t.status} IN ('PENDING', 'REQUESTED', 'PARTIAL', 'DONE', 'CANCELLED')`),
     check('position_targets_quantities', sql`${t.plannedContracts} >= 0 AND ${t.requestedContracts} >= 0 AND ${t.filledContracts} >= 0 AND ${t.filledContracts} <= ${t.plannedContracts}`)
@@ -1606,4 +1620,143 @@ export const userNotifications = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
   },
   (t) => [index('user_notifications_user_idx').on(t.userId, t.createdAt), uniqueIndex('user_notifications_dedupe_key').on(t.userId, t.dedupeKey).where(sql`${t.dedupeKey} IS NOT NULL`)]
+);
+
+/* ─────────────────────── Maker execution (migration 0039) ─────────────────────── */
+
+/**
+ * Maker-first execution of one OPEN intent: the persisted state machine the `entry.maker` job
+ * advances (Post Only limit → cancel → bounded market fallback). The intent stays SUBMITTING (one
+ * unresolved operation per scope) until this reaches COMPLETE and the confirmed fills are booked.
+ * Everything a restart needs is here: deadline, reference price, quantities and the child orders
+ * (venue_orders).
+ */
+export const entryExecutions = pgTable(
+  'entry_executions',
+  {
+    intentId: uuid('intent_id')
+      .primaryKey()
+      .references(() => orderIntents.id),
+    ownerId: uuid('owner_id')
+      .notNull()
+      .references(() => users.id),
+    paperAccountId: uuid('paper_account_id')
+      .notNull()
+      .references(() => paperAccounts.id),
+    instrumentId: uuid('instrument_id')
+      .notNull()
+      .references(() => instruments.id),
+    side: text('side').notNull(),
+    phase: text('phase').notNull().default('PREPARING'),
+    /** Pending cancel purpose: REPRICE (replace inside the wait), FALLBACK (deadline) or ABANDON. */
+    cancelPurpose: text('cancel_purpose'),
+    /** Settings in force (copied from the intent snapshot). */
+    settings: jsonb('settings').notNull(),
+    /** Reference price at the initial decision (Long: best ask; Short: best bid); never reset. */
+    referencePrice: price('reference_price'),
+    referenceBook: jsonb('reference_book'),
+    referenceAt: timestamp('reference_at', { withTimezone: true }),
+    deadlineAt: timestamp('deadline_at', { withTimezone: true }),
+    requestedContracts: qty('requested_contracts').notNull(),
+    limitFilledContracts: qty('limit_filled_contracts').notNull().default('0'),
+    fallbackContracts: qty('fallback_contracts').notNull().default('0'),
+    fallbackFilledContracts: qty('fallback_filled_contracts').notNull().default('0'),
+    skippedContracts: qty('skipped_contracts').notNull().default('0'),
+    skipReason: text('skip_reason'),
+    /** Interruption requested from outside the job (opposite signal, …); acted on at the next step. */
+    abandonReason: text('abandon_reason'),
+    fallbackCheck: jsonb('fallback_check'),
+    postOnlyRejections: integer('post_only_rejections').notNull().default(0),
+    repriceAttempts: integer('reprice_attempts').notNull().default(0),
+    bookAttempts: integer('book_attempts').notNull().default(0),
+    /** Monotonic step counter: compare-and-set guard for state transitions. */
+    stepSeq: integer('step_seq').notNull().default(0),
+    /** Bounded counters between steps (leg / protection visibility after a fill, book read errors). */
+    monitor: jsonb('monitor').notNull().default({}),
+    note: text('note'),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt()
+  },
+  (t) => [
+    index('entry_executions_owner_idx').on(t.ownerId, t.createdAt),
+    check('entry_executions_phase_valid', sql`${t.phase} IN ('PREPARING', 'LIMIT_WORKING', 'CANCEL_PENDING', 'FALLBACK_PENDING', 'FALLBACK_SUBMITTED', 'FINALIZING', 'COMPLETE')`),
+    check('entry_executions_cancel_purpose_valid', sql`${t.cancelPurpose} IS NULL OR ${t.cancelPurpose} IN ('REPRICE', 'FALLBACK', 'ABANDON')`),
+    check('entry_executions_side_valid', sql`${t.side} IN ('LONG', 'SHORT')`)
+  ]
+);
+
+/**
+ * Every child order a maker execution sends (entry limits, the entry market fallback, take-profit
+ * limits), each with its own client ID. Inserted BEFORE the request is sent: a retry finds the row
+ * and looks the order up by that client ID instead of sending again. Unique indexes make a duplicate
+ * fallback or a duplicate live leg for one target impossible, whichever worker runs.
+ */
+export const venueOrders = pgTable(
+  'venue_orders',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    ownerId: uuid('owner_id')
+      .notNull()
+      .references(() => users.id),
+    paperAccountId: uuid('paper_account_id')
+      .notNull()
+      .references(() => paperAccounts.id),
+    instrumentId: uuid('instrument_id')
+      .notNull()
+      .references(() => instruments.id),
+    /** OPEN intent (entry orders). */
+    intentId: uuid('intent_id').references(() => orderIntents.id),
+    /** Position (take-profit orders). */
+    positionId: uuid('position_id').references(() => positions.id),
+    targetLevelId: text('target_level_id'),
+    purpose: text('purpose').notNull(),
+    /** Position side the order belongs to (it trades BUY/SELL per the exchange mapping). */
+    side: text('side').notNull(),
+    action: text('action').notNull(),
+    orderType: text('order_type').notNull(),
+    postOnly: boolean('post_only').notNull().default(false),
+    clientOrderId: text('client_order_id').notNull(),
+    exchangeOrderId: text('exchange_order_id'),
+    price: price('price'),
+    requestedContracts: qty('requested_contracts').notNull(),
+    filledContracts: qty('filled_contracts').notNull().default('0'),
+    avgFillPrice: price('avg_fill_price'),
+    /** Exchange-reported fee total; null = not reported (never estimated). */
+    fee: money('fee'),
+    makerContracts: qty('maker_contracts').notNull().default('0'),
+    takerContracts: qty('taker_contracts').notNull().default('0'),
+    unknownLiquidityContracts: qty('unknown_liquidity_contracts').notNull().default('0'),
+    status: text('status').notNull().default('PENDING_SUBMIT'),
+    /** Last exchange status seen (REST or private push). */
+    exchangeStatus: text('exchange_status'),
+    reason: text('reason'),
+    /** Sanitized request / response evidence (no key, signature or secret). */
+    request: jsonb('request'),
+    response: jsonb('response'),
+    reference: jsonb('reference'),
+    cancelRequests: integer('cancel_requests').notNull().default(0),
+    statusChecks: integer('status_checks').notNull().default(0),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }),
+    cancelRequestedAt: timestamp('cancel_requested_at', { withTimezone: true }),
+    finalAt: timestamp('final_at', { withTimezone: true }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt()
+  },
+  (t) => [
+    uniqueIndex('venue_orders_client_order_key').on(t.clientOrderId),
+    index('venue_orders_intent_idx').on(t.intentId),
+    index('venue_orders_position_idx').on(t.positionId),
+    // One entry fallback per intent, ever.
+    uniqueIndex('venue_orders_one_fallback_per_intent').on(t.intentId).where(sql`${t.purpose} = 'ENTRY_MARKET_FALLBACK'`),
+    // At most one live entry limit per intent.
+    uniqueIndex('venue_orders_one_live_entry_limit').on(t.intentId).where(sql`${t.purpose} = 'ENTRY_LIMIT' AND ${t.status} IN ('PENDING_SUBMIT', 'SUBMIT_UNCERTAIN', 'OPEN', 'PARTIALLY_FILLED', 'CANCEL_PENDING')`),
+    // At most one live take-profit order per target leg.
+    uniqueIndex('venue_orders_one_live_tp_leg').on(t.positionId, t.targetLevelId).where(sql`${t.purpose} = 'TP_LIMIT' AND ${t.status} IN ('PENDING_SUBMIT', 'SUBMIT_UNCERTAIN', 'OPEN', 'PARTIALLY_FILLED', 'CANCEL_PENDING')`),
+    check('venue_orders_purpose_valid', sql`${t.purpose} IN ('ENTRY_LIMIT', 'ENTRY_MARKET_FALLBACK', 'TP_LIMIT')`),
+    check('venue_orders_status_valid', sql`${t.status} IN ('PENDING_SUBMIT', 'SUBMIT_UNCERTAIN', 'OPEN', 'PARTIALLY_FILLED', 'CANCEL_PENDING', 'CANCELED', 'FILLED', 'REJECTED', 'NOT_AT_VENUE')`),
+    check('venue_orders_kind_valid', sql`${t.side} IN ('LONG', 'SHORT') AND ${t.action} IN ('OPEN', 'CLOSE') AND ${t.orderType} IN ('LIMIT', 'MARKET')`),
+    check('venue_orders_links', sql`(${t.purpose} LIKE 'ENTRY_%' AND ${t.intentId} IS NOT NULL) OR (${t.purpose} = 'TP_LIMIT' AND ${t.positionId} IS NOT NULL AND ${t.targetLevelId} IS NOT NULL)`),
+    check('venue_orders_quantities', sql`${t.requestedContracts} > 0 AND ${t.filledContracts} >= 0`)
+  ]
 );

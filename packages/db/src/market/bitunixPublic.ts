@@ -18,7 +18,7 @@ import { bitunixSymbolFor, Decimal } from '@trendpilot/domain';
 
 export const BITUNIX_PUBLIC_DEFAULT_BASE_URL = 'https://fapi.bitunix.com';
 
-const PUBLIC_PATHS = [/^\/api\/v1\/futures\/market\/trading_pairs$/, /^\/api\/v1\/futures\/market\/tickers$/];
+const PUBLIC_PATHS = [/^\/api\/v1\/futures\/market\/trading_pairs$/, /^\/api\/v1\/futures\/market\/tickers$/, /^\/api\/v1\/futures\/market\/depth$/];
 
 export class BitunixPublicError extends Error {
   constructor(
@@ -211,6 +211,15 @@ export class BitunixPublicClient {
     return parseBitunixTradingPairs(await this.get('/api/v1/futures/market/trading_pairs', symbols.length ? { symbols: symbols.join(',') } : {}));
   }
 
+  /**
+   * Order book of one contract (GET /api/v1/futures/market/depth, limit 1/5/15/50/max; 10 req/s per
+   * IP). The response has no timestamp: the book is stamped with its receipt time.
+   */
+  async depth(symbol: string, limit: '1' | '5' | '15' | '50' | 'max' = '15', nowMs: () => number = Date.now): Promise<import('@trendpilot/domain').OrderBook> {
+    const body = await this.get('/api/v1/futures/market/depth', { symbol, limit });
+    return parseBitunixDepth(body, symbol, nowMs());
+  }
+
   async tickers(symbols: string[]): Promise<BitunixRestTicker[]> {
     const body = (await this.get('/api/v1/futures/market/tickers', { symbols: symbols.join(',') })) as { code?: number; msg?: string; data?: unknown };
     if (!body || body.code !== 0 || !Array.isArray(body.data)) throw new BitunixPublicError(`tickers: ${body?.msg ?? 'unexpected response'} (code ${body?.code})`, body && typeof body.code === 'number' && body.code !== 0 ? 'API' : 'PARSE', body?.code);
@@ -238,4 +247,27 @@ export async function discoverBitunixContracts(client: Pick<BitunixPublicClient,
   }
   const at = now();
   return { checkedAt: at.toISOString(), contracts, results: Object.fromEntries(symbols.map((s) => [s, validateBitunixSymbol(s, contracts, at.getTime())])) };
+}
+
+/**
+ * Bitunix depth response → order book (best first). Accepts the documented envelope
+ * `{code:0, data:{asks:[[price, qty]…], bids:[[price, qty]…]}}` or its `data` part; levels may be
+ * numbers or strings (the doc example uses numbers). Zero-quantity levels are dropped. Any malformed
+ * level fails the whole book (an order is never priced from a partly parsed book).
+ */
+export function parseBitunixDepth(body: unknown, symbol: string, receivedAtMs: number): import('@trendpilot/domain').OrderBook {
+  const env = body as { code?: number; msg?: string; data?: unknown } | null;
+  const data = (env && typeof env === 'object' && 'code' in env ? (env.code === 0 ? env.data : (() => { throw new BitunixPublicError(`depth ${symbol}: ${env.msg ?? 'error'} (code ${env.code})`, 'API', env.code); })()) : body) as { asks?: unknown; bids?: unknown; ts?: unknown } | null;
+  if (!data || !Array.isArray(data.asks) || !Array.isArray(data.bids)) throw new BitunixPublicError(`depth ${symbol}: asks/bids missing`, 'PARSE');
+  const levels = (rows: unknown[], side: string) =>
+    rows
+      .map((r) => {
+        if (!Array.isArray(r) || r.length < 2) throw new BitunixPublicError(`depth ${symbol}: malformed ${side} level`, 'PARSE');
+        return { price: num(r[0], `${side}.price`, symbol), qty: num(r[1], `${side}.qty`, symbol) };
+      })
+      .filter((l) => new Decimal(l.qty).gt(0));
+  const bids = levels(data.bids, 'bids').sort((a, b) => new Decimal(b.price).comparedTo(a.price));
+  const asks = levels(data.asks, 'asks').sort((a, b) => new Decimal(a.price).comparedTo(b.price));
+  const ts = typeof data.ts === 'number' || (typeof data.ts === 'string' && data.ts.trim()) ? Number(data.ts) : NaN;
+  return { exchange: 'BITUNIX', symbol, bids, asks, exchangeTimeMs: Number.isFinite(ts) && ts > 0 ? ts : null, receivedAtMs };
 }

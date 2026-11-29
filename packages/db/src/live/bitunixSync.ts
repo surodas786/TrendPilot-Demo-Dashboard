@@ -21,6 +21,7 @@ import type { BitunixPrivateEvent } from './bitunixPrivateWs';
 import { applyExchangeBalance, type ConnectionRow } from './liveMode';
 import { linkBitunixPositions, type BitunixPositionLink } from './bitunixPositionSync';
 import { noteBitunixOrderPush, reconcileBitunixIntents, type IntentReconcileResult, type ReconcileOptions } from './bitunixIntents';
+import { reviveMakerJobs } from './makerEntry';
 
 /**
  * Bitunix account reconciliation (Step 2, read-only). Mirrors the investor's Bitunix MAIN account
@@ -679,6 +680,8 @@ export async function syncBitunixConnection(db: Db, connectionId: string, r: Bit
     // Unresolved TrendPilot entries (a DEAD or crashed submit job, a lost response): settled from
     // Bitunix evidence by their original client ID, before positions are linked.
     out.intents = await reconcileBitunixIntents(db, conn, r, now(), opts.intents);
+    // Maker execution: an unfinished maker entry or live take-profit legs without a job get one again.
+    await reviveMakerJobs(db, conn.ownerId, now());
     // Exchange-side closes (manual, partial, stop, liquidation) → TrendPilot positions, exactly once.
     const [fresh] = await db.select().from(exchangeConnections).where(eq(exchangeConnections.id, conn.id));
     out.links = await linkBitunixPositions(db, fresh ?? conn, r, at);

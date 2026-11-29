@@ -1,0 +1,608 @@
+// Maker-first execution through the REAL flow (entry evaluation → paper.submit → entry.maker →
+// booking; tp.limit; paper.close) with the Live guard and the Bitunix venue against a stateful mocked
+// exchange (resting Post Only orders, depth, cancels, batches, roleType). Nothing reaches a real
+// exchange. Covers: book-side selection, full fill, no fill → fallback, partial fill → remainder only,
+// fill during cancellation, price guard, Post Only rejection on a moving book, uncertain placement,
+// opposite signal and stop-out during a pending entry, restart / duplicate nudges, split TP legs with
+// partial fills and a refused child, already-executable targets, urgent exits while legs rest,
+// cleanup, investor isolation, and the unchanged market path with the flag off.
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  BitunixQuoteWriter,
+  evaluateAndReserveEntry,
+  ExchangePriceCache,
+  installBitunixTestSeam,
+  installLiveTestSeam,
+  listMakerEntries,
+  nudgeMakerEntry,
+  releaseIntent,
+  reviveMakerJobs,
+  requestExit,
+  schema,
+  supersedeMakerEntries,
+  syncBitunixConnection,
+  type ConnectionRow
+} from '@trendpilot/db';
+import { Decimal } from '@trendpilot/domain';
+import * as blocks from '@/app/v1/me/order-blocks/route';
+import * as resume from '@/app/v1/me/order-blocks/[id]/resume/route';
+import * as support from '@/app/v1/me/order-blocks/execution-support/route';
+import * as makerList from '@/app/v1/me/maker-executions/route';
+import * as legsRoute from '@/app/v1/me/positions/[id]/take-profit-legs/route';
+import * as conn from '@/app/v1/me/exchange-connection/route';
+import * as activate from '@/app/v1/me/live/activate/route';
+import * as bitunixInstrument from '@/app/v1/admin/instruments/bitunix/route';
+import * as approve from '@/app/v1/admin/live/connections/[id]/approve/route';
+import * as capabilities from '@/app/v1/admin/live/capabilities/route';
+import * as contracts from '@/app/v1/admin/live/contracts/[id]/route';
+import * as platform from '@/app/v1/admin/live/platform/route';
+import { setTestClock } from '@/server/clock';
+import { BTC, blockBody, call, direct, teardown, userId, USERS } from '../helpers';
+import { MockBitunixMakerExchange } from '../bitunixMakerMock';
+import { MockMexc } from '../mexcMock';
+import { ALL_DAYS, clock, cookies, deliver, drain, M15, openFromAlert, plus, publishVersion } from '../paperReplay';
+
+const A = USERS.investorA.email;
+const B = USERS.investorB.email;
+const D = (v: Decimal.Value) => new Decimal(v);
+const LIMITS = { maxOrderContracts: '1', maxOrderNotionalUsdt: '500', maxLeverage: 10, maxExposureUsdt: '1000' };
+const UNRESOLVED = ['INTENT', 'SUBMITTING', 'ACKNOWLEDGED', 'PARTIALLY_FILLED', 'UNKNOWN'] as const;
+const exch: Record<string, MockBitunixMakerExchange> = {};
+const mexc = new MockMexc();
+const blockOf: Record<string, string> = {};
+let idA: string;
+let idB: string;
+let bxInstrument: string;
+let versionId: string;
+let bar = new Date('2026-11-08T09:15:00Z');
+const cache = new ExchangePriceCache();
+const savedFlag = process.env.MAKER_EXECUTION;
+
+const exOf = (ownerId: string) => {
+  if (!exch[ownerId]) {
+    const x = new MockBitunixMakerExchange();
+    x.nowMs = () => clock.now.getTime();
+    exch[ownerId] = x;
+  }
+  return exch[ownerId]!;
+};
+const bxConn = async (ownerId: string): Promise<ConnectionRow> => (await direct.db.select().from(schema.exchangeConnections).where(and(eq(schema.exchangeConnections.ownerId, ownerId), eq(schema.exchangeConnections.exchange, 'BITUNIX'))))[0]!;
+const latestIntent = async (ownerId: string) => (await direct.db.select().from(schema.orderIntents).where(and(eq(schema.orderIntents.ownerId, ownerId), eq(schema.orderIntents.kind, 'OPEN'))).orderBy(desc(schema.orderIntents.createdAt)).limit(1))[0]!;
+const execOf = async (intentId: string) => (await direct.db.select().from(schema.entryExecutions).where(eq(schema.entryExecutions.intentId, intentId)))[0]!;
+const ordersOf = (intentId: string) => direct.db.select().from(schema.venueOrders).where(eq(schema.venueOrders.intentId, intentId)).orderBy(schema.venueOrders.createdAt);
+const legsOf = (positionId: string) => direct.db.select().from(schema.venueOrders).where(eq(schema.venueOrders.positionId, positionId)).orderBy(schema.venueOrders.createdAt);
+const openPos = async (ownerId: string) => (await direct.db.select().from(schema.positions).where(and(eq(schema.positions.ownerId, ownerId), eq(schema.positions.mode, 'LIVE'), eq(schema.positions.status, 'OPEN'))))[0];
+const targets = (positionId: string) => direct.db.select().from(schema.positionTargets).where(eq(schema.positionTargets.positionId, positionId)).orderBy(schema.positionTargets.ordinal);
+const market = (x: MockBitunixMakerExchange) => x.posts.filter((p) => p.orderType === 'MARKET');
+
+const MAKER = { mode: 'MAKER_FIRST', makerWaitSeconds: 45, maxAdverseDeviationPct: '0.05', repricing: { enabled: false, intervalSeconds: null, maxAttempts: null } };
+const SPLIT = { mode: 'SPLIT', levels: [{ id: 't1', movePct: '1', closePct: '50' }, { id: 't2', movePct: '2', closePct: '50' }], allocationPct: '100' };
+const OFF = { mode: 'OFF', levels: [] };
+
+async function setExecution(ownerId: string, entry: Record<string, unknown> | null, tp: 'MARKET' | 'MAKER_LIMIT' = 'MARKET', takeProfit: Record<string, unknown> = OFF) {
+  const execution = entry ? { entry, takeProfit: { mode: tp } } : null;
+  await direct.db.update(schema.orderBlocks).set({ execution, takeProfitLong: takeProfit, takeProfitShort: takeProfit }).where(eq(schema.orderBlocks.id, blockOf[ownerId]!));
+}
+
+/** Advances the clock (the exchange clock follows it) and runs every due job. */
+async function step(seconds: number) {
+  clock.now = plus(clock.now, seconds);
+  setTestClock(() => clock.now);
+  return drain(clock.now);
+}
+
+/** A few 1 s ticks: cancel confirmation, fallback and booking each run as their own step. */
+async function settle(n = 4) {
+  for (let i = 0; i < n; i++) await step(1);
+}
+
+async function bitunixQuote(bid = '63999.9', ask = '64000.1', mark = '64000') {
+  const at = clock.now;
+  cache.putBook('BITUNIX', 'BTCUSDT', { bid, ask, last: mark, exchangeTimeMs: at.getTime(), receivedAt: at });
+  cache.putMark('BITUNIX', 'BTCUSDT', { mark, index: mark, exchangeTimeMs: at.getTime(), receivedAt: at });
+  const w = new BitunixQuoteWriter(direct.db, cache, { minIntervalMs: 0 });
+  await w.refresh();
+  await w.onUpdate('BTCUSDT', at);
+}
+
+/** A new alert bar, a fresh Bitunix quote, the real entry evaluation for the owner's block, then the submit job. */
+async function enter(ownerId: string, side: 'LONG' | 'SHORT' = 'LONG') {
+  bar = new Date(bar.getTime() + M15);
+  clock.now = plus(new Date(bar.getTime() + M15), 3);
+  setTestClock(() => clock.now);
+  expect(await deliver(side === 'LONG' ? 'BULLISH_FLIP' : 'BEARISH_FLIP', bar, '64000.0')).toBe(202);
+  await drain(clock.now);
+  await bitunixQuote();
+  const [event] = await direct.db.select().from(schema.signalEvents).orderBy(desc(schema.signalEvents.receivedAt)).limit(1);
+  const [block] = await direct.db.select().from(schema.orderBlocks).where(eq(schema.orderBlocks.id, blockOf[ownerId]!));
+  const [version] = await direct.db.select().from(schema.strategyVersions).where(eq(schema.strategyVersions.id, versionId));
+  const out = await direct.db.transaction((tx) => evaluateAndReserveEntry(tx, { event: event!, block: block!, version: version!, side, now: clock.now }));
+  expect(out).toMatchObject({ status: 'ENTRY_APPROVED' });
+  await drain(clock.now);
+  return latestIntent(ownerId);
+}
+
+/** Leaves every scope flat between scenarios (exchange and platform), releasing reservations. */
+async function flat() {
+  for (const id of [idA, idB]) {
+    const x = exOf(id);
+    x.positions.clear();
+    x.tpsl = [];
+    x.resting.clear();
+    x.next = {};
+    x.cancelMode = 'IMMEDIATE';
+    x.postOnlyMode = 'CANCEL';
+    x.fillDuringCancel = null;
+    x.stopOnlyWhenFull = false;
+    x.nextBatch = {};
+    x.posts = [];
+    x.limitPosts = [];
+    x.batches = [];
+    x.cancels = [];
+    x.setBook('BTCUSDT', [['63999.9', '0.5'], ['63999.5', '2']], [['64000.1', '0.5'], ['64000.5', '2']]);
+  }
+  await direct.db.update(schema.jobs).set({ status: 'DONE' }).where(and(inArray(schema.jobs.kind, ['entry.maker', 'tp.limit', 'paper.close', 'paper.submit', 'market.tick']), eq(schema.jobs.status, 'PENDING')));
+  for (const i of await direct.db.select().from(schema.orderIntents).where(inArray(schema.orderIntents.state, [...UNRESOLVED])))
+    await direct.db.transaction((tx) => (i.kind === 'OPEN' ? releaseIntent(tx, i, 'CANCELLED', 'TEST_RESET', clock.now) : tx.update(schema.orderIntents).set({ state: 'CANCELLED', resolvedAt: clock.now }).where(eq(schema.orderIntents.id, i.id)).then(() => undefined)));
+  await direct.db.update(schema.positions).set({ status: 'CLOSED', contracts: '0', closedAt: clock.now }).where(eq(schema.positions.status, 'OPEN'));
+  await direct.db.update(schema.venueOrders).set({ status: 'CANCELED' }).where(inArray(schema.venueOrders.status, ['PENDING_SUBMIT', 'SUBMIT_UNCERTAIN', 'OPEN', 'PARTIALLY_FILLED', 'CANCEL_PENDING']));
+  await direct.db.update(schema.entryExecutions).set({ phase: 'COMPLETE' }).where(ne(schema.entryExecutions.phase, 'COMPLETE'));
+}
+
+beforeAll(async () => {
+  process.env.MAKER_EXECUTION = 'on';
+  await openFromAlert({ a: null, b: null });
+  idA = await userId(A);
+  idB = await userId(B);
+  mexc.positionMode = 2;
+  installLiveTestSeam({ requesterFor: () => mexc, bitunixRequesterFor: (c) => exOf(c.ownerId), bitunixDepthFor: (c) => exOf(c.ownerId).depth, transportEnabled: true, confirm: { attempts: 2, delayMs: 0 } });
+  installBitunixTestSeam({ requesterFor: (c) => exOf(c.ownerId) });
+  for (const id of [idA, idB]) {
+    exOf(id).usdt.available = '1000';
+    exOf(id).setSettings('BTCUSDT', { longLeverage: 10, shortLeverage: 10 });
+  }
+  const added = await call(bitunixInstrument.POST, { method: 'POST', path: '/x', cookie: cookies.admin, body: { symbol: 'BITUNIX:BTCUSDT.P' } });
+  expect(added.status).toBe(200);
+  bxInstrument = added.body.instrument.id;
+  await direct.db.update(schema.instruments).set({ status: 'PUBLISHED', isFixture: false }).where(eq(schema.instruments.id, bxInstrument));
+  versionId = await publishVersion({ instrumentIds: [BTC, bxInstrument] });
+  expect((await call(contracts.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: bxInstrument }, body: { allowed: true } })).status).toBe(200);
+  for (const c of ['OPEN_WITH_ATTACHED_STOP', 'REDUCE_ONLY_CLOSE', 'STOP_RESIZE_AFTER_PARTIAL_CLOSE', 'CANCEL_STOP', 'BITUNIX_OPEN_WITH_ATTACHED_STOP', 'BITUNIX_HEDGE_CLOSE_BY_POSITION', 'BITUNIX_POST_ONLY_ENTRY', 'BITUNIX_ORDER_CANCEL', 'BITUNIX_LIMIT_TP_COEXISTENCE'])
+    expect((await call(capabilities.POST, { method: 'POST', path: '/x', cookie: cookies.admin, body: { capability: c, state: 'PILOT_ACCEPTED', evidence: 'test: mocked exchange' } })).status).toBe(200);
+  expect((await call(platform.POST, { method: 'POST', path: '/x', cookie: cookies.admin, body: { enabled: true, note: 'test' } })).status).toBe(200);
+  for (const [who, id, key] of [['a', idA, 'bitunix-key-A-1111'], ['b', idB, 'bitunix-key-B-2222']] as const) {
+    expect((await call(conn.PUT, { method: 'PUT', cookie: cookies[who], body: { exchange: 'BITUNIX', accountRef: `bx-${who}`, apiKey: key, secretKey: `${key}-secret` } })).body.connection).toMatchObject({ status: 'VERIFIED', positionMode: 'HEDGE' });
+    expect((await call(approve.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: (await bxConn(id)).id }, body: LIMITS })).status).toBe(200);
+    const act = await call(activate.POST, { method: 'POST', path: '/v1/me/live/activate?exchange=BITUNIX', cookie: cookies[who] });
+    expect(act.status, JSON.stringify(act.body)).toBe(200);
+    expect((await syncBitunixConnection(direct.db, (await bxConn(id)).id, exOf(id))).ok).toBe(true);
+    const created = await call(blocks.POST, { method: 'POST', path: '/x', cookie: cookies[who], body: blockBody({ instrumentId: bxInstrument, strategyVersionId: versionId, mode: 'LIVE', orderCostUsdt: '20', leverage: 10, weekdays: ALL_DAYS, takeProfit: OFF, execution: { entry: MAKER, takeProfit: { mode: 'MARKET' } } }) });
+    expect(created.status).toBe(201);
+    expect(created.body.execution).toMatchObject({ entry: { mode: 'MAKER_FIRST', makerWaitSeconds: 45 } });
+    blockOf[id] = created.body.id;
+    expect((await call(resume.POST, { method: 'POST', path: '/x', cookie: cookies[who], params: { id: created.body.id }, ifMatch: created.body.revision })).status).toBe(200);
+  }
+});
+beforeEach(async () => {
+  await flat();
+  await setExecution(idA, MAKER);
+  await setExecution(idB, null);
+});
+afterAll(async () => {
+  if (savedFlag === undefined) delete process.env.MAKER_EXECUTION;
+  else process.env.MAKER_EXECUTION = savedFlag;
+  installLiveTestSeam(null);
+  installBitunixTestSeam(null);
+  setTestClock(null);
+  await teardown();
+});
+
+describe('settings and availability', () => {
+  it('maker execution is refused on a non-Bitunix pair and reports availability per pair', async () => {
+    const r = await call(blocks.POST, { method: 'POST', path: '/x', cookie: cookies.a, body: blockBody({ instrumentId: BTC, mode: 'PAPER', execution: { entry: MAKER, takeProfit: { mode: 'MARKET' } } }) });
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.body)).toMatch(/Bitunix contracts only/);
+    const s = await call(support.GET, { path: `/x?instrumentId=${bxInstrument}&mode=LIVE`, cookie: cookies.a });
+    expect(s.body).toMatchObject({ exchange: 'BITUNIX', entry: { available: true }, takeProfit: { available: true } });
+    const m = await call(support.GET, { path: `/x?instrumentId=${BTC}&mode=LIVE`, cookie: cookies.a });
+    expect(m.body).toMatchObject({ exchange: 'MEXC', entry: { available: false, reason: 'EXCHANGE_NOT_SUPPORTED' } });
+  });
+});
+
+describe('maker-first entry', () => {
+  it('Long: Post Only BUY at the best bid with the stop; full fill before the deadline → booked once as maker', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const ex = await execOf(intent.id);
+    expect(ex).toMatchObject({ phase: 'LIMIT_WORKING', referencePrice: '64000.100000000000' });
+    expect(x.limitPosts).toHaveLength(1);
+    expect(x.limitPosts[0]).toMatchObject({ side: 'BUY', tradeSide: 'OPEN', orderType: 'LIMIT', effect: 'POST_ONLY', price: '63999.9', qty: D(intent.contracts).toFixed(), slStopType: 'MARK_PRICE' });
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+    await step(2);
+    const p = await openPos(idA);
+    expect(p).toMatchObject({ side: 'LONG', contracts: intent.contracts, avgEntryPrice: '63999.900000000000', protectionStatus: 'PROTECTED' });
+    expect(await latestIntent(idA)).toMatchObject({ state: 'FILLED' });
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'COMPLETE', limitFilledContracts: intent.contracts, fallbackFilledContracts: '0.000000000000' });
+    const [o] = await ordersOf(intent.id);
+    expect(o).toMatchObject({ status: 'FILLED', makerContracts: intent.contracts, takerContracts: '0.000000000000' });
+    expect(D(o!.fee!).gt(0)).toBe(true);
+    const f = await direct.db.select().from(schema.fills).where(eq(schema.fills.intentId, intent.id));
+    expect(f.map((r) => r.exchangeFillId)).toEqual([`bitunix:${o!.exchangeOrderId}`]);
+    expect(market(x)).toHaveLength(0);
+  });
+
+  it('Short: Post Only SELL at the best ask; reference is the best bid', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA, 'SHORT');
+    expect(x.limitPosts.at(-1)).toMatchObject({ side: 'SELL', tradeSide: 'OPEN', price: '64000.1', effect: 'POST_ONLY' });
+    expect(await execOf(intent.id)).toMatchObject({ referencePrice: '63999.900000000000' });
+  });
+
+  it('no fill: at the deadline the limit is cancelled and confirmed, then the whole quantity goes to market within the guard', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    await step(20);
+    expect(market(x)).toHaveLength(0);
+    await step(26); // past the 45 s deadline
+    await settle();
+    const [limit, fb] = await ordersOf(intent.id);
+    expect(limit).toMatchObject({ status: 'CANCELED', filledContracts: '0.000000000000', cancelRequests: 1 });
+    expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: [{ clientId: limit!.clientOrderId }] });
+    expect(fb).toMatchObject({ purpose: 'ENTRY_MARKET_FALLBACK', status: 'FILLED', requestedContracts: intent.contracts, takerContracts: intent.contracts });
+    expect(market(x)).toHaveLength(1);
+    expect(market(x)[0]).toMatchObject({ side: 'BUY', tradeSide: 'OPEN', qty: D(intent.contracts).toFixed(), clientId: fb!.clientOrderId });
+    expect(await openPos(idA)).toMatchObject({ contracts: intent.contracts, protectionStatus: 'PROTECTED' });
+    expect((await execOf(intent.id)).fallbackCheck).toMatchObject({ decision: { action: 'MARKET' } });
+  });
+
+  it('partial fill: only the remainder goes to market (never the original quantity); fills during cancellation count', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    await step(2);
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'LIMIT_WORKING', limitFilledContracts: '0.001000000000' });
+    x.fillDuringCancel = '0.0005';
+    await step(45);
+    await settle();
+    const [l, fb] = await ordersOf(intent.id);
+    expect(l).toMatchObject({ filledContracts: '0.001500000000' });
+    const rest = D(intent.contracts).minus('0.0015').toFixed();
+    expect(fb).toMatchObject({ requestedContracts: D(rest).toFixed(12) });
+    expect(market(x)[0]!.qty).toBe(rest);
+    const p = await openPos(idA);
+    expect(p).toMatchObject({ contracts: intent.contracts });
+    // VWAP of the maker part (63999.9) and the market part (64000 in the mock).
+    expect(D(p!.avgEntryPrice).gt('63999.9') && D(p!.avgEntryPrice).lt('64000')).toBe(true);
+    const fills = await direct.db.select().from(schema.fills).where(eq(schema.fills.intentId, intent.id));
+    expect(fills).toHaveLength(2);
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'COMPLETE', limitFilledContracts: '0.001500000000', fallbackFilledContracts: D(rest).toFixed(12) });
+  });
+
+  it('the price guard blocks the fallback when the market moved beyond the limit; the filled part is kept and protected', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    x.setBook('BTCUSDT', [['64100', '1']], [['64100.5', '1']]); // +0.16% from the 64000.1 reference
+    await step(46);
+    await settle();
+    expect(market(x)).toHaveLength(0);
+    const ex = await execOf(intent.id);
+    expect(ex).toMatchObject({ phase: 'COMPLETE', skipReason: 'PRICE_DEVIATION_EXCEEDED' });
+    expect(D(ex.skippedContracts).eq(D(intent.contracts).minus('0.001'))).toBe(true);
+    expect(ex.fallbackCheck).toMatchObject({ referencePrice: '64000.100000000000', decision: { action: 'SKIP', reason: 'PRICE_DEVIATION_EXCEEDED' } });
+    expect(await openPos(idA)).toMatchObject({ contracts: '0.001000000000', protectionStatus: 'PROTECTED' });
+    expect((await latestIntent(idA)).stateReason).toMatch(/^MAKER_PARTIAL/);
+  });
+
+  it('nothing filled and the guard blocks: the reservation is released (intent EXPIRED), no order beyond the limit', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    x.setBook('BTCUSDT', [['64200', '1']], [['64200.5', '1']]);
+    await step(46);
+    await settle();
+    expect(market(x)).toHaveLength(0);
+    expect(await latestIntent(idA)).toMatchObject({ state: 'EXPIRED', stateReason: expect.stringMatching(/PRICE_DEVIATION_EXCEEDED/) });
+    expect(await openPos(idA)).toBeUndefined();
+    void intent;
+  });
+
+  it('Post Only rejected by a moving book: re-placed from a fresh book, bounded, inside the deadline', async () => {
+    const x = exOf(idA);
+    x.postOnlyMode = 'ERROR';
+    // The first book read is stale relative to the exchange matching: simulate by crossing at placement.
+    x.setBook('BTCUSDT', [['63999.9', '0.5']], [['63999.95', '0.5']]);
+    const intent = await enter(idA); // tick 0.1: 63999.9 is passive here, accepted
+    expect(x.limitPosts).toHaveLength(1);
+    await flat();
+    await setExecution(idA, MAKER);
+    // Now a book that moves onto the price between read and placement (the mock rejects at the touch).
+    x.postOnlyMode = 'CANCEL';
+    const intent2 = await enter(idA);
+    const [first] = await ordersOf(intent2.id);
+    x.setBook('BTCUSDT', [['64010', '0.5']], [['64010.1', '0.5']]);
+    x.confirmCancel(first!.clientOrderId); // the exchange cancelled it (Post Only)
+    await step(2);
+    await step(1);
+    const rows = await ordersOf(intent2.id);
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    expect(rows[0]!.reason).toMatch(/POST_ONLY/);
+    expect(rows.at(-1)).toMatchObject({ purpose: 'ENTRY_LIMIT', price: '64010.000000000000' });
+    expect((await execOf(intent2.id)).postOnlyRejections).toBe(1);
+    void intent;
+  });
+
+  it('an uncertain placement is reconciled by client ID, never resent; after the visibility window it is re-placed under a new ID', async () => {
+    const x = exOf(idA);
+    x.next = { timeout: 'BEFORE_ACCEPT' };
+    const intent = await enter(idA);
+    const [u] = await ordersOf(intent.id);
+    expect(u).toMatchObject({ status: 'SUBMIT_UNCERTAIN' });
+    await step(10);
+    expect(x.limitPosts).toHaveLength(1); // looked up, not resent
+    await step(25);
+    const rows = await ordersOf(intent.id);
+    expect(rows[0]).toMatchObject({ status: 'NOT_AT_VENUE' });
+    expect(rows[1]).toMatchObject({ status: 'OPEN' });
+    expect(rows[1]!.clientOrderId).not.toBe(rows[0]!.clientOrderId);
+    expect(x.limitPosts).toHaveLength(2);
+  });
+
+  it('an opposite signal while the entry works cancels the remainder; nothing goes to market', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    await step(2);
+    await direct.db.transaction((tx) => supersedeMakerEntries(tx, { orderBlockIds: [blockOf[idA]!], action: 'BEARISH_FLIP', eventReceivedAt: plus(clock.now, 1), eventId: '00000000-0000-4000-8000-0000000000ff' }, clock.now));
+    await settle();
+    expect(market(x)).toHaveLength(0);
+    expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: [{ clientId: limit!.clientOrderId }] });
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'COMPLETE', abandonReason: 'SUPERSEDED_BY_SIGNAL', skipReason: 'SUPERSEDED_BY_SIGNAL' });
+    expect((await direct.db.select().from(schema.positions).where(eq(schema.positions.openIntentId, intent.id)))[0]).toMatchObject({ contracts: '0.001000000000' });
+  });
+
+  it('the filled part stopped out while the remainder was pending: the remainder is cancelled and can never reopen the position', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    await step(2);
+    expect((await execOf(intent.id)).monitor).toMatchObject({ legSeen: '0.001' });
+    x.closeOnExchange(x.legOf('BTCUSDT', 'LONG')!.positionId, { closePrice: '63000', mtime: clock.now.getTime() }); // the stop executed
+    await step(2);
+    await step(1);
+    await step(50);
+    expect(market(x)).toHaveLength(0);
+    expect(x.limitPosts).toHaveLength(1);
+    expect(await execOf(intent.id)).toMatchObject({ abandonReason: 'POSITION_CLOSED_DURING_ENTRY' });
+    expect(x.resting.get(limit!.clientOrderId)!.status).toBe('PART_FILLED_CANCELED');
+  });
+
+  it('a partial fill whose stop is not confirmed on the leg cancels the remainder (protection-failure policy for the filled part)', async () => {
+    const x = exOf(idA);
+    x.stopOnlyWhenFull = true;
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    for (let i = 0; i < 5; i++) await step(2);
+    expect(await execOf(intent.id)).toMatchObject({ abandonReason: 'PROTECTION_UNVERIFIED' });
+    expect(market(x).filter((p) => p.tradeSide === 'OPEN')).toHaveLength(0);
+  });
+
+  it('duplicate nudges and repeated runs never duplicate orders (one pending job per entry)', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    await direct.db.transaction(async (tx) => {
+      await nudgeMakerEntry(tx, intent.id, clock.now);
+      await nudgeMakerEntry(tx, intent.id, clock.now);
+    });
+    const pending = await direct.db.select().from(schema.jobs).where(and(eq(schema.jobs.kind, 'entry.maker'), eq(schema.jobs.status, 'PENDING')));
+    expect(pending.filter((j) => (j.payload as { entityId: string }).entityId === intent.id)).toHaveLength(1);
+    await step(0);
+    await step(0);
+    expect(x.limitPosts).toHaveLength(1);
+    expect((await ordersOf(intent.id)).filter((r) => r.purpose === 'ENTRY_LIMIT')).toHaveLength(1);
+  });
+});
+
+describe('restart recovery', () => {
+  it('a lost (DEAD) maker job is revived by the account sync; the entry resumes from its persisted state without a second order', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    await direct.db.update(schema.jobs).set({ status: 'DEAD' }).where(and(eq(schema.jobs.kind, 'entry.maker'), eq(schema.jobs.status, 'PENDING')));
+    await step(50);
+    expect(market(x)).toHaveLength(0); // nothing runs without a job
+    expect(await direct.db.transaction((tx) => reviveMakerJobs(tx, idA, clock.now))).toEqual({ entries: 1, takeProfits: 0 });
+    expect(await direct.db.transaction((tx) => reviveMakerJobs(tx, idA, clock.now))).toEqual({ entries: 0, takeProfits: 0 }); // idempotent
+    await step(0);
+    await settle();
+    expect(x.limitPosts).toHaveLength(1);
+    expect(market(x)).toHaveLength(1); // past the deadline: cancelled, then the fallback
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'COMPLETE' });
+  });
+});
+
+describe('isolation and compatibility', () => {
+  it('two investors on the same symbol: maker entry for A, market for B; A’s cancels never touch B', async () => {
+    const xa = exOf(idA);
+    const xb = exOf(idB);
+    const ia = await enter(idA);
+    const ib = await enter(idB);
+    expect(market(xb)).toHaveLength(1); // B: existing market path, unchanged payload
+    expect(market(xb)[0]).toEqual({ symbol: 'BTCUSDT', qty: D(ib.contracts).toFixed(), side: 'BUY', tradeSide: 'OPEN', orderType: 'MARKET', clientId: ib.clientOrderId, slPrice: D(ib.stopPrice).toFixed(), slStopType: 'MARK_PRICE', slOrderType: 'MARKET' });
+    await step(46);
+    expect(xa.cancels.length).toBeGreaterThan(0);
+    expect(xb.cancels).toHaveLength(0);
+    expect(xb.limitPosts).toHaveLength(0);
+    expect((await listMakerEntries(direct.db, idB)).map((e) => e.intentId)).not.toContain(ia.id);
+    expect((await call(makerList.GET, { path: '/x', cookie: cookies.b })).body.items.some((e: { intentId: string }) => e.intentId === ia.id)).toBe(false);
+  });
+
+  it('with MAKER_EXECUTION off, a maker block executes exactly as before (market) and the reason is recorded', async () => {
+    process.env.MAKER_EXECUTION = 'off';
+    try {
+      const x = exOf(idA);
+      const intent = await enter(idA);
+      expect(x.limitPosts).toHaveLength(0);
+      expect(market(x)).toHaveLength(1);
+      expect(await latestIntent(idA)).toMatchObject({ state: 'FILLED', lastReconcileNote: expect.stringMatching(/maker-first requested, market used \(MAKER_EXECUTION_OFF\)/) });
+      expect(await direct.db.select().from(schema.entryExecutions).where(eq(schema.entryExecutions.intentId, intent.id))).toHaveLength(0);
+    } finally {
+      process.env.MAKER_EXECUTION = 'on';
+    }
+  });
+});
+
+describe('maker take profit (resting Post Only closing legs)', () => {
+  async function openWithLegs() {
+    await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT);
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+    await step(2);
+    const p = (await openPos(idA))!;
+    return { x, intent, p };
+  }
+
+  it('split targets become one Post Only CLOSE leg each, batched, linked to position and target; software trigger skips them', async () => {
+    const { x, p } = await openWithLegs();
+    const legs = await legsOf(p.id);
+    const ts = await targets(p.id);
+    expect(ts.map((t) => [t.levelId, t.execution])).toEqual([
+      ['t1', 'EXCHANGE_LIMIT'],
+      ['t2', 'EXCHANGE_LIMIT']
+    ]);
+    expect(legs.map((l) => [l.targetLevelId, l.status, D(l.price!).toFixed(), D(l.requestedContracts).toFixed()])).toEqual(ts.map((t) => [t.levelId, 'OPEN', D(t.triggerPrice).toFixed(), D(t.plannedContracts).toFixed()]));
+    expect(legs.reduce((s, l) => s.plus(l.requestedContracts), D(0)).lte(p.contracts)).toBe(true);
+    expect(x.batches).toHaveLength(1);
+    expect(x.batches[0]!.orderList).toEqual(expect.arrayContaining([expect.objectContaining({ side: 'BUY', tradeSide: 'CLOSE', positionId: p.exchangePositionRef, effect: 'POST_ONLY', orderType: 'LIMIT' })]));
+    // A price through the first target does not make the software path close it at market.
+    await bitunixQuote('64700', '64700.5', '64700');
+    await step(1);
+    expect(market(x).filter((o) => o.tradeSide === 'CLOSE')).toHaveLength(0);
+    const r = await call(legsRoute.GET, { path: '/x', cookie: cookies.a, params: { id: p.id } });
+    expect(r.body.targets[0]).toMatchObject({ label: 'Fixed TP pending (resting limit)' });
+    expect((await call(legsRoute.GET, { path: '/x', cookie: cookies.b, params: { id: p.id } })).status).toBe(404);
+  });
+
+  it('partial and full leg fills are booked once per trade; repeated runs do not double count; the stop follows the remainder', async () => {
+    const { x, p } = await openWithLegs();
+    const [l1] = await legsOf(p.id);
+    x.fillResting(l1!.clientOrderId, '0.0005');
+    await step(5);
+    await step(5);
+    let [t1] = await targets(p.id);
+    expect(t1).toMatchObject({ status: 'PARTIAL', filledContracts: '0.000500000000' });
+    const exits1 = await direct.db.select().from(schema.positionExits).where(eq(schema.positionExits.positionId, p.id));
+    expect(exits1).toHaveLength(1);
+    expect(exits1[0]).toMatchObject({ reason: 'TAKE_PROFIT', exchangeFillId: expect.stringMatching(/^bitunix-trade:/) });
+    x.fillResting(l1!.clientOrderId, '1');
+    await step(5);
+    [t1] = await targets(p.id);
+    expect(t1).toMatchObject({ status: 'DONE' });
+    expect(await direct.db.select().from(schema.positionExits).where(eq(schema.positionExits.positionId, p.id))).toHaveLength(2);
+    expect((await legsOf(p.id))[0]).toMatchObject({ status: 'FILLED', makerContracts: t1!.plannedContracts });
+    expect(await openPos(idA)).toMatchObject({ protectionStatus: 'PROTECTED' });
+  });
+
+  it('a refused batch child returns its target to the software path (reported); the other leg still rests', async () => {
+    await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT);
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    // Refuse whichever child comes second in the batch.
+    const realPost = x.post.bind(x);
+    x.post = async (path: string, body: Record<string, unknown>) => {
+      if (path.endsWith('/batch_order')) {
+        const list = body.orderList as { clientId: string }[];
+        x.nextBatch = { refuse: { [list[1]!.clientId]: { code: 30013, msg: 'Exceeded the maximum order quantity' } } };
+      }
+      return realPost(path, body);
+    };
+    x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+    await step(2);
+    x.post = realPost;
+    const p = (await openPos(idA))!;
+    const ts = await targets(p.id);
+    expect(ts.map((t) => t.execution)).toEqual(['EXCHANGE_LIMIT', 'SOFTWARE']);
+    expect(ts[1]!.executionNote).toMatch(/Limit refused \(BITUNIX_30013\)/);
+    expect((await legsOf(p.id)).map((l) => l.status)).toEqual(['OPEN', 'REJECTED']);
+  });
+
+  it('an already executable target closes only its share at market (reason recorded); the next target rests', async () => {
+    await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT);
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+    x.setBook('BTCUSDT', [['64700', '1']], [['64700.5', '1']]); // beyond t1 (≈64639.8), below t2
+    await bitunixQuote('64700', '64700.5', '64700');
+    await step(2);
+    const p = (await openPos(idA))!;
+    const [t1, t2] = await targets(p.id);
+    expect(t1).toMatchObject({ status: 'DONE', execution: 'SOFTWARE', executionNote: expect.stringMatching(/^ALREADY_EXECUTABLE_TARGET/) });
+    const close = market(x).filter((o) => o.tradeSide === 'CLOSE');
+    expect(close).toHaveLength(1);
+    expect(close[0]!.qty).toBe(D(t1!.plannedContracts).toFixed());
+    await step(3);
+    expect((await targets(p.id))[1]).toMatchObject({ execution: 'EXCHANGE_LIMIT' });
+    expect((await legsOf(p.id)).filter((l) => l.targetLevelId === 't2' && l.status === 'OPEN')).toHaveLength(1);
+    void t2;
+  });
+
+  it('an urgent full close while legs rest: legs cancelled and confirmed first, a racing leg fill booked, then market close of what is left; no reverse position', async () => {
+    const { x, p } = await openWithLegs();
+    const legs = await legsOf(p.id);
+    x.fillDuringCancel = '0.0005'; // the first leg fills while its cancel is processed
+    await direct.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(schema.positions).where(eq(schema.positions.id, p.id)).for('update');
+      expect(await requestExit(tx, { position: row!, reason: 'MANUAL_CLOSE', now: clock.now })).toMatchObject({ status: 'REQUESTED' });
+    });
+    await step(0);
+    expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: legs.map((l) => ({ clientId: l.clientOrderId })) });
+    const close = market(x).filter((o) => o.tradeSide === 'CLOSE');
+    expect(close).toHaveLength(1);
+    expect(close[0]!.qty).toBe(D(p.contracts).minus('0.0005').toFixed());
+    const [after] = await direct.db.select().from(schema.positions).where(eq(schema.positions.id, p.id));
+    expect(after).toMatchObject({ status: 'CLOSED', contracts: '0.000000000000' });
+    expect(x.legOf('BTCUSDT', 'LONG')).toBeUndefined();
+    expect(x.legOf('BTCUSDT', 'SHORT')).toBeUndefined();
+    expect((await legsOf(p.id)).every((l) => ['CANCELED', 'FILLED'].includes(l.status))).toBe(true);
+    const exits = await direct.db.select().from(schema.positionExits).where(eq(schema.positionExits.positionId, p.id));
+    expect(exits.map((e) => e.reason).sort()).toEqual(['MANUAL_CLOSE', 'TAKE_PROFIT']);
+  });
+
+  it('rollback: with MAKER_EXECUTION off, resting legs are cancelled and their targets return to the software path', async () => {
+    const { x, p } = await openWithLegs();
+    process.env.MAKER_EXECUTION = 'off';
+    try {
+      await step(5);
+      await step(2);
+      expect((await legsOf(p.id)).every((l) => l.status === 'CANCELED')).toBe(true);
+      expect((await targets(p.id)).map((t) => t.execution)).toEqual(['SOFTWARE', 'SOFTWARE']);
+      expect(x.cancels.length).toBeGreaterThan(0);
+    } finally {
+      process.env.MAKER_EXECUTION = 'on';
+    }
+  });
+
+  it('closed outside the target legs (stop on the exchange): the leftover legs are cancelled by client ID during cleanup', async () => {
+    const { x, p } = await openWithLegs();
+    const legs = await legsOf(p.id);
+    // TrendPilot records the close (as the sync would) → the take-profit job cleans up.
+    await direct.db.update(schema.positions).set({ status: 'CLOSED', contracts: '0' }).where(eq(schema.positions.id, p.id));
+    await direct.db.transaction(async (tx) => {
+      const { scheduleTakeProfitSync } = await import('@trendpilot/db');
+      await scheduleTakeProfitSync(tx, p.id, clock.now);
+    });
+    await step(0);
+    expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: legs.map((l) => ({ clientId: l.clientOrderId })) });
+    await step(2);
+    expect((await legsOf(p.id)).every((l) => l.status === 'CANCELED')).toBe(true);
+  });
+});
