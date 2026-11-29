@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { sql } from 'drizzle-orm';
-import { BitunixAccountSupervisor, codeRevision, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
+import { BitunixAccountSupervisor, codeRevision, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
 import { assertLiveTransportAllowed } from '@trendpilot/domain';
 
 /**
@@ -158,7 +158,25 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       log(`live sync failed: ${(e as Error).message}`);
     }
   };
-  const syncTimer = opts.processJobs === false ? null : setInterval(() => (syncBusy = syncBusy.then(syncLive)), Number(env.LIVE_SYNC_MS ?? 30_000));
+  const syncTimer = opts.processJobs === false ? null : setInterval(() => (syncBusy = syncBusy.then(syncLive).then(recoverHalts)), Number(env.LIVE_SYNC_MS ?? 30_000));
+  // Temporary automatic halts (UNCERTAIN_ORDER, PROTECTION_FAILURE with a stop found, cleared drift)
+  // are lifted once the exchange's records confirm recovery; operator / investor halts never are.
+  // Real time: the decision compares with sync times written in real time.
+  const halts = new Map<string, string>();
+  const recoverHalts = async () => {
+    if (stopping) return;
+    try {
+      for (const r of await recoverAutomaticHalts(handle.db, new Date())) {
+        const line = `${r.outcome}: ${r.note}`;
+        if (r.outcome === 'RECOVERED') halts.delete(r.connectionId);
+        else if (halts.get(r.connectionId) === line) continue; // log changes, not every identical check
+        else halts.set(r.connectionId, line);
+        log(`halt recovery ${r.exchange} ${r.connectionId}: ${line}`);
+      }
+    } catch (e) {
+      log(`halt recovery failed: ${(e as Error).message}`);
+    }
+  };
   // Bitunix (read-only): one authenticated private WebSocket per verified Bitunix connection plus
   // REST reconciliation into the exchange account mirror. Queries only; no order path exists.
   const bitunixMode = bitunixPrivateSyncMode(env);

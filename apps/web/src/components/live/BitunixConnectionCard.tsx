@@ -10,6 +10,7 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusPill } from '../ui/StatusPill';
 import { TextField } from '../ui/TextField';
 import { connectionStatusLabel, positionModeLabel } from './connectionLabels';
+import { HaltDiagnosis, type HaltView, type LastHaltView } from './HaltDiagnosis';
 
 export interface BitunixConnectionView {
   id: string;
@@ -23,6 +24,8 @@ export interface BitunixConnectionView {
   liveEnabled?: boolean;
   entriesHalted?: boolean;
   haltReason?: string | null;
+  halt?: HaltView | null;
+  lastHalt?: LastHaltView | null;
 }
 
 export interface BitunixAccountView {
@@ -102,6 +105,7 @@ export function BitunixConnectionCard({ initial, account: initialAccount }: { in
           <Row label="Approved by administrator">{c.approved ? 'Approved' : 'Not yet'}</Row>
           <Row label="Your Bitunix Live activation">{c.liveEnabled ? 'On' : 'Off'}</Row>
           {c.entriesHalted && <Row label="Bitunix Live entries">{`Halted${c.haltReason ? ` (${c.haltReason})` : ''}`}</Row>}
+          <HaltDiagnosis halt={c.halt} reason={c.haltReason} lastHalt={c.lastHalt} testId="bitunix-halt-diagnosis" />
           <Row label="Account reference">{c.accountRef}</Row>
           <Row label="API key">
             <span className="font-mono">{c.keyFingerprint}</span>

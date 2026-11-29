@@ -36,6 +36,7 @@ import { openLighterOrderTransport } from './lighterPrivate';
 import { LIGHTER_EVIDENCE_PURPOSES, lighterEvidenceHash, lighterLiveRefusal, lighterLiveScope, type LighterScopeTarget } from './lighterLiveScope';
 import { lighterVenue } from './lighterOrders';
 import { lighterMarketOf } from './lighterSync';
+import { HALT_RECOVERY_TEXT, haltKindOf, haltOriginOf, haltRecoveryPolicy, haltRefOf } from './haltRecovery';
 
 /**
  * Live mode (OPS-01/02/03): exchange connections, the platform switch, the contract allowlist,
@@ -315,14 +316,45 @@ export async function resolveAccountVenue(
 
 /* ───────────────────────── Live guard ───────────────────────── */
 
-/** Halts new Live entries for one connection (operator, investor or the system). Closes keep working. */
+/**
+ * Halts new Live entries for one connection (operator, investor or the system). Closes keep working.
+ * Records who halted (origin), the order it refers to and whether the worker may lift it once a
+ * reconciliation confirms recovery (AUTO) or only an administrator may (MANUAL; haltRecovery.ts).
+ * A halt already in place keeps its reason, except that a MANUAL halt (operator, investor, or a
+ * genuine problem) replaces a temporary AUTO one, so it can never be lifted automatically.
+ */
 export async function haltConnectionEntries(db: Executor, ownerId: string, reason: string, actorUserId: string | null, correlationId = 'live', exchange: ExchangeId = LIVE_EXCHANGE): Promise<void> {
+  const origin = haltOriginOf(reason, actorUserId);
+  const recovery = haltRecoveryPolicy(reason, origin);
+  const scope = and(eq(exchangeConnections.ownerId, ownerId), eq(exchangeConnections.exchange, exchange));
+  const [before] = await db.select({ id: exchangeConnections.id, entriesHalted: exchangeConnections.entriesHalted, haltReason: exchangeConnections.haltReason, haltRecovery: exchangeConnections.haltRecovery }).from(exchangeConnections).where(scope);
+  const replaces = !!before?.entriesHalted && before.haltRecovery === 'AUTO' && recovery === 'MANUAL';
   const rows = await db
     .update(exchangeConnections)
-    .set({ entriesHalted: true, haltReason: reason.slice(0, 200), haltedAt: new Date(), revision: sql`${exchangeConnections.revision} + 1`, updatedAt: sql`now()` })
-    .where(and(eq(exchangeConnections.ownerId, ownerId), eq(exchangeConnections.exchange, exchange), eq(exchangeConnections.entriesHalted, false)))
+    .set({
+      entriesHalted: true,
+      haltReason: reason.slice(0, 200),
+      haltedAt: new Date(),
+      haltOrigin: origin,
+      haltRef: haltRefOf(reason),
+      haltRecovery: recovery,
+      haltRecoveryNote: HALT_RECOVERY_TEXT[recovery],
+      haltCheckedAt: null,
+      revision: sql`${exchangeConnections.revision} + 1`,
+      updatedAt: sql`now()`
+    })
+    .where(and(scope, replaces ? and(eq(exchangeConnections.entriesHalted, true), eq(exchangeConnections.haltRecovery, 'AUTO')) : eq(exchangeConnections.entriesHalted, false)))
     .returning({ id: exchangeConnections.id });
-  if (rows[0]) await recordAudit(db, { actorUserId, action: 'LIVE_ENTRIES_HALT', targetType: 'exchange_connection', targetId: rows[0].id, result: 'SUCCESS', metadata: { reason }, correlationId });
+  if (rows[0])
+    await recordAudit(db, {
+      actorUserId,
+      action: 'LIVE_ENTRIES_HALT',
+      targetType: 'exchange_connection',
+      targetId: rows[0].id,
+      result: 'SUCCESS',
+      metadata: { reason, origin, recovery, exchange, ...(replaces ? { replaced: before!.haltReason } : {}) },
+      correlationId
+    });
 }
 
 /**
@@ -368,7 +400,10 @@ export function liveGuardedVenue(db: Db, inner: ExecutionVenue, o: { paperAccoun
       try {
         result = await inner.placeOpeningOrderWithStop(r);
       } catch (e) {
-        if (e instanceof UncertainSubmissionError) await halt(`UNCERTAIN_ORDER ${r.clientOrderId}`);
+        // Only a transmission in doubt halts the account. An order the exchange accepted whose final
+        // state is not visible yet stays unresolved on its own pair (ORDER_UNCERTAIN) and is settled by
+        // reconciliation; halting every entry for it stopped Bitunix trading daily (20–27 Nov 2026).
+        if (e instanceof UncertainSubmissionError && !e.accepted) await halt(`UNCERTAIN_ORDER ${r.clientOrderId}`);
         throw e;
       }
       if (result.status === 'REJECTED' && result.reason.startsWith(POSITION_MODE_MISMATCH)) {
@@ -436,6 +471,10 @@ export interface ConnectionDto {
   activatedAt: string | null;
   entriesHalted: boolean;
   haltReason: string | null;
+  /** Halt diagnosis: who halted, when, the order it refers to, and whether it recovers automatically. */
+  halt: { origin: string | null; kind: string; at: string | null; ref: string | null; recovery: string | null; recoveryNote: string | null; checkedAt: string | null } | null;
+  /** The most recent ended halt (origin, reason, ref, haltedAt, resumedAt, resumedBy AUTO|OPERATOR, note). */
+  lastHalt: Record<string, unknown> | null;
   lastSyncAt: string | null;
   lastSyncError: string | null;
   /** Last sync that completed every MEXC query. */
@@ -463,6 +502,10 @@ export const connectionDto = (c: ConnectionRow): ConnectionDto => ({
   activatedAt: c.activatedAt?.toISOString() ?? null,
   entriesHalted: c.entriesHalted,
   haltReason: c.haltReason,
+  halt: c.entriesHalted
+    ? { origin: c.haltOrigin, kind: haltKindOf(c.haltReason), at: c.haltedAt?.toISOString() ?? null, ref: c.haltRef, recovery: c.haltRecovery, recoveryNote: c.haltRecoveryNote, checkedAt: c.haltCheckedAt?.toISOString() ?? null }
+    : null,
+  lastHalt: c.lastHalt && Object.keys(c.lastHalt as object).length ? (c.lastHalt as Record<string, unknown>) : null,
   lastSyncAt: c.lastSyncAt?.toISOString() ?? null,
   lastSyncError: c.lastSyncError,
   lastSyncOkAt: c.lastSyncOkAt?.toISOString() ?? null,
@@ -707,7 +750,21 @@ export async function resumeConnectionEntries(db: Db, adminId: string, connectio
     if ((conn.drift as unknown[]).length) throw new DomainError(409, ErrorCode.CONFLICT, 'MEXC and TrendPilot disagree on this account (drift). Resolve it before resuming entries.');
     const [u] = await tx
       .update(exchangeConnections)
-      .set({ entriesHalted: false, haltReason: null, haltedAt: null, revision: sql`${exchangeConnections.revision} + 1`, updatedAt: sql`now()` })
+      .set({
+        entriesHalted: false,
+        haltReason: null,
+        haltedAt: null,
+        haltOrigin: null,
+        haltRef: null,
+        haltRecovery: null,
+        haltRecoveryNote: null,
+        haltCheckedAt: null,
+        ...(conn.entriesHalted
+          ? { lastHalt: { origin: conn.haltOrigin, reason: conn.haltReason, ref: conn.haltRef, haltedAt: conn.haltedAt?.toISOString() ?? null, resumedAt: new Date().toISOString(), resumedBy: 'OPERATOR', note: note.slice(0, 300) } }
+          : {}),
+        revision: sql`${exchangeConnections.revision} + 1`,
+        updatedAt: sql`now()`
+      })
       .where(eq(exchangeConnections.id, connectionId))
       .returning();
     await recordAudit(tx, { actorUserId: adminId, action: 'ADMIN_LIVE_ENTRIES_RESUME', targetType: 'exchange_connection', targetId: connectionId, result: 'SUCCESS', metadata: { note: note.slice(0, 300) }, correlationId });

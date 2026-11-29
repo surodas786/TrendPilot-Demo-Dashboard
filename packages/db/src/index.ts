@@ -43,6 +43,7 @@ export * from './live/mexcVenue';
 export * from './live/pilot';
 export * from './live/liveMode';
 export * from './live/liveSync';
+export * from './live/haltRecovery';
 export * from './venue/paper';
 export * from './venue/select';
 export * from './venue/types';

@@ -33,7 +33,23 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
   settings: Record<string, { marginMode: string; longLeverage: number; shortLeverage: number }> = {};
   fillPrice: Record<string, string> = { BTCUSDT: '64000', XAUUSDT: '3866.2' };
   /** Next placement: fill fraction (1 = full, 0 = none), TP/SL attach (NO / LATE n reads), outcome. */
-  next: { fillFraction?: string; attachStop?: 'YES' | 'NO'; stopVisibleAfterReads?: number; timeout?: 'BEFORE_ACCEPT' | 'AFTER_ACCEPT'; rejectCode?: number; duplicate?: boolean; lookupsFailAfterAccept?: number } = {};
+  next: {
+    fillFraction?: string;
+    attachStop?: 'YES' | 'NO';
+    stopVisibleAfterReads?: number;
+    timeout?: 'BEFORE_ACCEPT' | 'AFTER_ACCEPT';
+    rejectCode?: number;
+    duplicate?: boolean;
+    lookupsFailAfterAccept?: number;
+    /** Read-after-write lag (production 20–27 Nov 2026): the next N order-detail reads still say NEW, unfilled. */
+    detailPendingReads?: number;
+    /** The next N pending-position reads do not list the leg this order opened yet. */
+    legHiddenReads?: number;
+  } = {};
+  /** Remaining lagging reads (set from `next` when an order is placed; tests may change them). */
+  detailPending = 0;
+  legHidden = 0;
+  private hiddenLeg: string | null = null;
   /** The next N get_order_detail reads fail with a network error (lookups unavailable). */
   detailFailures = 0;
   /** Exchange clock (tests set it to their own clock). */
@@ -53,6 +69,9 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
     this.modifies = [];
     this.modifyOutcome = 'APPLY';
     this.detailFailures = 0;
+    this.detailPending = 0;
+    this.legHidden = 0;
+    this.hiddenLeg = null;
   }
 
   setSettings(symbol: string, s: { marginMode?: string; longLeverage?: number; shortLeverage?: number } = {}): void {
@@ -79,6 +98,10 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
         const o = params.clientId ? this.orders.get(String(params.clientId)) : [...this.orders.values()].find((x) => x.orderId === params.orderId);
         if (!o) throw new BitunixPrivateError('GET get_order_detail: Order not found, please try it later (code 20007)', 'API', 20007);
         const { tradeSide: _t, positionId: _p, ...rest } = o;
+        if (this.detailPending > 0) {
+          this.detailPending -= 1;
+          return { ...rest, status: 'NEW', tradeQty: '0', positionMode: this.mode, marginMode: 'ISOLATION', leverage: 10, effect: 'GTC', reduceOnly: false, fee: '0' } as T;
+        }
         return { ...rest, positionMode: this.mode, marginMode: 'ISOLATION', leverage: 10, effect: 'GTC', reduceOnly: false, fee: '0.01' } as T;
       }
       case '/api/v1/futures/trade/get_history_trades':
@@ -86,6 +109,13 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
           this.calls.push({ path, params });
           const rows = this.trades.filter((t) => t.orderId === params.orderId);
           return { tradeList: rows, total: rows.length } as T;
+        }
+        return super.get<T>(path, params);
+      case '/api/v1/futures/position/get_pending_positions':
+        if (this.hiddenLeg && this.legHidden > 0) {
+          this.legHidden -= 1;
+          const rows = await super.get<Record<string, unknown>[]>(path, params);
+          return rows.filter((p) => p.positionId !== this.hiddenLeg) as T;
         }
         return super.get<T>(path, params);
       case '/api/v1/futures/tpsl/get_pending_orders':
@@ -177,6 +207,9 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
       this.trades.push({ tradeId: String(800_000_000_000 + this.seq++), orderId: order.orderId, positionId: order.positionId, symbol, side, qty: filled.toFixed(), price, fee: D(filled).times(price).times('0.0006').toFixed(), realizedPNL: realizedPNL === '0' && tradeSide === 'CLOSE' ? '0.0000001' : realizedPNL, reduceOnly: false, clientId, ctime: now });
     }
     if (n.lookupsFailAfterAccept) this.detailFailures = n.lookupsFailAfterAccept;
+    this.detailPending = n.detailPendingReads ?? 0;
+    this.legHidden = n.legHiddenReads ?? 0;
+    this.hiddenLeg = n.legHiddenReads && tradeSide === 'OPEN' ? (order.positionId ?? null) : null;
     if (n.timeout === 'AFTER_ACCEPT') throw new BitunixPrivateError('POST place_order: timed out', 'TIMEOUT');
     if (n.duplicate) throw new BitunixPrivateError('POST place_order: Client ID duplicate (code 30042)', 'API', 30042);
     return { orderId: order.orderId, clientId } as T;
