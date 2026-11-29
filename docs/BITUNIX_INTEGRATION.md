@@ -231,6 +231,8 @@ responses captured from the live public API on the same day.
 | TP/SL resize | Implemented behind `BITUNIX_TPSL_RESIZE` (unverified). It needs pilot evidence that modify keeps the order and applies atomically. Until then a fixed-quantity stop after a partial close follows the existing recovery. |
 | Funding | Daily Bitunix funding stays unknown unless Bitunix publishes settlement records. |
 
+Maker-first execution (Post Only entries and limit take profit, behind `MAKER_EXECUTION`): see [MAKER_EXECUTION.md](MAKER_EXECUTION.md).
+
 Docs: [sign](https://www.bitunix.com/api-docs/futures/common/sign.html) ·
 [position mode](https://www.bitunix.com/api-docs/futures/account/get_position_mode.html) ·
 [single account](https://www.bitunix.com/api-docs/futures/account/get_single_account.html) ·

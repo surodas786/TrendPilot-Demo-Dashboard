@@ -1,6 +1,7 @@
-import { Decimal } from '@trendpilot/domain';
+import { Decimal, MAKER_POLICY, type OrderBook } from '@trendpilot/domain';
 import type { CloseResult, OpeningRequest, SimResult, VenueDiagnostics } from '../paper/simulator';
-import type { CloseRequest, ExecutionVenue, ProtectionState } from '../venue/types';
+import type { CloseRequest, ExecutionVenue, LegProtection, LimitOrderRequest, LimitPlacement, MakerVenueOps, ProtectionState, VenueOrderState, VenueTrade } from '../venue/types';
+import { BitunixPublicClient } from '../market/bitunixPublic';
 import { normalizeBitunixOrder, readHistoryTrades, readPendingPositions, readPendingTpsl, type BitunixOrder, type BitunixPosition, type BitunixTpsl } from './bitunixAccount';
 import {
   BITUNIX_PRIVATE_DEFAULT_BASE_URL,
@@ -52,12 +53,24 @@ import { UncertainSubmissionError } from './mexcVenue';
  */
 
 export const BITUNIX_PLACE_ORDER_PATH = '/api/v1/futures/trade/place_order';
-/** The only order-changing path the order transport may call. */
-export const BITUNIX_ORDER_PATHS: RegExp[] = [/^\/api\/v1\/futures\/trade\/place_order$/, /^\/api\/v1\/futures\/tpsl\/modify_order$/];
+/** Maker execution: Post Only limits in batches (≤ 5 per request, 2 req/s per UID) and cancels of TrendPilot's own orders by client ID. */
+export const BITUNIX_BATCH_ORDER_PATH = '/api/v1/futures/trade/batch_order';
+export const BITUNIX_CANCEL_ORDERS_PATH = '/api/v1/futures/trade/cancel_orders';
+export const BITUNIX_BATCH_LIMIT = 5;
+/**
+ * The only order-changing paths the order transport may call. cancel_all_orders, flash close,
+ * close-all, position-mode, leverage and margin-mode changes are never on this list.
+ */
+export const BITUNIX_ORDER_PATHS: RegExp[] = [
+  /^\/api\/v1\/futures\/trade\/place_order$/,
+  /^\/api\/v1\/futures\/tpsl\/modify_order$/,
+  /^\/api\/v1\/futures\/trade\/batch_order$/,
+  /^\/api\/v1\/futures\/trade\/cancel_orders$/
+];
 /** Fixed-quantity TP/SL resize after a partial close (documented: modify by TP/SL orderId). */
 export const BITUNIX_TPSL_MODIFY_PATH = '/api/v1/futures/tpsl/modify_order';
 
-export type BitunixCapabilityId = 'BITUNIX_OPEN_WITH_ATTACHED_STOP' | 'BITUNIX_HEDGE_CLOSE_BY_POSITION' | 'BITUNIX_TPSL_RESIZE';
+export type BitunixCapabilityId = 'BITUNIX_OPEN_WITH_ATTACHED_STOP' | 'BITUNIX_HEDGE_CLOSE_BY_POSITION' | 'BITUNIX_TPSL_RESIZE' | 'BITUNIX_POST_ONLY_ENTRY' | 'BITUNIX_ORDER_CANCEL' | 'BITUNIX_LIMIT_TP_COEXISTENCE';
 
 const D = (v: Decimal.Value) => new Decimal(v);
 const num = (v: Decimal.Value) => new Decimal(v).toFixed();
@@ -192,6 +205,43 @@ export function buildBitunixCloseOrder(i: { symbol: string; positionSide: 'LONG'
   };
 }
 
+/**
+ * Post Only limit (maker execution). Same documented Hedge mapping as the market orders: open long
+ * BUY+OPEN, open short SELL+OPEN, close long BUY+CLOSE+positionId, close short SELL+CLOSE+positionId.
+ * `effect: POST_ONLY` is the documented maker-only instruction (a plain LIMIT can take liquidity).
+ * An OPEN carries the stop loss like the market entry.
+ */
+export function buildBitunixLimitOrder(i: {
+  symbol?: string;
+  action: 'OPEN' | 'CLOSE';
+  positionSide: 'LONG' | 'SHORT';
+  qty: string;
+  price: string;
+  clientId: string;
+  positionId?: string | null;
+  stopPrice?: string | null;
+  stopType?: 'MARK_PRICE' | 'LAST_PRICE' | null;
+}): Record<string, unknown> {
+  return {
+    ...(i.symbol ? { symbol: i.symbol } : {}),
+    qty: num(i.qty),
+    price: num(i.price),
+    side: i.positionSide === 'LONG' ? 'BUY' : 'SELL',
+    tradeSide: i.action,
+    ...(i.action === 'CLOSE' ? { positionId: i.positionId } : {}),
+    orderType: 'LIMIT',
+    effect: 'POST_ONLY',
+    clientId: i.clientId,
+    ...(i.action === 'OPEN' && i.stopPrice ? { slPrice: num(i.stopPrice), slStopType: i.stopType, slOrderType: 'MARKET' } : {})
+  };
+}
+
+/** Cancel TrendPilot's own orders by client ID (never orderId of an order TrendPilot did not place, never cancel-all). */
+export const buildBitunixCancelOrders = (symbol: string, clientIds: string[]) => ({ symbol, orderList: clientIds.map((clientId) => ({ clientId })) });
+
+/** An API refusal that says the Post Only order would have taken liquidity (no code is documented for it). */
+export const isPostOnlyRefusal = (e: BitunixPrivateError): boolean => e.kind === 'API' && /post[\s_-]?only|maker[\s_-]?only|would (immediately )?(match|take)/i.test(e.message);
+
 export interface TradingSetting {
   symbol: string;
   marginMode: string | null;
@@ -228,6 +278,8 @@ const FINAL = new Set(['FILLED', 'CANCELED', 'CANCELLED', 'PART_FILLED_CANCELED'
 export interface BitunixVenueOptions {
   requester: BitunixOrderRequester;
   contractFor: (instrumentId: string) => Promise<BitunixContractSpec>;
+  /** The Bitunix order book for a contract (default: public REST depth, 15 levels). */
+  depth?: (symbol: string) => Promise<OrderBook>;
   capabilities?: CapabilityState;
   confirm?: { attempts: number; delayMs: number };
   sleep?: (ms: number) => Promise<void>;
@@ -320,21 +372,22 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
     return { orderId: MISSING_STOP, clientOrderId: MISSING_STOP, triggerPrice: expected.price, basis: expected.basis, contracts: '0', reduceOnly: true };
   };
 
-  type Sent = ({ accepted: true } | { rejected: string }) & { diagnostics: VenueDiagnostics };
+  type Sent = ({ accepted: true; orderId?: string | null } | { rejected: string; error?: BitunixPrivateError }) & { diagnostics: VenueDiagnostics };
   /** Sends once. Timeout / network / 5xx / duplicate client ID → look it up by client ID; never resend. */
   const submit = async (clientId: string, body: Record<string, unknown>, context?: Record<string, unknown>): Promise<Sent> => {
     const request = { method: 'POST', path: BITUNIX_PLACE_ORDER_PATH, body, ...(context ? { context } : {}) };
     try {
       const data = await r.post<unknown>(BITUNIX_PLACE_ORDER_PATH, body);
-      return { accepted: true, diagnostics: { request, response: { code: 0, message: `accepted ${JSON.stringify(data ?? null).slice(0, 120)}` } } };
+      const orderId = data && typeof data === 'object' && 'orderId' in data ? String((data as { orderId: unknown }).orderId) : null;
+      return { accepted: true, orderId, diagnostics: { request, response: { code: 0, message: `accepted ${JSON.stringify(data ?? null).slice(0, 120)}` } } };
     } catch (e) {
       const be = e instanceof BitunixPrivateError ? e : null;
       const duplicate = be?.kind === 'API' && be.code === 30042;
       const uncertain = !be || duplicate || be.kind === 'TIMEOUT' || be.kind === 'NETWORK' || be.kind === 'PARSE' || (be.kind === 'HTTP' && (be.code ?? 0) >= 500) || (be.kind === 'API' && be.code === 10001);
-      if (!uncertain) return { rejected: be!.kind === 'API' ? `BITUNIX_${be!.code}` : `BITUNIX_${be!.kind}`, diagnostics: { request, response: { code: be!.code ?? be!.kind, message: bitunixMessage(be!) } } };
+      if (!uncertain) return { rejected: be!.kind === 'API' ? `BITUNIX_${be!.code}` : `BITUNIX_${be!.kind}`, error: be!, diagnostics: { request, response: { code: be!.code ?? be!.kind, message: bitunixMessage(be!) } } };
       // Bitunix may hold the order (or already holds one with this client ID): reconcile, don't resend.
       const found = await getOrder(clientId).catch(() => null);
-      if (found) return { accepted: true, diagnostics: { request, response: { code: duplicate ? 'DUPLICATE_FOUND' : 'UNCERTAIN_FOUND', message: (e as Error).message.slice(0, 200) } } };
+      if (found) return { accepted: true, orderId: found.orderId, diagnostics: { request, response: { code: duplicate ? 'DUPLICATE_FOUND' : 'UNCERTAIN_FOUND', message: (e as Error).message.slice(0, 200) } } };
       const u = new UncertainSubmissionError(clientId, (e as Error).message);
       u.diagnostics = { request, response: { code: be ? (be.kind === 'API' || be.kind === 'HTTP' ? (be.code ?? be.kind) : be.kind) : 'ERROR', message: (e as Error).message.slice(0, 200) } };
       throw u;
@@ -358,9 +411,226 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
     return { status: D(fill.contracts).gte(requested) ? 'FILLED' : 'PARTIAL', orderId: ord.orderId, clientOrderId: clientId, requested, fill };
   };
 
+  /* ─────────── Maker execution (Post Only limits, cancels, status, fills, leg protection) ─────────── */
+
+  const publicDepth = new BitunixPublicClient();
+  const depth = o.depth ?? ((symbol: string) => publicDepth.depth(symbol, String(MAKER_POLICY.bookDepthLevels) as '15'));
+  const isFinal = (status: string) => FINAL.has(status.toUpperCase());
+  const stateOf = (ord: BitunixOrder): VenueOrderState => ({
+    orderId: ord.orderId,
+    clientOrderId: ord.clientId ?? '',
+    status: ord.status.toUpperCase(),
+    final: isFinal(ord.status),
+    requestedContracts: ord.qty ?? '0',
+    filledContracts: ord.tradeQty ?? '0',
+    price: ord.requestedPrice
+  });
+  const onTick = (price: string, tick: string) => D(price).gt(0) && D(price).div(tick).isInteger();
+  const capabilityFor = (action: 'OPEN' | 'CLOSE'): string | null => {
+    const need: BitunixCapabilityId[] = action === 'OPEN' ? ['BITUNIX_OPEN_WITH_ATTACHED_STOP', 'BITUNIX_POST_ONLY_ENTRY'] : ['BITUNIX_HEDGE_CLOSE_BY_POSITION', 'BITUNIX_LIMIT_TP_COEXISTENCE'];
+    const missing = need.find((c) => !verified(c));
+    return missing ? `CAPABILITY_UNVERIFIED:${missing}` : null;
+  };
+
+  /**
+   * Checks before a limit is sent; returns the body to send or a refusal (nothing sent). OPEN: hedge
+   * mode, margin / leverage settings, quantity limits, stop rounding against the LIMIT price, margin.
+   * CLOSE: hedge mode, the stored leg (same positionId and side), quantity capped at the leg.
+   */
+  const prepareLimit = async (
+    c: BitunixContractSpec,
+    req: LimitOrderRequest,
+    ctx: { mode?: string | null; open?: BitunixPosition[] }
+  ): Promise<{ body: Record<string, unknown>; qty: string; context: Record<string, unknown> } | { refused: string }> => {
+    const cap = capabilityFor(req.action);
+    if (cap) return { refused: cap };
+    if (ctx.mode) return { refused: ctx.mode };
+    if (!onTick(req.price, c.priceTick)) return { refused: `PRICE_NOT_ON_TICK: ${req.price} (tick ${c.priceTick})` };
+    let qty = roundQtyDown(req.contracts, c.qtyStep);
+    if (req.action === 'OPEN') {
+      const issue = checkOpenQty(qty, c);
+      if (issue) return { refused: issue };
+      if (!req.stop || !req.leverage) return { refused: !req.stop ? 'STOP_REQUIRED' : 'LEVERAGE_REQUIRED' };
+      const stopType = slStopTypeOf(req.stop.basis);
+      if (!stopType) return { refused: `STOP_BASIS_UNSUPPORTED:${req.stop.basis}` };
+      const settings = parseTradingSettings(await r.get('/api/v1/futures/account/trading_settings', { symbols: c.symbol }), c.symbol);
+      const bad = checkTradingSettings(settings, req.positionSide, req.leverage, req.marginMode ?? 'ISOLATED');
+      if (bad) return { refused: bad };
+      // The stop must be valid against the resting price (Long below, Short above), never widened.
+      const sl = roundStop(req.positionSide, req.stop.price, c.priceTick, { bid: req.price, ask: req.price });
+      if (!sl.ok) return { refused: sl.reason };
+      const notional = D(qty).times(req.price);
+      const required = notional.div(req.leverage).plus(notional.times(c.takerFeeRate));
+      const acct = parseBitunixAccount(await r.get('/api/v1/futures/account', { marginCoin: 'USDT' }), 'USDT');
+      const available = acct ? D(acct.available).plus(Decimal.min(0, acct.crossUnrealizedPNL)) : D(0);
+      if (required.gt(available)) return { refused: `INSUFFICIENT_MARGIN: needs ${required.toDecimalPlaces(8).toFixed()} USDT, Bitunix shows ${available.toFixed()} available` };
+      return {
+        body: buildBitunixLimitOrder({ symbol: c.symbol, action: 'OPEN', positionSide: req.positionSide, qty, price: req.price, clientId: req.clientOrderId, stopPrice: sl.price, stopType }),
+        qty,
+        context: { settings, available: available.toFixed(), requiredMargin: required.toDecimalPlaces(8).toFixed() }
+      };
+    }
+    const open = ctx.open ?? (await legs(c.symbol));
+    const pos = req.positionRef ? open.find((p) => p.positionId === req.positionRef) : undefined;
+    if (!pos) return { refused: `REDUCE_ONLY_NO_POSITION: Bitunix holds no position ${req.positionRef ?? '(none stored)'} on ${c.symbol}` };
+    if (pos.side !== req.positionSide) return { refused: `CLOSE_POSITION_MISMATCH:SIDE: position ${pos.positionId} is ${pos.side}` };
+    qty = roundQtyDown(Decimal.min(qty, pos.qty), c.qtyStep);
+    if (D(qty).lte(0)) return { refused: `REDUCE_ONLY_NO_POSITION: leg ${pos.positionId} holds ${pos.qty}` };
+    if (D(qty).gt(c.maxQty)) return { refused: `QTY_ABOVE_MAX: ${qty} > ${c.maxQty}` };
+    return {
+      body: buildBitunixLimitOrder({ symbol: c.symbol, action: 'CLOSE', positionSide: req.positionSide, qty, price: req.price, clientId: req.clientOrderId, positionId: pos.positionId }),
+      qty,
+      context: { position: { positionId: pos.positionId, side: pos.side, qty: pos.qty } }
+    };
+  };
+
+  /** An accepted Post Only order that Bitunix cancelled at once with nothing filled counts as a Post Only rejection. */
+  const acceptedOrPostOnly = async (clientId: string, orderId: string | null, diagnostics: VenueDiagnostics): Promise<LimitPlacement> => {
+    const now = await getOrder(clientId).catch(() => null);
+    if (now && isFinal(now.status) && now.status.toUpperCase().startsWith('CANCEL') && (!now.tradeQty || D(now.tradeQty).isZero())) return { status: 'REJECTED', reason: 'POST_ONLY_CANCELED', postOnly: true, diagnostics };
+    return { status: 'ACCEPTED', orderId: now?.orderId ?? orderId, diagnostics };
+  };
+
+  type BatchAnswer = { successList?: { id?: unknown; orderId?: unknown; clientId?: unknown }[]; failureList?: { clientId?: unknown; errorMsg?: unknown; errorCode?: unknown }[] } | null;
+
+  const maker: MakerVenueOps = {
+    batchLimit: BITUNIX_BATCH_LIMIT,
+
+    async orderBook(instrumentId) {
+      const c = await o.contractFor(instrumentId);
+      return depth(c.symbol);
+    },
+
+    async placeLimit(req) {
+      const c = await o.contractFor(req.instrumentId);
+      const existing = await getOrder(req.clientOrderId);
+      if (existing) return { status: 'ACCEPTED', orderId: existing.orderId };
+      const prep = await prepareLimit(c, req, { mode: await hedgeOrRefusal() });
+      if ('refused' in prep) return { status: 'REJECTED', reason: prep.refused, postOnly: false, diagnostics: { request: null, response: { code: 'NOT_SENT', message: prep.refused.slice(0, 200) } } };
+      let sent: Sent;
+      try {
+        sent = await submit(req.clientOrderId, prep.body, prep.context);
+      } catch (e) {
+        if (e instanceof UncertainSubmissionError) return { status: 'UNCERTAIN', reason: e.message.slice(0, 200), ...(e.diagnostics ? { diagnostics: e.diagnostics } : {}) };
+        throw e;
+      }
+      if ('rejected' in sent) return { status: 'REJECTED', reason: sent.rejected, postOnly: !!sent.error && isPostOnlyRefusal(sent.error), diagnostics: sent.diagnostics };
+      return acceptedOrPostOnly(req.clientOrderId, sent.orderId ?? null, sent.diagnostics);
+    },
+
+    async placeLimitBatch(instrumentId, orders) {
+      if (orders.length > BITUNIX_BATCH_LIMIT) throw new BitunixPrivateError(`batch of ${orders.length} exceeds ${BITUNIX_BATCH_LIMIT}`, 'REFUSED');
+      const c = await o.contractFor(instrumentId);
+      const out: { clientOrderId: string; result: LimitPlacement }[] = [];
+      const mode = await hedgeOrRefusal();
+      const open = await legs(c.symbol);
+      const toSend: { req: LimitOrderRequest; body: Record<string, unknown> }[] = [];
+      for (const req of orders) {
+        const existing = await getOrder(req.clientOrderId);
+        if (existing) {
+          out.push({ clientOrderId: req.clientOrderId, result: { status: 'ACCEPTED', orderId: existing.orderId } });
+          continue;
+        }
+        const prep = await prepareLimit(c, req, { mode, open });
+        if ('refused' in prep) out.push({ clientOrderId: req.clientOrderId, result: { status: 'REJECTED', reason: prep.refused, postOnly: false } });
+        else {
+          const { symbol: _symbol, ...child } = prep.body;
+          void _symbol;
+          toSend.push({ req, body: child });
+        }
+      }
+      if (!toSend.length) return out;
+      const body = { symbol: c.symbol, orderList: toSend.map((t) => t.body) };
+      let data: BatchAnswer = null;
+      let failure: BitunixPrivateError | null = null;
+      try {
+        data = await r.post<BatchAnswer>(BITUNIX_BATCH_ORDER_PATH, body);
+      } catch (e) {
+        failure = e instanceof BitunixPrivateError ? e : new BitunixPrivateError((e as Error).message, 'NETWORK');
+      }
+      // A refusal of the whole request (parameter, batch size, permission) sent nothing; anything else is in doubt.
+      const deterministic = !!failure && failure.kind === 'API' && failure.code !== 10001 && failure.code !== 30042;
+      for (const t of toSend) {
+        const cid = t.req.clientOrderId;
+        const diagnostics: VenueDiagnostics = { request: { method: 'POST', path: BITUNIX_BATCH_ORDER_PATH, body: { symbol: c.symbol, orderList: [t.body] } }, response: { code: failure ? (failure.code ?? failure.kind) : 0, message: failure ? bitunixMessage(failure) : 'batch' } };
+        if (deterministic) {
+          out.push({ clientOrderId: cid, result: { status: 'REJECTED', reason: `BITUNIX_${failure!.code}`, postOnly: isPostOnlyRefusal(failure!), diagnostics } });
+          continue;
+        }
+        const ok = data?.successList?.find((x) => String(x.clientId ?? '') === cid);
+        const bad = data?.failureList?.find((x) => String(x.clientId ?? '') === cid);
+        if (ok) {
+          const id = ok.id ?? ok.orderId;
+          out.push({ clientOrderId: cid, result: await acceptedOrPostOnly(cid, id !== undefined && id !== null ? String(id) : null, diagnostics) });
+        } else if (bad) {
+          const msg = String(bad.errorMsg ?? 'rejected');
+          const code = Number(bad.errorCode);
+          const err = new BitunixPrivateError(`batch child: ${msg}`, 'API', Number.isFinite(code) ? code : undefined);
+          out.push({ clientOrderId: cid, result: { status: 'REJECTED', reason: `BITUNIX_${bad.errorCode ?? 'REJECTED'}`, postOnly: isPostOnlyRefusal(err), diagnostics: { ...diagnostics, response: { code: Number.isFinite(code) ? code : String(bad.errorCode ?? ''), message: msg.slice(0, 200) } } } });
+        } else {
+          // Neither listed nor refused (or the whole request is in doubt): look the child up, never resend.
+          const found = await getOrder(cid).catch(() => null);
+          out.push({ clientOrderId: cid, result: found ? { status: 'ACCEPTED', orderId: found.orderId, diagnostics } : { status: 'UNCERTAIN', reason: failure ? failure.message.slice(0, 200) : 'not in successList or failureList', diagnostics } });
+        }
+      }
+      return out;
+    },
+
+    async cancelOrders(instrumentId, clientOrderIds) {
+      // Not capability-gated: these are TrendPilot's own resting maker orders (placed only while the
+      // placement capabilities were verified). Cleanup and rollback must always be able to remove
+      // them; the order transport gate (LIVE_ORDER_TRANSPORT) still applies to every POST.
+      const c = await o.contractFor(instrumentId);
+      const out: { clientOrderId: string; accepted: boolean; reason?: string }[] = [];
+      for (let i = 0; i < clientOrderIds.length; i += BITUNIX_BATCH_LIMIT) {
+        const chunk = clientOrderIds.slice(i, i + BITUNIX_BATCH_LIMIT);
+        try {
+          const res = await r.post<BatchAnswer>(BITUNIX_CANCEL_ORDERS_PATH, buildBitunixCancelOrders(c.symbol, chunk));
+          for (const id of chunk) {
+            const bad = res?.failureList?.find((x) => String(x.clientId ?? '') === id);
+            out.push(bad ? { clientOrderId: id, accepted: false, reason: `BITUNIX_${bad.errorCode ?? 'REJECTED'}: ${String(bad.errorMsg ?? '')}`.slice(0, 200) } : { clientOrderId: id, accepted: true });
+          }
+        } catch (e) {
+          // In doubt: the order status read decides; a cancel is re-requested only within the bound.
+          for (const id of chunk) out.push({ clientOrderId: id, accepted: false, reason: `UNCERTAIN: ${(e as Error).message}`.slice(0, 200) });
+        }
+      }
+      return out;
+    },
+
+    async orderState(clientOrderId) {
+      const ord = await getOrder(clientOrderId);
+      return ord ? stateOf(ord) : null;
+    },
+
+    async orderTrades(orderId): Promise<VenueTrade[]> {
+      const trades = (await readHistoryTrades(r, { orderId }, { maxPages: 5 })).items.filter((t) => t.orderId === orderId);
+      return trades.map((t) => ({ tradeId: t.tradeId, orderId: t.orderId, qty: t.qty, price: t.price, fee: t.fee, roleType: t.roleType, realizedPnl: t.realizedPNL, filledAt: new Date(t.ctimeMs ?? Date.now()) }));
+    },
+
+    async legProtection(instrumentId, side, positionRef): Promise<LegProtection | null> {
+      const c = await o.contractFor(instrumentId);
+      const leg = (await legs(c.symbol)).find((p) => p.side === side && (!positionRef || p.positionId === positionRef));
+      if (!leg) return null;
+      const stops = (await readPendingTpsl(r)).items.filter((t) => t.symbol === c.symbol && t.positionId === leg.positionId && t.slPrice !== null);
+      const whole = stops.find((t) => t.slQty === null);
+      const covered = whole ? D(leg.qty) : stops.reduce((sum, t) => sum.plus(t.slQty ?? 0), D(0));
+      const first = whole ?? stops[0];
+      return {
+        positionRef: leg.positionId,
+        legContracts: leg.qty,
+        stopContracts: Decimal.min(covered, leg.qty).toFixed(),
+        stopRef: first ? stopRef(first.id) : null,
+        triggerPrice: first?.slPrice ?? null,
+        basis: first ? basisOf(first.slStopType) : null
+      };
+    }
+  };
+
   return {
     kind: 'BITUNIX_PRIVATE',
     reconcileGraceMs: 30_000,
+    maker,
 
     async placeOpeningOrderWithStop(req: OpeningRequest): Promise<SimResult> {
       const reject = (reason: string): SimResult => ({ status: 'REJECTED', orderId: '', clientOrderId: req.clientOrderId, reason });

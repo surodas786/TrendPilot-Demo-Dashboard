@@ -39,6 +39,10 @@ const describe = (r: ProcessResult) =>
           ? `job ${r.job?.id} ${r.outcome}: funding ${r.funding.settledAt} positions=${r.funding.positions} booked=${r.funding.booked} alreadyBooked=${r.funding.alreadyBooked}${r.funding.noMark ? ` noMark=${r.funding.noMark}` : ''}`
         : r.reverse
           ? `job ${r.job?.id} ${r.outcome}: reversal for close ${r.reverse.closeIntentId} ${r.reverse.outcome}${r.reverse.reason ? ` (${r.reverse.reason})` : ''}${r.reverse.intentId ? ` order=${r.reverse.intentId}` : ''}`
+          : r.maker
+            ? `job ${r.job?.id} ${r.outcome}: maker entry ${r.maker.intentId} ${r.maker.phase} ${r.maker.action}${r.maker.detail ? ` (${r.maker.detail})` : ''}`
+          : r.takeProfit
+            ? `job ${r.job?.id} ${r.outcome}: limit take profit ${r.takeProfit.positionId} placed=${r.takeProfit.placed} rejected=${r.takeProfit.rejected} cancelled=${r.takeProfit.cancelled} marketFallbacks=${r.takeProfit.marketFallbacks} software=${r.takeProfit.software}${r.takeProfit.note ? ` (${r.takeProfit.note})` : ''}`
           : r.submit
       ? `job ${r.job?.id} ${r.outcome}: paper order ${r.submit.intentId} ${r.submit.state}${r.submit.reason ? ` (${r.submit.reason})` : ''}${r.submit.positionId ? ` position=${r.submit.positionId}` : ''}${r.submit.reconciled ? ' [reconciled with simulator]' : ''}`
       : `job ${r.job?.id} ${r.outcome}${r.error ? `: ${r.error}` : ''}`;

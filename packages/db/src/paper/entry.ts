@@ -8,6 +8,7 @@ import {
   trailingActivationPrice,
   ENTRY_REASON_TEXT,
   entryGate,
+  executionOf,
   evaluatePaperEntry,
   type EntryEvaluation,
   localTime,
@@ -22,7 +23,7 @@ import {
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { enqueueJob, completeJob, type JobRow } from '../jobs';
-import { fills, instruments, marketQuotes, orderBlocks, orderIntents, positions, positionTargets, signalDecisions, signalEvents, strategyVersions } from '../schema';
+import { entryExecutions, fills, instruments, marketQuotes, orderBlocks, orderIntents, positions, positionTargets, signalDecisions, signalEvents, strategyVersions } from '../schema';
 import { accountExchangeFor, availableOf, book, lockPaperAccount, type PaperAccountRow } from './accounts';
 import { latestQuote, loadClosedCandles } from './market';
 import { instrumentSpec, lighterSpecGap } from './spec';
@@ -33,6 +34,9 @@ import { requestExit } from './exits';
 import { effectiveExitPlan, latestCommonExit } from '../repos/commonExit';
 import type { EffectiveExitPlanDto } from '@trendpilot/domain';
 import { newClientOrderId } from './clientOrderId';
+import { makerSupportForAccount } from '../live/makerAvailability';
+import { startMakerEntry } from '../live/makerEntry';
+import { scheduleTakeProfitSync } from '../live/takeProfitLimits';
 
 /**
  * STR-01/02 paper entries from a confirmed flat scope (EXE-01…04, ARC-02).
@@ -108,7 +112,9 @@ function snapshotOf(block: BlockRow, version: VersionRow, side: 'LONG' | 'SHORT'
       weekdays: block.weekdays,
       tradingWindow: windowOf(block),
       timezone: block.timezone,
-      risk: block.risk
+      risk: block.risk,
+      /** Order execution in force for this entry (null = market, the behaviour before maker execution). */
+      execution: block.execution ?? null
     },
     strategyVersion: { id: version.id, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
   };
@@ -467,11 +473,17 @@ async function release(tx: Executor, intent: IntentRow, state: 'CANCELLED' | 'EX
  * exchange reconciliation (REST sync, private order push, ops recovery) passes null. Whoever gets
  * the lock first books; the other finds the intent FILLED or REJECTED and books nothing.
  */
-export async function recordOpeningOutcome(db: Db, job: JobRow | null, intent: IntentRow, sim: SimResult, now: Date, reconciled: boolean, venue: ExecutionVenue): Promise<SubmitSummary> {
-  return record(db, job, intent, sim, now, reconciled, venue);
+export async function recordOpeningOutcome(db: Db, job: JobRow | null, intent: IntentRow, sim: SimResult, now: Date, reconciled: boolean, venue: ExecutionVenue, extras: RecordExtras = {}): Promise<SubmitSummary> {
+  return record(db, job, intent, sim, now, reconciled, venue, extras);
 }
 
-async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimResult, now: Date, reconciled: boolean, venue: ExecutionVenue): Promise<SubmitSummary> {
+/** Maker entries: one fill row per exchange order (the aggregate prices the position), and a hook in the booking transaction. */
+export interface RecordExtras {
+  fillRows?: { fillId: string; contracts: string; price: string; fee: string; filledAt: Date }[];
+  inTx?: (tx: Executor, positionId: string | null) => Promise<void>;
+}
+
+async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimResult, now: Date, reconciled: boolean, venue: ExecutionVenue, extras: RecordExtras = {}): Promise<SubmitSummary> {
   return db.transaction(async (tx) => {
     const [cur] = await tx.select().from(orderIntents).where(eq(orderIntents.id, intent.id)).for('update');
     if (!(UNRESOLVED as readonly string[]).includes(cur!.state)) {
@@ -489,17 +501,20 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
         .where(eq(orderIntents.id, cur!.id));
     if (sim.status === 'REJECTED') {
       await release(tx, cur!, 'REJECTED', sim.reason, now);
+      await extras.inTx?.(tx, null);
       if (job) await completeJob(tx, job);
       return { intentId: intent.id, state: 'REJECTED', reason: sim.reason, reconciled };
     }
 
     const account = { id: cur!.paperAccountId, ownerId: cur!.ownerId };
     const f = sim.fill;
-    // EXE-04: fills are deduplicated by venue fill ID within the account.
-    await tx
-      .insert(fills)
-      .values({ ownerId: cur!.ownerId, paperAccountId: cur!.paperAccountId, intentId: cur!.id, exchangeFillId: f.fillId, side: cur!.side, contracts: f.contracts, price: f.price, fee: f.fee, filledAt: f.filledAt })
-      .onConflictDoNothing();
+    // EXE-04: fills are deduplicated by venue fill ID within the account. A maker entry books one row
+    // per exchange order (`bitunix:<orderId>`, the key the position sync recognises as opening).
+    for (const row of extras.fillRows ?? [f])
+      await tx
+        .insert(fills)
+        .values({ ownerId: cur!.ownerId, paperAccountId: cur!.paperAccountId, intentId: cur!.id, exchangeFillId: row.fillId, side: cur!.side, contracts: row.contracts, price: row.price, fee: row.fee, filledAt: row.filledAt })
+        .onConflictDoNothing();
 
     const [inst] = await tx.select().from(instruments).where(eq(instruments.id, cur!.instrumentId));
     const qty = new Decimal(f.contracts).times(inst!.contractMultiplier);
@@ -589,6 +604,10 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
         await tx
           .insert(positionTargets)
           .values(plan.targets.map((t) => ({ ownerId: cur!.ownerId, positionId: pos.id, ...t, triggerBasis: sim.stop.basis, triggerRule: v2 || v3 ? ('ARM_PULLBACK' as const) : ('TOUCH' as const) })));
+        // Maker take profit (saved with the intent): the take-profit job places the resting Post
+        // Only legs once it confirms the feature is available; until then the targets stay SOFTWARE.
+        if (cur!.mode === 'LIVE' && executionOf((cur!.settingsSnapshot as { block?: { execution?: unknown } }).block?.execution).takeProfit.mode === 'MAKER_LIMIT')
+          await scheduleTakeProfitSync(tx, pos.id, now);
       }
     }
 
@@ -603,8 +622,9 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
       const [row] = await tx.select().from(positions).where(eq(positions.id, pos.id));
       await requestExit(tx, { position: row!, reason: 'PROTECTION_FAILURE', now });
     }
-    if (job) await completeJob(tx, job);
     const [p] = pos ? [pos] : await tx.select({ id: positions.id }).from(positions).where(eq(positions.openIntentId, cur!.id));
+    await extras.inTx?.(tx, p?.id ?? null);
+    if (job) await completeJob(tx, job);
     return { intentId: cur!.id, state: 'FILLED', positionId: p?.id, reconciled, ...(covers ? {} : { reason: 'PROTECTION_FAILED' }) };
   });
 }
@@ -633,6 +653,13 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
     if (['FILLED', 'REJECTED', 'CANCELLED', 'EXPIRED'].includes(intent.state)) {
       await completeJob(tx, job);
       return { kind: 'done' as const, intent };
+    }
+    // A maker-first entry is owned by its entry.maker job: never reconciled or resubmitted here (its
+    // own client ID is never sent; a market resubmission would duplicate the entry).
+    const [maker] = await tx.select({ id: entryExecutions.intentId }).from(entryExecutions).where(eq(entryExecutions.intentId, intent.id));
+    if (maker) {
+      await completeJob(tx, job);
+      return { kind: 'maker' as const, intent };
     }
     if (intent.state === 'SUBMITTING') {
       // Never resubmit or give up on an uncertain order without its venue: retry later.
@@ -664,11 +691,27 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
       await completeJob(tx, job);
       return { kind: 'stopped' as const, intent, reason };
     }
-    await tx.update(orderIntents).set({ state: 'SUBMITTING', submittedAt: now, updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+    // Maker-first entry (saved with the intent): only where the platform flag, the exchange, the
+    // account mode and the capabilities allow it; otherwise the existing market path, with the reason
+    // recorded on the order.
+    let executionNote: string | null = null;
+    const execution = executionOf((intent.settingsSnapshot as { block?: { execution?: unknown } }).block?.execution);
+    if (intent.mode === 'LIVE' && execution.entry.mode === 'MAKER_FIRST') {
+      const support = await makerSupportForAccount(tx, intent.paperAccountId);
+      if (support.entry.available && venue?.maker) {
+        await tx.update(orderIntents).set({ state: 'SUBMITTING', submittedAt: now, lastReconcileNote: `${now.toISOString()} EXECUTION: maker-first entry started`, updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+        await startMakerEntry(tx, intent, execution.entry, now);
+        await completeJob(tx, job);
+        return { kind: 'maker' as const, intent };
+      }
+      executionNote = `${now.toISOString()} EXECUTION: maker-first requested, market used (${support.entry.reason ?? 'the venue has no maker operations'})`;
+    }
+    await tx.update(orderIntents).set({ state: 'SUBMITTING', submittedAt: now, ...(executionNote ? { lastReconcileNote: executionNote } : {}), updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
     return { kind: 'submit' as const, intent, quote: q };
   });
 
   if (step.kind === 'done') return { intentId, state: step.intent.state, reconciled: false };
+  if (step.kind === 'maker') return { intentId, state: 'SUBMITTING', reason: 'MAKER_ENTRY', reconciled: false };
   if (step.kind === 'stopped')
     return {
       intentId,

@@ -45,7 +45,9 @@ export const api = {
   resumeBlock: (id: string, revision: number) => request<OrderBlockDto>('POST', `/v1/me/order-blocks/${id}/resume`, { revision }),
   closePosition: (id: string, idempotencyKey: string) =>
     request<{ commandId: string; positionId: string; state: string; replayed: boolean }>('POST', `/v1/me/positions/${id}/close`, { idempotencyKey }),
-  previewDraft: <T>(body: unknown) => request<T>('POST', '/v1/me/order-blocks/preview', { body })
+  previewDraft: <T>(body: unknown) => request<T>('POST', '/v1/me/order-blocks/preview', { body }),
+  executionSupport: (instrumentId: string, mode: 'PAPER' | 'LIVE') =>
+    request<{ exchange: string; entry: { available: boolean; reason: string | null }; takeProfit: { available: boolean; reason: string | null } }>('GET', `/v1/me/order-blocks/execution-support?instrumentId=${encodeURIComponent(instrumentId)}&mode=${mode}`)
 };
 
 /** First message per field path, for inline errors. */

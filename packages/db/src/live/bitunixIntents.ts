@@ -1,6 +1,8 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, notExists, sql } from 'drizzle-orm';
 import type { Db } from '../client';
-import { exchangeAccountEvents, fills, instruments, jobs, orderIntents, paperAccounts, positions } from '../schema';
+import { entryExecutions, exchangeAccountEvents, fills, instruments, jobs, orderIntents, paperAccounts, positions, venueOrders } from '../schema';
+import { nudgeMakerEntry } from './makerEntry';
+import { scheduleTakeProfitSync } from './takeProfitLimits';
 import { noteAttempt, PAPER_SUBMIT_JOB, recordOpeningOutcome, releaseIntent } from '../paper/entry';
 import type { SimResult } from '../paper/simulator';
 import { readHistoryOrders, readPendingOrders } from './bitunixAccount';
@@ -95,6 +97,9 @@ export async function reconcileBitunixIntents(db: Db, conn: ConnectionRow, r: Bi
         eq(orderIntents.mode, 'LIVE'),
         eq(orderIntents.kind, 'OPEN'),
         inArray(orderIntents.state, [...UNRESOLVED]),
+        // A maker-first entry is owned by its entry.maker job: its own client ID is never sent (each
+        // child order has one), so "not at venue" would be wrong for it. Never settled here.
+        notExists(db.select({ x: sql`1` }).from(entryExecutions).where(eq(entryExecutions.intentId, orderIntents.id))),
         ...(o.clientOrderId ? [eq(orderIntents.clientOrderId, o.clientOrderId)] : [])
       )
     )
@@ -271,7 +276,20 @@ export async function noteBitunixOrderPush(
       .innerJoin(paperAccounts, eq(paperAccounts.id, orderIntents.paperAccountId))
       .where(and(eq(orderIntents.clientOrderId, e.clientId!), eq(orderIntents.ownerId, conn.ownerId), eq(paperAccounts.ownerId, conn.ownerId), eq(paperAccounts.exchange, 'BITUNIX'), eq(orderIntents.mode, 'LIVE')))
       .for('update', { of: orderIntents });
-    if (!hit) return null;
+    if (!hit) {
+      // A maker child order (entry limit / fallback, take-profit leg) of this owner: keep the exchange
+      // status and wake the job that owns it; REST (order status + trades) still decides quantities.
+      const [child] = await tx
+        .select({ id: venueOrders.id, intentId: venueOrders.intentId, positionId: venueOrders.positionId })
+        .from(venueOrders)
+        .where(and(eq(venueOrders.clientOrderId, e.clientId!), eq(venueOrders.ownerId, conn.ownerId)));
+      if (child) {
+        await tx.update(venueOrders).set({ exchangeStatus: e.status.toUpperCase(), exchangeOrderId: sql`coalesce(${venueOrders.exchangeOrderId}, ${e.orderId})`, updatedAt: sql`now()` }).where(eq(venueOrders.id, child.id));
+        if (child.intentId) await nudgeMakerEntry(tx, child.intentId, now);
+        if (child.positionId) await scheduleTakeProfitSync(tx, child.positionId, now);
+      }
+      return null;
+    }
     const unresolved = (['INTENT', ...UNRESOLVED] as readonly string[]).includes(hit.state);
     const before = bitunixStatusRank(hit.status);
     const after = bitunixStatusRank(e.status);

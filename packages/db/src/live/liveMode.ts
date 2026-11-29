@@ -66,6 +66,8 @@ export interface LiveTestSeam {
    * this env instead of process.env (tests stub global fetch). Never used in production.
    */
   bitunixTransportEnv?: Record<string, string | undefined>;
+  /** Bitunix order book per connection (tests only; production reads the public depth endpoint). */
+  bitunixDepthFor?: (conn: ConnectionRow) => (symbol: string) => Promise<import('@trendpilot/domain').OrderBook>;
   confirm?: { attempts: number; delayMs: number };
 }
 let seam: LiveTestSeam | null = null;
@@ -296,6 +298,7 @@ export async function resolveAccountVenue(
         return { symbol: i.exchangeSymbol, qtyStep: i.qtyStep, minQty: i.minQty, maxQty: i.maxQty, priceTick: i.priceTick, takerFeeRate: i.takerFeeRate };
       },
       capabilities: capabilityStateOf(control),
+      ...(seam?.bitunixDepthFor ? { depth: seam.bitunixDepthFor(conn) } : {}),
       ...(seam?.confirm ? { confirm: seam.confirm, sleep: async () => {} } : {})
     });
     return liveGuardedVenue(db, inner, { paperAccountId: acct.id, ownerId: acct.ownerId, env, exchange });
@@ -368,34 +371,61 @@ export async function haltConnectionEntries(db: Executor, ownerId: string, reaso
 export function liveGuardedVenue(db: Db, inner: ExecutionVenue, o: { paperAccountId: string; ownerId: string; env?: Record<string, string | undefined>; exchange?: ExchangeId }): ExecutionVenue {
   const exchange = o.exchange ?? LIVE_EXCHANGE;
   const halt = (reason: string) => haltConnectionEntries(db, o.ownerId, reason, null, 'live-guard', exchange);
+  /**
+   * Every Live gate for new exposure, right before sending: ownership, exchange match, Lighter scope,
+   * platform / connection / approval / activation / halt / allowlist, and the limits counting what
+   * the leg already holds. Returns the refusal (nothing is sent) or null.
+   */
+  const openingRefusal = async (r: { paperAccountId: string; instrumentId: string; side: 'LONG' | 'SHORT'; contracts: string; price: string; leverage?: number; hasStop: boolean }): Promise<string | null> => {
+    if (r.paperAccountId !== o.paperAccountId) return 'LIVE_REFUSED:LIVE_OWNERSHIP_MISMATCH';
+    const control = await getLiveControl(db);
+    const conn = await connectionFor(db, o.ownerId, exchange);
+    const [inst] = await db.select({ liveAllowed: instruments.liveAllowed, multiplier: instruments.contractMultiplier, exchange: instruments.exchange }).from(instruments).where(eq(instruments.id, r.instrumentId));
+    // Exact match: an instrument on any other exchange (including one registered for selection
+    // only, such as Lighter) is never sent through this venue.
+    if (inst?.exchange !== exchange) return 'LIVE_REFUSED:LIVE_EXCHANGE_MISMATCH';
+    // Lighter: the account and market must be in the Lighter Live scope right before sending.
+    if (exchange === 'LIGHTER' && (await lighterLiveRefusalFor(db, { ownerId: o.ownerId, instrumentId: r.instrumentId }, 'SEND', o.env))) return 'LIVE_REFUSED:LIGHTER_SCOPE';
+    const gate = liveAccountGate(controlState(control, o.env), conn ? connectionState(conn) : null, o.ownerId, !!inst?.liveAllowed);
+    if (!gate.ok) return `LIVE_REFUSED:${gate.reason}`;
+    // Hedge legs on Bitunix are separate positions: the limits count the leg being opened.
+    const held = await inner.position(r.paperAccountId, r.instrumentId, undefined, inner.kind === 'BITUNIX_PRIVATE' ? r.side : undefined);
+    const verdict = checkLiveEntry(controlState(control, o.env), connectionState(conn!), {
+      ownerId: o.ownerId,
+      contractLiveAllowed: !!inst?.liveAllowed,
+      contracts: r.contracts,
+      price: r.price,
+      multiplier: inst?.multiplier ?? '0',
+      leverage: r.leverage ?? Number.MAX_SAFE_INTEGER,
+      hasStop: r.hasStop,
+      openContracts: held.contracts
+    });
+    return verdict.ok ? null : `LIVE_REFUSED:${verdict.reason}`;
+  };
+  // Maker operations: an OPENING Post Only limit passes the same gates as a market entry. Closing
+  // limits, cancels and reads pass through (protection and closing are never blocked). An uncertain
+  // limit does not halt the connection: the maker job owns it, reconciles it by client ID before any
+  // other step, and the pair's unresolved intent already blocks other entries on it.
+  const maker = inner.maker
+    ? {
+        ...inner.maker,
+        batchLimit: inner.maker.batchLimit,
+        async placeLimit(req: Parameters<NonNullable<ExecutionVenue['maker']>['placeLimit']>[0]) {
+          if (req.action === 'OPEN') {
+            const refusal = await openingRefusal({ paperAccountId: o.paperAccountId, instrumentId: req.instrumentId, side: req.positionSide, contracts: req.contracts, price: req.price, leverage: req.leverage, hasStop: !!req.stop });
+            if (refusal) return { status: 'REJECTED' as const, reason: refusal, postOnly: false, diagnostics: { request: null, response: { code: 'NOT_SENT', message: refusal } } };
+          }
+          return inner.maker!.placeLimit(req);
+        }
+      }
+    : undefined;
   return {
     ...inner,
+    ...(maker ? { maker } : {}),
     async placeOpeningOrderWithStop(r) {
       const reject = (reason: string) => ({ status: 'REJECTED' as const, orderId: '', clientOrderId: r.clientOrderId, reason });
-      if (r.paperAccountId !== o.paperAccountId) return reject('LIVE_REFUSED:LIVE_OWNERSHIP_MISMATCH');
-      const control = await getLiveControl(db);
-      const conn = await connectionFor(db, o.ownerId, exchange);
-      const [inst] = await db.select({ liveAllowed: instruments.liveAllowed, multiplier: instruments.contractMultiplier, exchange: instruments.exchange }).from(instruments).where(eq(instruments.id, r.instrumentId));
-      // Exact match: an instrument on any other exchange (including one registered for selection
-      // only, such as Lighter) is never sent through this venue.
-      if (inst?.exchange !== exchange) return reject('LIVE_REFUSED:LIVE_EXCHANGE_MISMATCH');
-      // Lighter: the account and market must be in the Lighter Live scope right before sending.
-      if (exchange === 'LIGHTER' && (await lighterLiveRefusalFor(db, { ownerId: o.ownerId, instrumentId: r.instrumentId }, 'SEND', o.env))) return reject('LIVE_REFUSED:LIGHTER_SCOPE');
-      const gate = liveAccountGate(controlState(control, o.env), conn ? connectionState(conn) : null, o.ownerId, !!inst?.liveAllowed);
-      if (!gate.ok) return reject(`LIVE_REFUSED:${gate.reason}`);
-      // Hedge legs on Bitunix are separate positions: the limits count the leg being opened.
-      const held = await inner.position(r.paperAccountId, r.instrumentId, undefined, inner.kind === 'BITUNIX_PRIVATE' ? r.side : undefined);
-      const verdict = checkLiveEntry(controlState(control, o.env), connectionState(conn!), {
-        ownerId: o.ownerId,
-        contractLiveAllowed: !!inst?.liveAllowed,
-        contracts: r.contracts,
-        price: r.side === 'LONG' ? r.quote.ask : r.quote.bid,
-        multiplier: inst?.multiplier ?? '0',
-        leverage: r.leverage ?? Number.MAX_SAFE_INTEGER,
-        hasStop: !!r.stop,
-        openContracts: held.contracts
-      });
-      if (!verdict.ok) return reject(`LIVE_REFUSED:${verdict.reason}`);
+      const refusal = await openingRefusal({ paperAccountId: r.paperAccountId, instrumentId: r.instrumentId, side: r.side, contracts: r.contracts, price: r.side === 'LONG' ? r.quote.ask : r.quote.bid, leverage: r.leverage, hasStop: !!r.stop });
+      if (refusal) return reject(refusal);
       let result;
       try {
         result = await inner.placeOpeningOrderWithStop(r);

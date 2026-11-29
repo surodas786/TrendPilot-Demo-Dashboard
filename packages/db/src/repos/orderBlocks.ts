@@ -2,6 +2,7 @@ import { and, asc, count, eq, inArray, isNull, sql } from 'drizzle-orm';
 import {
   DomainError,
   ErrorCode,
+  executionOf,
   normDecimal,
   type BlockMode,
   type BlockStatus,
@@ -47,6 +48,7 @@ function toDto(r: Row, inst: { symbol: string; exchange: string }, admin: Common
     allowAdds: r.allowAdds,
     maxAdds: r.maxAdds,
     risk: r.risk as OrderBlockDto['risk'],
+    execution: executionOf(r.execution),
     status: r.status,
     revision: r.revision,
     trailingConversionRequired: r.trailingConversionRequired,
@@ -78,7 +80,9 @@ const settingsColumns = (s: OrderBlockSettings) => ({
   ...(s.tradingWindow !== undefined ? { tradingWindowStart: s.tradingWindow?.start ?? null, tradingWindowEnd: s.tradingWindow?.end ?? null } : {}),
   allowAdds: s.allowAdds,
   maxAdds: s.maxAdds,
-  risk: s.risk
+  risk: s.risk,
+  // Omitted (an older client) keeps the stored execution on update; create stores null = market.
+  ...(s.execution !== undefined ? { execution: s.execution } : {})
 });
 
 export type WriteResult = { ok: true; block: OrderBlockDto } | { ok: false; reason: 'NOT_FOUND' | 'REVISION_CONFLICT' };
