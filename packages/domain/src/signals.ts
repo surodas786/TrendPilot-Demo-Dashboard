@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Decimal } from './decimal';
 import { exchangeLabel } from './exchange';
 import { directionPermitted, type BlockStatus, type Direction, type Mode } from './orderBlock';
+import { SIGNAL_GENERATORS, type SignalGenerator } from './strategy';
 import { entryGate, OUTSIDE_WINDOW_TEXT, type TradingWindow } from './tradingWindow';
 import type { Weekday } from './weekdays';
 
@@ -50,7 +51,16 @@ export const tradingViewPayloadSchema = z
     bar_open_utc: utcTimestamp('bar_open_utc'),
     alert_fired_utc: utcTimestamp('alert_fired_utc'),
     reference_price: tvString('reference_price')
-      .refine((v) => /^\d{1,20}(\.\d{1,12})?$/.test(v) && new Decimal(v).gt(0), 'reference_price must be a positive decimal.')
+      .refine((v) => /^\d{1,20}(\.\d{1,12})?$/.test(v) && new Decimal(v).gt(0), 'reference_price must be a positive decimal.'),
+    /**
+     * Strategy package (lineage) ID the alert is for, as Admin → TradingView Webhook & Routes prints it in the alert
+     * message. Optional: without it only Supertrend routes match (the original payload format, kept
+     * unchanged). Required for every other generator, so Supertrend and Hull alerts on the same
+     * chart, interval and direction reach only their own strategy.
+     */
+    strategy_id: z.uuid({ error: 'strategy_id must be the strategy ID copied from Admin → TradingView Webhook & Routes.' }).optional(),
+    /** Self-description of the alert's indicator; checked against the routed strategy when present. */
+    signal_generator: z.enum(SIGNAL_GENERATORS, { error: 'signal_generator must be SUPERTREND or HULL_SUITE.' }).optional()
   })
   .strict();
 
@@ -104,6 +114,10 @@ export type SignalRejectReason =
   | 'MALFORMED'
   | 'ROUTE_NOT_FOUND'
   | 'ROUTE_AMBIGUOUS'
+  /** The alert names a strategy (strategy_id) or generator that does not match the route. */
+  | 'STRATEGY_MISMATCH'
+  /** A non-Supertrend alert without strategy_id: it could otherwise reach a Supertrend route. */
+  | 'STRATEGY_ID_REQUIRED'
   | 'MISALIGNED_BAR'
   | 'PRE_CLOSE'
   | 'FUTURE_TIMESTAMP'
@@ -151,6 +165,15 @@ export function assessTiming(
 
 /** Signal stream: one source chart and interval. Directional ordering is enforced per stream. */
 export const streamKey = (exchange: string, symbol: string, interval: string) => `${exchange}|${symbol}|${interval}`;
+
+/**
+ * Stream of a routed alert. Supertrend keeps the original key (one chart + interval), so ordering
+ * and same-bar checks against existing events are unchanged. Any other generator is its own stream
+ * per strategy package: a Hull flip never trips Supertrend's out-of-order or conflicting-same-bar
+ * checks (or another Hull package's), while repeats within the same strategy still do.
+ */
+export const strategyStreamKey = (exchange: string, symbol: string, interval: string, generator: SignalGenerator, packageId: string) =>
+  generator === 'SUPERTREND' ? streamKey(exchange, symbol, interval) : `${streamKey(exchange, symbol, interval)}|${generator}|${packageId}`;
 
 export const isDirectional = (a: SignalAction) => a === 'BULLISH_FLIP' || a === 'BEARISH_FLIP';
 export const oppositeAction = (a: SignalAction): SignalAction | null => (a === 'BULLISH_FLIP' ? 'BEARISH_FLIP' : a === 'BEARISH_FLIP' ? 'BULLISH_FLIP' : null);
@@ -278,6 +301,9 @@ export function buildTradingViewPayload(i: {
   barOpen: Date;
   firedAt: Date;
   referencePrice: string;
+  /** Strategy-addressed alerts (Hull Suite): the package ID and generator, as the template prints them. */
+  strategyId?: string;
+  signalGenerator?: SignalGenerator;
 }): Record<string, string> {
   return {
     action: i.action,
@@ -286,6 +312,27 @@ export function buildTradingViewPayload(i: {
     interval: i.interval,
     bar_open_utc: tvTime(i.barOpen),
     alert_fired_utc: tvTime(i.firedAt),
-    reference_price: i.referencePrice
+    reference_price: i.referencePrice,
+    ...(i.strategyId ? { strategy_id: i.strategyId } : {}),
+    ...(i.signalGenerator ? { signal_generator: i.signalGenerator } : {})
   };
+}
+
+/**
+ * The alert message an admin pastes into TradingView (Admin → TradingView Webhook & Routes). Supertrend keeps the
+ * original seven-field message, byte for byte, so existing alerts need no change. Any other
+ * generator adds its strategy_id and signal_generator, so the alert reaches only that strategy.
+ */
+export function tradingViewAlertTemplate(action: 'BULLISH_FLIP' | 'BEARISH_FLIP', strategy?: { id: string; signalGenerator: SignalGenerator } | null): string {
+  const lines = [
+    `"action": "${action}"`,
+    '"source_exchange": "{{exchange}}"',
+    '"source_symbol": "{{ticker}}"',
+    '"interval": "{{interval}}"',
+    '"bar_open_utc": "{{time}}"',
+    '"alert_fired_utc": "{{timenow}}"',
+    '"reference_price": "{{close}}"'
+  ];
+  if (strategy && strategy.signalGenerator !== 'SUPERTREND') lines.push(`"strategy_id": "${strategy.id}"`, `"signal_generator": "${strategy.signalGenerator}"`);
+  return `{\n  ${lines.join(',\n  ')}\n}`;
 }

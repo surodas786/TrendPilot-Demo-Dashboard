@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { sql } from 'drizzle-orm';
-import { BitunixAccountSupervisor, codeRevision, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
+import { BitunixAccountSupervisor, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
 import { assertLiveTransportAllowed } from '@trendpilot/domain';
 
 /**
@@ -79,7 +79,7 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
   const workerId = workerIdentity();
   const clock = signalClockFromEnv(env);
   const hooks = crashHooks(env, log);
-  log(`started as ${workerId} at revision ${workerRevision(env)}; database reachable; live order transport ${transport}`);
+  log(`started as ${workerId} at revision ${workerRevision(env)}; database reachable; live order transport ${transport}; maker execution ${makerExecutionFlag(env) ? 'on' : 'off'}`);
 
   let stopping = false;
   let busy: Promise<void> = Promise.resolve();
@@ -87,7 +87,9 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
   const startedAt = new Date();
   const stats = { processed: 0, failed: 0, lastJobAt: null as string | null, lastError: null as string | null, lastPrunedAt: null as string | null };
   const revision = workerRevision(env);
-  const beat = () => heartbeat(handle.db, { service: 'worker', instance: workerId, startedAt, detail: { ...stats, pid: process.pid, revision } });
+  // The flags this process actually runs with (the server .env can differ from a PM2 process's env).
+  const flags = { makerExecution: makerExecutionFlag(env) ? 'on' : 'off', liveOrderTransport: transport };
+  const beat = () => heartbeat(handle.db, { service: 'worker', instance: workerId, startedAt, detail: { ...stats, pid: process.pid, revision, flags } });
   await beat();
 
   const poll = async () => {

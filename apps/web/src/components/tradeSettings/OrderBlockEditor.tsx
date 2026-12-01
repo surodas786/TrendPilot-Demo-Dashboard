@@ -12,6 +12,7 @@ import {
   isTradableExchange,
   liveUnavailableReason,
   MODE_LABELS,
+  SIGNAL_GENERATOR_LABELS,
   NO_DAYS_WARNING,
   TRADING_DAYS_HELP,
   TRADING_WINDOW_HELP,
@@ -49,6 +50,7 @@ import {
   draftFromBlock,
   errorMap,
   exitDefaults,
+  indicatorText,
   newDraft,
   OPPOSITE_LABELS,
   pairLabel,
@@ -161,6 +163,8 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
   /** Order cost and money amounts are in the pair's settlement currency (USDC on Lighter). */
   const ccy = costCurrency(instrument);
   const version = versions.find((v) => v.id === draft.strategyVersionId);
+  /** The version the saved block uses now (a strategy switch applies to new entries only). */
+  const existingVersion = existing ? versions.find((v) => v.id === existing.strategyVersionId) : undefined;
   const issues = useMemo(() => validateDraft(draft, instrument, version), [draft, instrument, version]);
   const errors = { ...errorMap(issues), ...serverIssues };
   const err = (path: string) => (touched || left.has(path) ? errors[path] : undefined);
@@ -463,9 +467,16 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
               This block stays pinned to v{version?.version}. Version {newerForPinned.version} is published; select it above to move this block.
             </p>
           )}
+          {version && existingVersion && existingVersion.packageId !== version.packageId && (
+            <p className="-mt-2 flex items-start gap-1.5 text-xs text-warn" data-testid="strategy-switch-notice">
+              <InfoIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+              Saving moves this block from “{existingVersion.packageName}” ({SIGNAL_GENERATOR_LABELS[existingVersion.signalGenerator]}) to “{version.packageName}” ({SIGNAL_GENERATOR_LABELS[version.signalGenerator]}) for new entries only. A position that is already open keeps its strategy version: its
+              stop loss, take profit and trailing continue, and only the old strategy&rsquo;s signals can close it (its saved opposite-signal rule). A close-and-reverse from the old strategy closes it but does not open the opposite position. New entries wait until this pair is flat.
+            </p>
+          )}
           {version && (
-            <p className="rounded-lg bg-inset px-3 py-2 text-xs text-muted">
-              {version.timeframe} Supertrend (ATR {version.atrLength}, factor {version.atrFactor}) · EMA filter {version.emaFilter === 'OFF' ? 'off' : '200'} · Opposite signal: {OPPOSITE_LABELS[version.oppositePolicy]} · Signal max age {version.signalMaxAgeSeconds}s. Published by the administrator; a version never changes after publishing.
+            <p className="rounded-lg bg-inset px-3 py-2 text-xs text-muted" data-testid="strategy-summary">
+              {indicatorText(version)} · EMA filter {version.emaFilter === 'OFF' ? 'off' : '200'} · Opposite signal: {OPPOSITE_LABELS[version.oppositePolicy]} · Signal max age {version.signalMaxAgeSeconds}s. Published by the administrator; a version never changes after publishing.
             </p>
           )}
           <SegmentedControl<Direction>

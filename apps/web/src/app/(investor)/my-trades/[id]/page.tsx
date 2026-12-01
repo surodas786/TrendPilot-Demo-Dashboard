@@ -5,6 +5,7 @@ import { isReversalWithheld } from '@trendpilot/domain';
 import { PageContainer } from '@/components/layout/PageContainer';
 import { StatusPill } from '@/components/ui/StatusPill';
 import { ClosePositionButton } from '@/components/trades/ClosePositionButton';
+import { EntryExecutionRows, TakeProfitExecutionNote, TargetExecution } from '@/components/trades/ExecutionEvidence';
 import { EXIT_LABEL, signedUsdt, takeProfitPlanLabel, TARGET_STATUS_LABEL, TRAILING_STATUS_LABEL, trailingName } from '@/lib/exitLabels';
 import { requirePageRole } from '@/server/pageSession';
 
@@ -114,7 +115,9 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
             <Row label="Venue order" value={<span className="font-mono text-xs">{t.stop.orderRef}</span>} />
             <Row label="Verified" value={t.stop.verifiedAt ? fmt(t.stop.verifiedAt) : 'not verified'} />
           </dl>
-          <p className="mt-2 text-xs text-subtle">Sent in the same simulated opening request as the entry and verified against the filled quantity.</p>
+          <p className="mt-2 text-xs text-subtle">
+            {live ? `Attached to the opening order at ${venue} and verified against the filled quantity.` : 'Sent in the same simulated opening request as the entry and verified against the filled quantity.'}
+          </p>
         </section>
         <section className="rounded-xl border border-line bg-surface p-4 text-sm">
           <h3 className="mb-2 font-semibold text-ink">Opening order</h3>
@@ -133,6 +136,7 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
               </li>
             ))}
           </ul>
+          <EntryExecutionRows entry={t.execution.entry} />
         </section>
         {(t.reversal || t.reversedFromPositionId) && (
           <section className="rounded-xl border border-line bg-surface p-4 text-sm lg:col-span-2" data-testid="reversal" data-status={t.reversal?.status ?? 'FROM'}>
@@ -183,6 +187,7 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
                   <th className="py-1 font-medium">Requested</th>
                   <th className="py-1 font-medium">Filled</th>
                   <th className="py-1 font-medium">Status</th>
+                  <th className="py-1 font-medium">Execution</th>
                 </tr>
               </thead>
               <tbody className="tabular-nums text-muted">
@@ -200,12 +205,16 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
                       {x.filledContracts}
                     </td>
                     <td className="py-1 text-ink">{TARGET_STATUS_LABEL[x.status] ?? x.status}</td>
+                    <td className="py-1">
+                      <TargetExecution t={t} levelId={x.levelId} />
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
-          <p className="mt-2 text-xs text-subtle">Each target closes its share of the opening quantity with a reduce-only market order. Only confirmed fills count; the stop is resized after each fill.</p>
+          <TakeProfitExecutionNote t={t} />
+          <p className="mt-1 text-xs text-subtle">Only confirmed fills count; the stop is resized after each fill.</p>
         </section>
         <section className="rounded-xl border border-line bg-surface p-4 text-sm" data-testid="trailing-detail" data-status={t.trailing?.status ?? 'OFF'} data-kind={t.trailing?.kind ?? 'NONE'}>
           <h3 className="mb-2 font-semibold text-ink">{t.trailing ? trailingName(t.trailing.kind) : 'Trailing take profit'}</h3>

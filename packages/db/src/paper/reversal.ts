@@ -102,6 +102,14 @@ export async function processPaperReverse(db: Db, job: JobRow, now: Date, hooks:
     };
     const withhold = (reason: ReversalWithheldReason, extra: Record<string, unknown> = {}) => record('WITHHELD', reason, REVERSAL_REASON_TEXT[reason], extra);
 
+    // 0. The opening leg belongs to the strategy that sent this signal. If the investor moved the
+    // block to another strategy (e.g. Supertrend → Hull Suite) while this position was open, the old
+    // strategy's signal may close its own position (saved policy) but never opens a position under
+    // the block's new strategy.
+    if (c!.version.packageId !== event!.packageId) {
+      return withhold('REVERSAL_STRATEGY_CHANGED', { signalPackageId: event!.packageId, signalGenerator: event!.signalGenerator, blockPackageId: c!.version.packageId, blockGenerator: c!.version.signalGenerator });
+    }
+
     // 1. Confirmed flat, terminal orders, obsolete protection gone (AT-09: partial or unknown cannot reverse).
     if (pos!.status !== 'CLOSED' || !new Decimal(pos!.contracts).isZero()) return withhold('REVERSAL_CLOSE_INCOMPLETE', { remainingContracts: new Decimal(pos!.contracts).toFixed() });
     // Flat because the investor closed it on the exchange (booked by the Live sync), not because

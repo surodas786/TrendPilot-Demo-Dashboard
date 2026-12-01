@@ -4,7 +4,9 @@ import {
   exchangeLabel,
   MAX_TP_LEVELS,
   orderBlockSettingsSchema,
+  HULL_VARIATION_LABELS,
   parseWith,
+  SIGNAL_GENERATOR_LABELS,
   type Direction,
   type ExitPlanSettings,
   type Issue,
@@ -335,8 +337,17 @@ export function versionChoices(versions: StrategyVersionDto[], instrumentId: str
   return out;
 }
 
-/** "Supertrend 15m — paper fixture · v2 · 5m": the real timeframe, whatever the package name says. */
-export const versionLabel = (v: StrategyVersionDto) => `${v.packageName} · v${v.version} · ${v.timeframe}${v.isLatest ? '' : ' (pinned — newer version available)'}${v.packageArchived ? ' (archived)' : ''}`;
+/** "15m Supertrend (ATR 10, factor 3)" or "15m Hull Suite by InSilico (Hma, close, length 55 × 1 = 55, chart timeframe)". */
+export const indicatorText = (v: StrategyVersionDto) =>
+  v.hull
+    ? `${v.timeframe} ${SIGNAL_GENERATOR_LABELS.HULL_SUITE} (${HULL_VARIATION_LABELS[v.hull.variation]}, ${v.hull.source}, length ${v.hull.length} × ${v.hull.lengthMultiplier} = ${v.hull.effectiveLength}, chart timeframe)`
+    : `${v.timeframe} ${SIGNAL_GENERATOR_LABELS.SUPERTREND} (ATR ${v.atrLength}, factor ${v.atrFactor})`;
+
+/**
+ * "Supertrend 15m — paper fixture · Supertrend · v2 · 5m": the real generator and timeframe,
+ * whatever the package name says.
+ */
+export const versionLabel = (v: StrategyVersionDto) => `${v.packageName} · ${SIGNAL_GENERATOR_LABELS[v.signalGenerator]} · v${v.version} · ${v.timeframe}${v.isLatest ? '' : ' (pinned — newer version available)'}${v.packageArchived ? ' (archived)' : ''}`;
 
 /** Field errors keyed by path; the first message per path wins. */
 export function errorMap(issues: Issue[]): Record<string, string> {

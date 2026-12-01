@@ -1,9 +1,10 @@
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { exitHaltText } from '../venue/closeRejection';
-import { Decimal, marketSourceLabel, trailingTakeProfitContracts, type MarketSource, type TrailingKind } from '@trendpilot/domain';
+import { Decimal, marketSourceLabel, trailingTakeProfitContracts, type MarketSource, type SignalGenerator, type TrailingKind } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { availableOf } from './accounts';
-import { fills, instruments, jobs, ledgerEntries, orderIntents, paperAccounts, paperFunding, positionExits, positions, positionTargets, signalDecisions, signalEvents } from '../schema';
+import { entryOutcomeFor, takeProfitLegsFor, type EntryOutcomeDto, type TakeProfitLegsDto } from '../live/makerReadModels';
+import { fills, instruments, jobs, ledgerEntries, orderIntents, paperAccounts, paperFunding, positionExits, positions, positionTargets, signalDecisions, signalEvents, strategyPackages, strategyVersions } from '../schema';
 
 /**
  * Investor read models for paper trading (UI-02 Holdings, UI-04 My Trades, §10.1 /me routes).
@@ -72,6 +73,11 @@ export interface PositionDto {
   openedAt: string;
   orderId: string;
   signal: { eventId: string; action: string; barOpenAt: string; barCloseAt: string } | null;
+  /**
+   * The strategy version the position was opened under, and its TradingView indicator. A position
+   * keeps it for life: switching the order block to another strategy later changes only new entries.
+   */
+  strategy: { packageId: string; name: string; version: number; signalGenerator: SignalGenerator } | null;
   /** EXT-03 target progress: planned share, requested and confirmed filled quantity per target. */
   targets: TargetDto[];
   /** EXT-04 persisted trailing exit state (null = no trailing exit). */
@@ -206,15 +212,25 @@ function withTargets(pos: PositionDto, targets: TargetDto[]): PositionDto {
 
 const positionSelect = (db: Executor) =>
   db
-    .select({ p: positions, symbol: instruments.symbol, inst: { exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol, base: instruments.base, quote: instruments.quote, multiplier: instruments.contractMultiplier }, ev: signalEvents })
+    .select({
+      p: positions,
+      symbol: instruments.symbol,
+      inst: { exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol, base: instruments.base, quote: instruments.quote, multiplier: instruments.contractMultiplier },
+      ev: signalEvents,
+      strat: { packageId: strategyVersions.packageId, version: strategyVersions.version, signalGenerator: strategyVersions.signalGenerator, name: strategyPackages.name }
+    })
     .from(positions)
     .innerJoin(instruments, eq(instruments.id, positions.instrumentId))
     .innerJoin(orderIntents, eq(orderIntents.id, positions.openIntentId))
-    .leftJoin(signalEvents, eq(signalEvents.id, orderIntents.eventId));
+    .leftJoin(signalEvents, eq(signalEvents.id, orderIntents.eventId))
+    .leftJoin(strategyVersions, eq(strategyVersions.id, positions.strategyVersionId))
+    .leftJoin(strategyPackages, eq(strategyPackages.id, strategyVersions.packageId));
 
 type InstRef = { exchange: string; exchangeSymbol: string; base: string; quote: string; multiplier: string };
 
-function toPosition({ p, symbol, inst, ev }: { p: typeof positions.$inferSelect; symbol: string; inst: InstRef; ev: typeof signalEvents.$inferSelect | null }): PositionDto {
+type StratRef = { packageId: string | null; version: number | null; signalGenerator: SignalGenerator | null; name: string | null } | null;
+
+function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$inferSelect; symbol: string; inst: InstRef; ev: typeof signalEvents.$inferSelect | null; strat?: StratRef }): PositionDto {
   return {
     id: p.id,
     symbol,
@@ -244,6 +260,7 @@ function toPosition({ p, symbol, inst, ev }: { p: typeof positions.$inferSelect;
     openedAt: p.openedAt.toISOString(),
     orderId: p.openIntentId,
     signal: ev ? { eventId: ev.id, action: ev.action, barOpenAt: ev.barOpenAt.toISOString(), barCloseAt: ev.barCloseAt.toISOString() } : null,
+    strategy: strat?.packageId && strat.version !== null && strat.signalGenerator && strat.name ? { packageId: strat.packageId, name: strat.name, version: strat.version, signalGenerator: strat.signalGenerator } : null,
     takeProfitPlan: (() => {
       const snap = p.settingsSnapshot as { takeProfitSide?: 'LONG' | 'SHORT'; block?: { takeProfit?: { mode?: string } } } | null;
       const mode = snap?.block?.takeProfit?.mode;
@@ -459,6 +476,8 @@ export interface LinkedSignalDto {
   eventId: string;
   role: 'OPEN' | 'CLOSE';
   action: string;
+  /** The TradingView indicator of the strategy this signal was routed to. */
+  signalGenerator: SignalGenerator;
   interval: string;
   source: string;
   referencePrice: string;
@@ -486,7 +505,14 @@ export interface TradeDetailDto extends PositionDto {
   /** On a position opened by a reversal: the position it replaced. */
   reversedFromPositionId: string | null;
   /** Price data the entry was evaluated on. Fills are always simulated (Paper). */
-  marketData: { source: MarketSource; label: string; quoteAsOf: string | null; emaSource: string | null; execution: 'PAPER_SIMULATOR' };
+  /** Price data the entry was evaluated on; `execution` says where it filled (Paper simulator or the Live exchange). */
+  marketData: { source: MarketSource; label: string; quoteAsOf: string | null; emaSource: string | null; execution: 'PAPER_SIMULATOR' | 'LIVE_EXCHANGE' };
+  /**
+   * How the entry and the take-profit targets actually execute, from TrendPilot's order records:
+   * the entry outcome (maker limit, market fallback, mixed, market) with the fee source, and per
+   * target the exchange state of its closing limit (pending only once the exchange accepted it).
+   */
+  execution: { entry: EntryOutcomeDto | null; takeProfit: TakeProfitLegsDto | null };
   /** REP-02 simulated funding booked to this position, one row per settlement. */
   funding: FundingDto[];
   fundingUsdt: string;
@@ -553,7 +579,7 @@ export async function getMyTrade(db: Executor, ownerId: string, positionId: stri
   const signals: LinkedSignalDto[] = linked.flatMap((l) => {
     const e = eventRows.find((r) => r.id === l.id);
     return e
-      ? [{ eventId: e.id, role: l.role, action: e.action, interval: e.interval, source: `${e.sourceExchange}:${e.sourceSymbol}`, referencePrice: n(e.referencePrice)!, barCloseAt: e.barCloseAt.toISOString(), receivedAt: e.receivedAt.toISOString() }]
+      ? [{ eventId: e.id, role: l.role, action: e.action, signalGenerator: e.signalGenerator, interval: e.interval, source: `${e.sourceExchange}:${e.sourceSymbol}`, referencePrice: n(e.referencePrice)!, barCloseAt: e.barCloseAt.toISOString(), receivedAt: e.receivedAt.toISOString() }]
       : [];
   });
   const refs = new Set([order.id, ...order.fills.map((f) => f.exchangeFillId), ...exits.map((x) => x.exchangeFillId)]);
@@ -569,12 +595,13 @@ export async function getMyTrade(db: Executor, ownerId: string, positionId: stri
   // Decisions made before Step 8 carry no source: those were always fixtures.
   const recorded = openDetail?.checks?.quote?.source;
   const source: MarketSource = recorded === 'MEXC_PUBLIC' || recorded === 'BITUNIX_PUBLIC' ? recorded : 'FIXTURE';
-  const marketData = { source, label: marketSourceLabel(source), quoteAsOf: openDetail?.checks?.quote?.asOf ?? null, emaSource: openDetail?.checks?.ema?.source ?? null, execution: 'PAPER_SIMULATOR' as const };
+  const marketData = { source, label: marketSourceLabel(source), quoteAsOf: openDetail?.checks?.quote?.asOf ?? null, emaSource: openDetail?.checks?.ema?.source ?? null, execution: pos.mode === 'LIVE' ? ('LIVE_EXCHANGE' as const) : ('PAPER_SIMULATOR' as const) };
+  const execution = { entry: await entryOutcomeFor(db, ownerId, pos.orderId), takeProfit: await takeProfitLegsFor(db, ownerId, pos.id) };
   const fundingRows = await db.select().from(paperFunding).where(and(eq(paperFunding.positionId, pos.id), eq(paperFunding.ownerId, ownerId))).orderBy(asc(paperFunding.settledAt));
   const funding = fundingRows.map((f) => ({ settledAt: f.settledAt.toISOString(), rate: n(f.rate)!, contracts: n(f.contracts)!, markPrice: n(f.markPrice)!, notionalUsdt: n(f.notional)!, amountUsdt: n(f.amount)!, source: f.source }));
   const fundingUsdt = fundingRows.reduce((t, f) => t.plus(f.amount), new Decimal(0)).toFixed();
   const netRealizedWithFundingUsdt = new Decimal(pos.netRealizedUsdt).plus(fundingUsdt).toFixed();
-  return { ...withTargets(pos, targets), order, exits, closeOrders, ledger, reversal: await reversalOf(db, ownerId, pos), reversedFromPositionId, marketData, funding, fundingUsdt, netRealizedWithFundingUsdt, signals };
+  return { ...withTargets(pos, targets), order, exits, closeOrders, ledger, reversal: await reversalOf(db, ownerId, pos), reversedFromPositionId, marketData, execution, funding, fundingUsdt, netRealizedWithFundingUsdt, signals };
 }
 
 /** GET /v1/me/commands/{id}: status of a close command the investor submitted (owner-scoped). */

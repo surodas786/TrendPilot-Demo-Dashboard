@@ -136,7 +136,7 @@ test('admin creates a package and publishes v1 (5m, EMA 200, close and reverse) 
   await pkg.getByRole('button', { name: 'Publish', exact: true }).click();
   await admin.getByRole('alertdialog').getByRole('button', { name: 'Publish' }).click();
   await expect(pkg.getByTestId('version-1').getByText('Published · latest')).toBeVisible();
-  await expect(pkg.getByTestId('version-1')).toContainText('5m · ATR 14 × 2.5 · EMA 200');
+  await expect(pkg.getByTestId('version-1')).toContainText('5m · Supertrend ATR 14 × 2.5 · EMA 200');
 });
 
 test('the investor accepts the single-use invite and the link cannot be reused', async () => {
@@ -182,7 +182,7 @@ test('the investor configures ETH/USDT, previews the order with fixture data and
   await chloe.getByRole('button', { name: 'Add Token' }).click();
   const panel = chloe.getByRole('dialog');
   await panel.getByLabel('Trading pair').selectOption({ label: 'ETH/USDT · MEXC ETH_USDT' });
-  await expect(panel.getByLabel('Strategy').locator('option:checked')).toHaveText(`${PKG} · v1 · 5m`);
+  await expect(panel.getByLabel('Strategy').locator('option:checked')).toHaveText(`${PKG} · Supertrend · v1 · 5m`);
   await panel.getByRole('radio', { name: 'Long only' }).click();
   await panel.getByLabel('Order cost (USDT)').fill('40');
   await panel.getByLabel('Leverage').selectOption('5');
@@ -197,7 +197,7 @@ test('the investor configures ETH/USDT, previews the order with fixture data and
   await panel.getByRole('button', { name: 'Save & Activate' }).click();
   const row = chloe.getByTestId('order-block-ETHUSDT');
   await expect(row.getByText('Active — waiting for signal')).toBeVisible();
-  await expect(row).toContainText(`${PKG} · v1 · 5m · Long only`);
+  await expect(row).toContainText(`${PKG} · Supertrend · v1 · 5m · Long only`);
   await expect(row.getByTestId('trading-days')).toHaveText('Trading days: Sun, Mon, Tue, Wed, Thu, Fri · Window: All day · Asia/Dhaka');
 });
 
@@ -244,7 +244,7 @@ test('publishing v2 leaves the investor pinned to v1', async () => {
 
   await chloe.reload();
   const row = chloe.getByTestId('order-block-ETHUSDT');
-  await expect(row).toContainText(`${PKG} · v1 · 5m (pinned)`);
+  await expect(row).toContainText(`${PKG} · Supertrend · v1 · 5m (pinned)`);
   await row.getByRole('button', { name: /^Edit/ }).click();
   await expect(chloe.getByTestId('pinned-notice')).toContainText('Version 2 is published');
   await chloe.getByRole('button', { name: 'Cancel' }).click();

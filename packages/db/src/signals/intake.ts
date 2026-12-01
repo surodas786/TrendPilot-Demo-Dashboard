@@ -4,14 +4,15 @@ import {
   isDirectional,
   normalizeSource,
   oppositeAction,
-  streamKey,
+  SIGNAL_GENERATOR_LABELS,
+  strategyStreamKey,
   tradingViewPayloadSchema,
   type SignalRejectReason,
   type TradingViewPayload
 } from '@trendpilot/domain';
 import type { Db } from '../client';
 import { enqueueJob } from '../jobs';
-import { signalEvents, signalRejections, signalRoutes } from '../schema';
+import { signalEvents, signalRejections, signalRoutes, strategyPackages } from '../schema';
 import { enabledTargetInstrumentIds } from './routeTargets';
 import { verifyIngressToken, type IngressRow } from './ingress';
 
@@ -46,7 +47,7 @@ const isUniqueViolation = (e: unknown) => {
 /** Non-secret, normalised view of the payload for rejection records. */
 function redactedPayload(raw: unknown): Record<string, unknown> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const allowed = ['action', 'source_exchange', 'source_symbol', 'interval', 'bar_open_utc', 'alert_fired_utc', 'reference_price'];
+  const allowed = ['action', 'source_exchange', 'source_symbol', 'interval', 'bar_open_utc', 'alert_fired_utc', 'reference_price', 'strategy_id', 'signal_generator'];
   const out: Record<string, unknown> = {};
   for (const k of allowed) {
     const v = (raw as Record<string, unknown>)[k];
@@ -119,10 +120,14 @@ export async function ingestTradingViewSignal(db: Db, input: { token: string | u
   const symbol = normalizeSource(p.source_symbol);
   const payloadView = redactedPayload(raw);
 
-  // SIG-04: resolve the approved route for the exact source tuple.
-  const routes = await db
-    .select()
+  // SIG-04: resolve the approved route for the exact source tuple and strategy.
+  //  · strategy_id present → only that strategy package's route for the tuple.
+  //  · strategy_id absent  → only Supertrend routes (the original payload format, unchanged).
+  // So a Hull alert reaches only its own strategy, and a Supertrend alert never reaches a Hull route.
+  const tupleRoutes = await db
+    .select({ r: signalRoutes, packageName: strategyPackages.name })
     .from(signalRoutes)
+    .innerJoin(strategyPackages, eq(strategyPackages.id, signalRoutes.packageId))
     .where(
       and(
         eq(signalRoutes.ingressId, ingress.id),
@@ -133,9 +138,32 @@ export async function ingestTradingViewSignal(db: Db, input: { token: string | u
         eq(signalRoutes.enabled, true)
       )
     );
-  if (routes.length === 0) return reject(db, ctx, 422, 'ROUTE_NOT_FOUND', `No approved route for ${exchange}:${symbol} ${p.interval}m ${p.action}.`, { payload: payloadView });
-  if (routes.length > 1) return reject(db, ctx, 422, 'ROUTE_AMBIGUOUS', 'More than one route matches this source; nothing was dispatched.', { payload: payloadView });
-  const route = routes[0]!;
+  const what = `${exchange}:${symbol} ${p.interval}m ${p.action}`;
+  const detail = { payload: payloadView };
+  if (!p.strategy_id && p.signal_generator && p.signal_generator !== 'SUPERTREND') {
+    return reject(db, ctx, 422, 'STRATEGY_ID_REQUIRED', `${SIGNAL_GENERATOR_LABELS[p.signal_generator]} alerts must include strategy_id. Copy the alert message for this strategy from Admin → TradingView Webhook & Routes.`, detail);
+  }
+  const routes = p.strategy_id ? tupleRoutes.filter((x) => x.r.packageId === p.strategy_id) : tupleRoutes.filter((x) => x.r.signalGenerator === 'SUPERTREND');
+  if (routes.length === 0) {
+    if (p.strategy_id) {
+      const [pkg] = await db.select({ name: strategyPackages.name }).from(strategyPackages).where(eq(strategyPackages.id, p.strategy_id));
+      const others = tupleRoutes.map((x) => `“${x.packageName}”`);
+      const message = pkg
+        ? `No approved route for ${what} delivers to strategy “${pkg.name}”.${others.length ? ` This chart's routes deliver to ${others.join(', ')}.` : ''}`
+        : `strategy_id ${p.strategy_id} is not a TrendPilot strategy. Copy the alert message from Admin → TradingView Webhook & Routes.`;
+      return reject(db, ctx, 422, pkg && others.length ? 'STRATEGY_MISMATCH' : 'ROUTE_NOT_FOUND', message, detail);
+    }
+    const strategyOnly = tupleRoutes.filter((x) => x.r.signalGenerator !== 'SUPERTREND');
+    if (strategyOnly.length) {
+      return reject(db, ctx, 422, 'STRATEGY_ID_REQUIRED', `${what} is routed only to ${strategyOnly.map((x) => `${SIGNAL_GENERATOR_LABELS[x.r.signalGenerator]} strategy “${x.packageName}”`).join(', ')}; the alert must include its strategy_id. Copy the alert message from Admin → TradingView Webhook & Routes.`, detail);
+    }
+    return reject(db, ctx, 422, 'ROUTE_NOT_FOUND', `No approved route for ${what}.`, detail);
+  }
+  if (routes.length > 1) return reject(db, ctx, 422, 'ROUTE_AMBIGUOUS', 'More than one route matches this source and strategy; nothing was dispatched.', detail);
+  if (p.signal_generator && p.signal_generator !== routes[0]!.r.signalGenerator) {
+    return reject(db, { ...ctx, routeId: routes[0]!.r.id }, 422, 'STRATEGY_MISMATCH', `The alert says ${SIGNAL_GENERATOR_LABELS[p.signal_generator]}, but strategy “${routes[0]!.packageName}” uses ${SIGNAL_GENERATOR_LABELS[routes[0]!.r.signalGenerator]}. Nothing was dispatched.`, detail);
+  }
+  const route = routes[0]!.r;
   const rctx = { ...ctx, routeId: route.id };
 
   // A redelivery of an already-accepted event is a duplicate even if it now looks stale.
@@ -145,7 +173,8 @@ export async function ingestTradingViewSignal(db: Db, input: { token: string | u
   const timing = assessTiming(p, receivedAt, { maxSignalAgeSeconds: route.maxSignalAgeSeconds, clockToleranceSeconds: route.clockToleranceSeconds });
   if (!timing.ok) return reject(db, rctx, 422, timing.reason, timing.message, { payload: payloadView });
   const { times } = timing;
-  const stream = streamKey(exchange, symbol, p.interval);
+  // Supertrend keeps the original chart stream; other generators get one stream per strategy.
+  const stream = strategyStreamKey(exchange, symbol, p.interval, route.signalGenerator, route.packageId);
   const disposition = route.kind === 'INFO_ONLY' ? 'INFO_ONLY' : 'DISPATCH';
   // Step 4: explicit Bitunix target of this route (same contract on Bitunix), fixed for this event.
   const targetInstrumentIds = disposition === 'DISPATCH' ? await enabledTargetInstrumentIds(db, route.id) : [];
@@ -211,6 +240,7 @@ export async function ingestTradingViewSignal(db: Db, input: { token: string | u
           instrumentId: route.instrumentId,
           targetInstrumentIds,
           packageId: route.packageId,
+          signalGenerator: route.signalGenerator,
           barOpenAt: times.barOpenAt,
           barCloseAt: times.barCloseAt,
           alertFiredAt: times.alertFiredAt,

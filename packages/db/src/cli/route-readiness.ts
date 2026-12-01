@@ -1,7 +1,8 @@
 /**
  * Read-only, no-order readiness check of the TradingView routes for one chart. For each action it
  * resolves the enabled route exactly as webhook intake does (ingress + source exchange + ticker +
- * interval + action), then prints:
+ * interval + action, and strategy: --strategy-id selects that package's route as an alert carrying
+ * strategy_id would; without it only Supertrend routes match, like an alert without strategy_id), then prints:
  *  - the route's signal contract and whether it is the chart's own contract (same exchange/ticker);
  *  - strategy compatibility (newest published version: timeframe and approved contract);
  *  - the execution instruments an accepted alert would be dispatched to (signal contract plus
@@ -12,6 +13,7 @@
  * any write. No alert is created, no job is queued, nothing is sent to any exchange.
  *
  *   npm run ops:route-readiness -- --exchange BITUNIX --symbol XAUUSDT.P --interval 5 --expect-exchange BITUNIX
+ *   npm run ops:route-readiness -- --exchange MEXC --symbol BTCUSDT.P --interval 15 --strategy-id <Hull strategy ID>
  */
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { contractMatchesSource, normalizeSource, SIGNAL_ACTIONS, type SignalAction } from '@trendpilot/domain';
@@ -29,12 +31,13 @@ const exchange = normalizeSource(arg('exchange') ?? '');
 const symbol = normalizeSource(arg('symbol') ?? '');
 const interval = arg('interval') ?? '5';
 const expect = arg('expect-exchange') ? normalizeSource(arg('expect-exchange')!) : null;
+const strategyId = arg('strategy-id') ?? null;
 const actions = (arg('actions') ?? 'BULLISH_FLIP,BEARISH_FLIP').split(',').map((a) => a.trim()) as SignalAction[];
 if (!exchange || !symbol || !['5', '15'].includes(interval) || actions.some((a) => !SIGNAL_ACTIONS.includes(a))) {
-  console.error('Usage: --exchange BITUNIX --symbol XAUUSDT.P [--interval 5] [--actions BULLISH_FLIP,BEARISH_FLIP] [--expect-exchange BITUNIX]');
+  console.error('Usage: --exchange BITUNIX --symbol XAUUSDT.P [--interval 5] [--actions BULLISH_FLIP,BEARISH_FLIP] [--expect-exchange BITUNIX] [--strategy-id <uuid>]');
   process.exit(2);
 }
-console.log(`# Route readiness (no orders) — ${new Date().toISOString()}\nsource: ${exchange}:${symbol} ${interval}m · actions: ${actions.join(', ')}${expect ? ` · expected execution exchange: ${expect}` : ''}`);
+console.log(`# Route readiness (no orders) — ${new Date().toISOString()}\nsource: ${exchange}:${symbol} ${interval}m · actions: ${actions.join(', ')}${expect ? ` · expected execution exchange: ${expect}` : ''} | strategy: ${strategyId ?? 'Supertrend routes (alerts without strategy_id)'}`);
 
 const h = createDb(requireEnv('DATABASE_URL'), 1);
 const failures: string[] = [];
@@ -47,7 +50,17 @@ try {
           .select({ r: signalRoutes, ns: webhookIngress.namespace })
           .from(signalRoutes)
           .innerJoin(webhookIngress, eq(webhookIngress.id, signalRoutes.ingressId))
-          .where(and(eq(signalRoutes.sourceExchange, exchange), eq(signalRoutes.sourceSymbol, symbol), eq(signalRoutes.interval, interval), eq(signalRoutes.action, action), eq(signalRoutes.enabled, true)));
+          .where(
+            and(
+              eq(signalRoutes.sourceExchange, exchange),
+              eq(signalRoutes.sourceSymbol, symbol),
+              eq(signalRoutes.interval, interval),
+              eq(signalRoutes.action, action),
+              eq(signalRoutes.enabled, true),
+              // Same strategy selection as intake (migration 0040).
+              strategyId ? eq(signalRoutes.packageId, strategyId) : eq(signalRoutes.signalGenerator, 'SUPERTREND')
+            )
+          );
         if (routes.length !== 1) {
           const why = routes.length ? `${routes.length} enabled routes match (ROUTE_AMBIGUOUS)` : 'no enabled route matches (ROUTE_NOT_FOUND)';
           console.log(why);
@@ -56,9 +69,9 @@ try {
         }
         const { r, ns } = routes[0]!;
         const [primary] = await tx.select().from(instruments).where(eq(instruments.id, r.instrumentId));
-        const [pkg] = await tx.select({ name: strategyPackages.name }).from(strategyPackages).where(eq(strategyPackages.id, r.packageId));
+        const [pkg] = await tx.select({ name: strategyPackages.name, generator: strategyPackages.signalGenerator }).from(strategyPackages).where(eq(strategyPackages.id, r.packageId));
         const ownContract = !!primary && contractMatchesSource(primary, r.sourceExchange, r.sourceSymbol);
-        console.table([{ route: r.name, id: r.id, ingress: ns, kind: r.kind, lineage: pkg?.name, signalContract: `${primary?.exchange}:${primary?.exchangeSymbol} (${primary?.status})`, chartsOwnContract: ownContract }]);
+        console.table([{ route: r.name, id: r.id, ingress: ns, kind: r.kind, lineage: pkg?.name, generator: pkg?.generator, signalContract: `${primary?.exchange}:${primary?.exchangeSymbol} (${primary?.status})`, chartsOwnContract: ownContract }]);
         if (!ownContract) failures.push(`${action}: signal contract ${primary?.exchange}:${primary?.exchangeSymbol} is not the ${exchange}:${symbol} contract`);
         const issues = await routeStrategyIssues(tx, { ...r, interval: r.interval as '5' | '15' });
         if (issues.length) {

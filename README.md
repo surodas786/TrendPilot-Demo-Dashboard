@@ -149,6 +149,7 @@ M1 exit condition: *"Isolation, onboarding and configuration tests pass."* Every
 | EXE-01 order preview with fixture data | ✅ | Ask for long, bid for short; rounded down to the step; never sized up; loss-to-stop includes fees |
 | Server validation and stale-tab protection | ✅ | Shared zod schemas; If-Match revisions (409/428) on every configuration write |
 | CFG-02 strategy versions: 5m/15m, Supertrend, EMA 200, opposite policy | ✅ | Drafts → publish; one draft per package |
+| Signal generators: Supertrend or Hull Suite by InSilico per package | ✅ (local) | Migration 0040; alerts carry `strategy_id` for non-Supertrend routes. See [`docs/HULL_SUITE.md`](docs/HULL_SUITE.md) |
 | Published versions immutable; settings stay pinned | ✅ | API 409 `IMMUTABLE` plus a DB trigger; moving to a new version is an explicit investor edit |
 | UI-05 pairs: type ticker → validate → publish with suggested exits | ✅ | Validated against **local fixtures only** |
 | OPS-04 audit: actor, time, action | ✅ | Append-only (DB trigger), cursor-paginated viewer |

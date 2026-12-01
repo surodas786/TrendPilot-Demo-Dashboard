@@ -19,27 +19,108 @@ export const OPPOSITE_LABELS: Record<OppositePolicy, string> = {
   CLOSE_AND_REVERSE: 'Close and reverse'
 };
 
-export const packageCreateSchema = z.object({ name: z.string().trim().min(3, 'Enter at least 3 characters.').max(80) }).strict();
+/**
+ * The TradingView indicator whose alerts drive a strategy package (lineage). Fixed when the package
+ * is created (a DB trigger refuses changes) so every version, route and position of a lineage has
+ * one generator. Packages created before this existed are SUPERTREND (migration 0040 default).
+ * TrendPilot never calculates either indicator: TradingView evaluates it and sends a directional
+ * alert (BULLISH_FLIP / BEARISH_FLIP); everything after intake is generator-agnostic.
+ */
+export const SIGNAL_GENERATORS = ['SUPERTREND', 'HULL_SUITE'] as const;
+export type SignalGenerator = (typeof SIGNAL_GENERATORS)[number];
+export const SIGNAL_GENERATOR_LABELS: Record<SignalGenerator, string> = { SUPERTREND: 'Supertrend', HULL_SUITE: 'Hull Suite by InSilico' };
 
-/** Settings of a draft version. Publishing freezes them (immutable published versions). */
-export const strategyVersionDraftSchema = z
+/**
+ * Inputs of the open-source "Hull Suite" by InSilico (Pine v4, tradingview.com/script/hg92pFwS),
+ * as its settings dialog names them. Recorded on a version to describe how the admin configured the
+ * TradingView alert; a webhook never proves which settings produced it.
+ *   src        = input(close, title="Source")
+ *   modeSwitch = input("Hma", title="Hull Variation", options=["Hma", "Thma", "Ehma"])
+ *   length     = input(55, title="Length(…)")       lengthMult = input(1.0, title="Length multiplier (…)")
+ *   useHtf     = input(false, title="Show Hull MA from X timeframe? …")   htf = input("240", …)
+ * Alert conditions (verified in the published source):
+ *   "Hull trending up."   = crossover(MHULL, SHULL)  → BULLISH_FLIP
+ *   "Hull trending down." = crossover(SHULL, MHULL)  → BEARISH_FLIP
+ * where HULL = useHtf ? security(syminfo.ticker, htf, _hull) : _hull, MHULL = HULL[0], SHULL = HULL[2].
+ */
+export const HULL_VARIATIONS = ['HMA', 'THMA', 'EHMA'] as const;
+export type HullVariation = (typeof HULL_VARIATIONS)[number];
+/** The option text TradingView shows in "Hull Variation". */
+export const HULL_VARIATION_LABELS: Record<HullVariation, string> = { HMA: 'Hma', THMA: 'Thma', EHMA: 'Ehma' };
+/** Built-in price sources TradingView offers for a `source` input. */
+export const HULL_SOURCES = ['close', 'open', 'high', 'low', 'hl2', 'hlc3', 'ohlc4', 'hlcc4'] as const;
+export type HullSource = (typeof HULL_SOURCES)[number];
+export const HULL_CONDITION_TITLES = { BULLISH_FLIP: 'Hull trending up.', BEARISH_FLIP: 'Hull trending down.' } as const;
+/** Indicator defaults from the published source (Source close, Hma, Length 55, multiplier 1.0). */
+export const HULL_DEFAULTS = { hullVariation: 'HMA' as HullVariation, hullSource: 'close' as HullSource, hullLength: 55, hullLengthMultiplier: '1' };
+/**
+ * "Show Hull MA from X timeframe?" stays off: with it on, the Hull value comes from security() on a
+ * higher timeframe whose bar is still forming when the chart bar closes, so a confirmed chart-bar
+ * alert is not a confirmed Hull state. Unsupported until that behaviour is verified.
+ */
+export const HULL_HTF_UNSUPPORTED = 'Higher-timeframe Hull ("Show Hull MA from X timeframe?") is not supported: alerts must come from the chart timeframe with confirmed bar-close signals.';
+
+/** Effective Hull length the indicator uses: int(length * lengthMult) (Pine truncation). */
+export const hullEffectiveLength = (length: number, mult: string) => new Decimal(length).times(mult).toDecimalPlaces(0, Decimal.ROUND_DOWN).toNumber();
+
+export const packageCreateSchema = z
   .object({
-    timeframe: z.enum(TIMEFRAMES),
-    atrLength: z.number().int('Whole number.').min(1).max(200),
-    atrFactor: positiveDecimal.refine((v) => new Decimal(v).lte(20), 'Factor must be 20 or less.'),
-    permittedDirections: z.enum(DIRECTIONS),
-    emaFilter: z.enum(EMA_FILTERS),
-    oppositePolicy: z.enum(OPPOSITE_POLICIES),
-    signalMaxAgeSeconds: z.number().int().min(10).max(3600),
-    maxPriceDeviationPct: percentDistance.refine((v) => new Decimal(v).lte(10), 'At most 10%.'),
-    /** Approved contract mappings: pairs this version may trade. */
-    instrumentIds: z.array(z.uuid()).min(1, 'Approve at least one pair.').max(50)
+    name: z.string().trim().min(3, 'Enter at least 3 characters.').max(80),
+    /** Omitted = SUPERTREND (the only generator before Hull support; existing callers keep working). */
+    signalGenerator: z.enum(SIGNAL_GENERATORS, { error: 'Choose Supertrend or Hull Suite by InSilico.' }).default('SUPERTREND')
   })
   .strict();
 
-export type StrategyVersionDraft = z.output<typeof strategyVersionDraftSchema>;
+/** Rename: the name only. The generator of a package never changes after creation. */
+export const packageRenameSchema = z.object({ name: z.string().trim().min(3, 'Enter at least 3 characters.').max(80) }).strict();
 
-export const PAPER_TEMPLATE: Omit<StrategyVersionDraft, 'instrumentIds'> = {
+const versionCommon = {
+  timeframe: z.enum(TIMEFRAMES),
+  permittedDirections: z.enum(DIRECTIONS),
+  emaFilter: z.enum(EMA_FILTERS),
+  oppositePolicy: z.enum(OPPOSITE_POLICIES),
+  signalMaxAgeSeconds: z.number().int().min(10).max(3600),
+  maxPriceDeviationPct: percentDistance.refine((v) => new Decimal(v).lte(10), 'At most 10%.'),
+  /** Approved contract mappings: pairs this version may trade. */
+  instrumentIds: z.array(z.uuid()).min(1, 'Approve at least one pair.').max(50)
+};
+
+/** Settings of a Supertrend draft version. Publishing freezes them (immutable published versions). */
+export const strategyVersionDraftSchema = z
+  .object({
+    ...versionCommon,
+    atrLength: z.number().int('Whole number.').min(1).max(200),
+    atrFactor: positiveDecimal.refine((v) => new Decimal(v).lte(20), 'Factor must be 20 or less.')
+  })
+  .strict();
+
+/** Settings of a Hull Suite by InSilico draft version (the TradingView alert's indicator inputs). */
+export const hullVersionDraftSchema = z
+  .object({
+    ...versionCommon,
+    hullVariation: z.enum(HULL_VARIATIONS, { error: 'Choose Hma, Thma or Ehma.' }),
+    hullSource: z.enum(HULL_SOURCES, { error: 'Choose a TradingView price source (close, open, high, low, hl2, hlc3, ohlc4, hlcc4).' }),
+    hullLength: z.number().int('Whole number.').min(2).max(1000),
+    hullLengthMultiplier: positiveDecimal.refine((v) => new Decimal(v).lte(100), 'Multiplier must be 100 or less.'),
+    /** Recorded explicitly; only false is accepted (see HULL_HTF_UNSUPPORTED). */
+    hullUseHigherTimeframe: z.literal(false, { error: HULL_HTF_UNSUPPORTED }).default(false)
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    if (hullEffectiveLength(v.hullLength, v.hullLengthMultiplier) < 2) {
+      ctx.addIssue({ code: 'custom', path: ['hullLengthMultiplier'], message: 'Length × multiplier must be at least 2 (the indicator uses int(length × multiplier)).' });
+    }
+  });
+
+export type SupertrendVersionDraft = z.output<typeof strategyVersionDraftSchema>;
+export type HullVersionDraft = z.output<typeof hullVersionDraftSchema>;
+export type StrategyVersionDraft = SupertrendVersionDraft | HullVersionDraft;
+
+/** The draft schema of a package's generator. */
+export const versionDraftSchemaFor = (g: SignalGenerator): z.ZodType<StrategyVersionDraft> => (g === 'HULL_SUITE' ? hullVersionDraftSchema : strategyVersionDraftSchema);
+export const isHullDraft = (d: StrategyVersionDraft): d is HullVersionDraft => 'hullVariation' in d;
+
+export const PAPER_TEMPLATE: Omit<SupertrendVersionDraft, 'instrumentIds'> = {
   timeframe: '15m',
   atrLength: 10,
   atrFactor: '3',

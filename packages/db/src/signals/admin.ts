@@ -1,5 +1,5 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { DomainError, ErrorCode, type SignalRouteCreate } from '@trendpilot/domain';
+import { DomainError, ErrorCode, type SignalGenerator, type SignalRouteCreate } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { latestPublishedVersion, openPositionsFor, routeHistory } from './routeAdmin';
 import { instruments, jobs, signalDecisions, signalEvents, signalRejections, signalRoutes, strategyPackages } from '../schema';
@@ -19,7 +19,7 @@ export interface SignalRouteDto {
   instrument: { id: string; symbol: string; exchange: string; exchangeSymbol: string };
   targets: RouteTargetDto[];
   /** `latest` = newest published version: its real timeframe, whatever the package name says. */
-  package: { id: string; name: string; latest: { version: number; timeframe: string } | null };
+  package: { id: string; name: string; signalGenerator: SignalGenerator; latest: { version: number; timeframe: string } | null };
   maxSignalAgeSeconds: number;
   clockToleranceSeconds: number;
   enabled: boolean;
@@ -32,7 +32,7 @@ export interface SignalRouteDto {
 
 export async function listSignalRoutes(db: Executor): Promise<SignalRouteDto[]> {
   const rows = await db
-    .select({ r: signalRoutes, symbol: instruments.symbol, exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol, packageName: strategyPackages.name })
+    .select({ r: signalRoutes, symbol: instruments.symbol, exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol, packageName: strategyPackages.name, packageGenerator: strategyPackages.signalGenerator })
     .from(signalRoutes)
     .innerJoin(instruments, eq(instruments.id, signalRoutes.instrumentId))
     .innerJoin(strategyPackages, eq(strategyPackages.id, signalRoutes.packageId))
@@ -48,7 +48,7 @@ export async function listSignalRoutes(db: Executor): Promise<SignalRouteDto[]> 
     db,
     rows.map((x) => x.r.id)
   );
-  return rows.map(({ r, symbol, exchange, exchangeSymbol, packageName }) => ({
+  return rows.map(({ r, symbol, exchange, exchangeSymbol, packageName, packageGenerator }) => ({
     id: r.id,
     ingressId: r.ingressId,
     name: r.name,
@@ -60,7 +60,7 @@ export async function listSignalRoutes(db: Executor): Promise<SignalRouteDto[]> 
     instrument: { id: r.instrumentId, symbol, exchange, exchangeSymbol },
     /** Step 4: explicit additional targets (the same contract on Bitunix). */
     targets: targets.filter((t) => t.routeId === r.id),
-    package: { id: r.packageId, name: packageName, latest: latest.get(r.packageId) ?? null },
+    package: { id: r.packageId, name: packageName, signalGenerator: packageGenerator, latest: latest.get(r.packageId) ?? null },
     maxSignalAgeSeconds: r.maxSignalAgeSeconds,
     clockToleranceSeconds: r.clockToleranceSeconds,
     enabled: r.enabled,
@@ -78,7 +78,12 @@ export async function createSignalRoute(db: Executor, ingressId: string, input: 
     return row!.id;
   } catch (e) {
     const code = (e as { code?: string; cause?: { code?: string } }).code ?? (e as { cause?: { code?: string } }).cause?.code;
-    if (code === '23505') throw new DomainError(409, ErrorCode.DUPLICATE, 'An enabled route already exists for this source, interval and action. Routes must be unambiguous.');
+    if (code === '23505')
+      throw new DomainError(
+        409,
+        ErrorCode.DUPLICATE,
+        'An enabled route already exists for this source, interval and action (for this strategy, or another Supertrend strategy: Supertrend alerts carry no strategy_id). Routes must be unambiguous.'
+      );
     throw e;
   }
 }
@@ -112,6 +117,8 @@ export interface SignalEventOpsDto {
   referencePrice: string;
   disposition: string;
   status: string;
+  /** Strategy lineage the event was routed to and its TradingView indicator. */
+  strategy: { packageId: string; name: string | null; signalGenerator: SignalGenerator };
   job: { status: string; attempts: number; lastError: string | null } | null;
   /** Counts only — investor identity and settings are never shown to operations. */
   outcomes: Record<string, number>;
@@ -120,6 +127,7 @@ export interface SignalEventOpsDto {
 export async function listRecentSignalEvents(db: Executor, limit = 50): Promise<SignalEventOpsDto[]> {
   const events = await db.select().from(signalEvents).orderBy(desc(signalEvents.receivedAt)).limit(Math.min(limit, 200));
   if (!events.length) return [];
+  const pkgNames = new Map((await db.select({ id: strategyPackages.id, name: strategyPackages.name }).from(strategyPackages)).map((p) => [p.id, p.name]));
   const ids = events.map((e) => e.id);
   const counts = await db
     .select({ eventId: signalDecisions.eventId, key: sql<string>`${signalDecisions.status} || coalesce(':' || ${signalDecisions.reason}, '')`, n: sql<number>`count(*)::int` })
@@ -144,6 +152,7 @@ export async function listRecentSignalEvents(db: Executor, limit = 50): Promise<
       referencePrice: e.referencePrice.replace(/\.?0+$/, ''),
       disposition: e.disposition,
       status: e.status,
+      strategy: { packageId: e.packageId, name: pkgNames.get(e.packageId) ?? null, signalGenerator: e.signalGenerator },
       job: j ? { status: j.status, attempts: j.attempts, lastError: j.lastError } : null,
       outcomes: Object.fromEntries(counts.filter((c) => c.eventId === e.id).map((c) => [c.key, Number(c.n)]))
     };

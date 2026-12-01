@@ -238,6 +238,9 @@ export async function processTakeProfitLimits(db: Db, job: JobRow, now: Date, ho
     if (!p.exitHaltedAt) {
       await requestLegCancel(db, venue, p, active.filter((r) => r.status !== 'CANCEL_PENDING'), now, why);
       for (const t of targets.filter((x) => x.execution === 'EXCHANGE_LIMIT')) await setTarget(db, t, 'SOFTWARE', why);
+      // Every unfinished target says why it is on the software path (shown to the investor), not
+      // only those that once had a leg: a position whose limits were never placed must not look pending.
+      if (wantsLimitTakeProfit(p)) for (const t of targets.filter((x) => x.status !== 'DONE' && x.execution === 'SOFTWARE' && x.executionNote !== why)) await setTarget(db, t, 'SOFTWARE', why);
     }
     if (active.length) next = 2_000;
     return finish(why);
@@ -278,9 +281,24 @@ export async function processTakeProfitLimits(db: Db, job: JobRow, now: Date, ho
       if ((live.price && !D(live.price).eq(leg.price)) || resting.gt(leg.contracts)) stale.push(live);
       continue;
     }
-    const attempts = (await db.select({ id: venueOrders.id }).from(venueOrders).where(and(eq(venueOrders.positionId, positionId), eq(venueOrders.targetLevelId, leg.levelId), sql`${venueOrders.reason} LIKE 'POST_ONLY%'`))).length;
-    if (attempts >= MAKER_POLICY.takeProfitPlaceRetries) {
-      if (t.execution !== 'SOFTWARE' || !t.executionNote?.startsWith('Post Only')) await setTarget(db, t, 'SOFTWARE', `Post Only placement was rejected ${attempts} times; the target stays on the software take-profit path`);
+    // Earlier unsuccessful placements of this target's leg. Every kind is bounded: before, only Post
+    // Only rejections were counted, so a leg the exchange refused for another reason (e.g. quantity
+    // reserved by the position stop, a parameter error) was re-sent on every run, indefinitely.
+    const failures = await db
+      .select({ status: venueOrders.status, reason: venueOrders.reason })
+      .from(venueOrders)
+      .where(and(eq(venueOrders.positionId, positionId), eq(venueOrders.targetLevelId, leg.levelId), sql`(${venueOrders.reason} LIKE 'POST_ONLY%' OR ${venueOrders.status} IN ('REJECTED', 'NOT_AT_VENUE'))`));
+    const refusal = failures.find((f) => f.status === 'REJECTED' && !f.reason?.startsWith('POST_ONLY'));
+    if (refusal) {
+      // Not a Post Only race: re-sending the same leg would be refused again. Not resent; reported.
+      const note = `LIMIT_REFUSED: ${refusal.reason ?? 'refused by the exchange'}; not resent, the target stays on the software take-profit path`;
+      if (t.execution !== 'SOFTWARE' || t.executionNote !== note.slice(0, 300)) await setTarget(db, t, 'SOFTWARE', note);
+      out.software += 1;
+      continue;
+    }
+    if (failures.length >= MAKER_POLICY.takeProfitPlaceRetries) {
+      const note = `PLACEMENT_RETRIES_EXHAUSTED: ${failures.length} placements were rejected or never reached the exchange; the target stays on the software take-profit path`;
+      if (t.execution !== 'SOFTWARE' || t.executionNote !== note) await setTarget(db, t, 'SOFTWARE', note);
       out.software += 1;
       continue;
     }
@@ -350,7 +368,7 @@ export async function processTakeProfitLimits(db: Db, job: JobRow, now: Date, ho
           await db.update(venueOrders).set({ status: 'REJECTED', reason: `${r.postOnly ? 'POST_ONLY_REJECTED' : 'REJECTED'}: ${r.reason}`.slice(0, 300), finalAt: now, ...evidence, updatedAt: sql`now()` }).where(eq(venueOrders.id, b.row.id));
           // Post Only: retried next run (bounded; an executable target then closes at market).
           // Any other refusal: the target goes back to the software path, reported.
-          await setTarget(db, b.target, 'SOFTWARE', r.postOnly ? `Post Only rejected (${r.reason}); retried` : `Limit refused (${r.reason}); software take profit`);
+          await setTarget(db, b.target, 'SOFTWARE', r.postOnly ? `Post Only rejected (${r.reason}); retried` : `LIMIT_REFUSED: ${r.reason}; not resent, the target stays on the software take-profit path`);
         }
       }
     }

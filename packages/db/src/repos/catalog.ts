@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { DomainError, ErrorCode, normDecimal, type Direction, type StrategyVersionDraft } from '@trendpilot/domain';
+import { DomainError, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type StrategyVersionDraft } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { FIXTURE_LABEL, leverageChoicesFor, type MexcContractFixture } from '../mexcFixtures';
 import { instruments, strategyPackages, strategyVersionInstruments, strategyVersions } from '../schema';
@@ -146,8 +146,13 @@ export interface StrategyVersionDto {
   version: number;
   status: 'DRAFT' | 'PUBLISHED';
   timeframe: '5m' | '15m';
-  atrLength: number;
-  atrFactor: string;
+  /** The package's TradingView indicator (SUPERTREND for every version created before migration 0040). */
+  signalGenerator: SignalGenerator;
+  /** Supertrend inputs; null on Hull Suite versions. */
+  atrLength: number | null;
+  atrFactor: string | null;
+  /** Hull Suite by InSilico inputs of the configured alert; null on Supertrend versions. */
+  hull: { variation: HullVariation; source: HullSource; length: number; lengthMultiplier: string; effectiveLength: number; useHigherTimeframe: false } | null;
   permittedDirections: Direction;
   emaFilter: 'OFF' | 'EMA200';
   oppositePolicy: 'KEEP_OPEN' | 'CLOSE_ONLY' | 'CLOSE_AND_REVERSE';
@@ -162,6 +167,12 @@ export interface StrategyVersionDto {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function hullOf(v: typeof strategyVersions.$inferSelect): StrategyVersionDto['hull'] {
+  if (v.signalGenerator !== 'HULL_SUITE' || !v.hullVariation || !v.hullSource || v.hullLength === null || v.hullLengthMultiplier === null) return null;
+  const lengthMultiplier = normDecimal(v.hullLengthMultiplier);
+  return { variation: v.hullVariation, source: v.hullSource, length: v.hullLength, lengthMultiplier, effectiveLength: hullEffectiveLength(v.hullLength, lengthMultiplier), useHigherTimeframe: false };
+}
 
 async function hydrateVersions(db: Executor, rows: { v: typeof strategyVersions.$inferSelect; packageName: string; packageArchivedAt: Date | null }[]): Promise<StrategyVersionDto[]> {
   if (rows.length === 0) return [];
@@ -181,8 +192,10 @@ async function hydrateVersions(db: Executor, rows: { v: typeof strategyVersions.
     version: v.version,
     status: v.publishedAt ? 'PUBLISHED' : 'DRAFT',
     timeframe: v.timeframe,
+    signalGenerator: v.signalGenerator,
     atrLength: v.atrLength,
-    atrFactor: normDecimal(v.atrFactor),
+    atrFactor: v.atrFactor === null ? null : normDecimal(v.atrFactor),
+    hull: hullOf(v),
     permittedDirections: v.permittedDirections,
     emaFilter: v.emaFilter,
     oppositePolicy: v.oppositePolicy,
@@ -214,6 +227,7 @@ export async function getVersion(db: Executor, id: string): Promise<StrategyVers
 export interface PackageDto {
   id: string;
   name: string;
+  signalGenerator: SignalGenerator;
   archivedAt: string | null;
   revision: number;
   versions: StrategyVersionDto[];
@@ -223,12 +237,12 @@ export async function listPackages(db: Executor): Promise<PackageDto[]> {
   const pkgs = await db.select().from(strategyPackages).orderBy(asc(strategyPackages.name));
   const rows = await versionSelect(db).orderBy(desc(strategyVersions.version));
   const versions = await hydrateVersions(db, rows);
-  return pkgs.map((p) => ({ id: p.id, name: p.name, archivedAt: p.archivedAt?.toISOString() ?? null, revision: p.revision, versions: versions.filter((v) => v.packageId === p.id) }));
+  return pkgs.map((p) => ({ id: p.id, name: p.name, signalGenerator: p.signalGenerator, archivedAt: p.archivedAt?.toISOString() ?? null, revision: p.revision, versions: versions.filter((v) => v.packageId === p.id) }));
 }
 
-export async function createPackage(db: Executor, name: string): Promise<{ id: string; name: string }> {
-  const [row] = await db.insert(strategyPackages).values({ name }).returning();
-  return { id: row!.id, name: row!.name };
+export async function createPackage(db: Executor, name: string, signalGenerator: SignalGenerator = 'SUPERTREND'): Promise<{ id: string; name: string; signalGenerator: SignalGenerator }> {
+  const [row] = await db.insert(strategyPackages).values({ name, signalGenerator }).returning();
+  return { id: row!.id, name: row!.name, signalGenerator: row!.signalGenerator };
 }
 
 async function setMappings(db: Executor, versionId: string, instrumentIds: string[]): Promise<void> {
@@ -236,10 +250,15 @@ async function setMappings(db: Executor, versionId: string, instrumentIds: strin
   if (instrumentIds.length) await db.insert(strategyVersionInstruments).values([...new Set(instrumentIds)].map((instrumentId) => ({ versionId, instrumentId })));
 }
 
+/** Indicator columns: exactly one generator's inputs are set (DB CHECK strategy_versions_generator_settings). */
+const indicatorColumns = (d: StrategyVersionDraft) =>
+  isHullDraft(d)
+    ? { atrLength: null, atrFactor: null, hullVariation: d.hullVariation, hullSource: d.hullSource, hullLength: d.hullLength, hullLengthMultiplier: d.hullLengthMultiplier, hullUseHtf: false }
+    : { atrLength: d.atrLength, atrFactor: d.atrFactor, hullVariation: null, hullSource: null, hullLength: null, hullLengthMultiplier: null, hullUseHtf: null };
+
 const draftColumns = (d: StrategyVersionDraft) => ({
   timeframe: d.timeframe,
-  atrLength: d.atrLength,
-  atrFactor: d.atrFactor,
+  ...indicatorColumns(d),
   permittedDirections: d.permittedDirections,
   emaFilter: d.emaFilter,
   oppositePolicy: d.oppositePolicy,
@@ -251,6 +270,7 @@ const draftColumns = (d: StrategyVersionDraft) => ({
 export async function createDraft(db: Executor, packageId: string, d: StrategyVersionDraft, createdBy: string): Promise<StrategyVersionDto> {
   const [pkg] = await db.select().from(strategyPackages).where(eq(strategyPackages.id, packageId));
   if (!pkg) throw new DomainError(404, ErrorCode.NOT_FOUND, 'Not found.');
+  assertDraftMatchesGenerator(pkg.signalGenerator, d);
   const [open] = await db.select({ id: strategyVersions.id }).from(strategyVersions).where(and(eq(strategyVersions.packageId, packageId), isNull(strategyVersions.publishedAt)));
   if (open) throw new DomainError(409, ErrorCode.CONFLICT, 'This package already has an unpublished draft. Edit or publish it first.');
   const [max] = await db.select({ v: sql<number>`coalesce(max(${strategyVersions.version}), 0)` }).from(strategyVersions).where(eq(strategyVersions.packageId, packageId));
@@ -262,12 +282,20 @@ export async function createDraft(db: Executor, packageId: string, d: StrategyVe
   return (await getVersion(db, row!.id))!;
 }
 
+/** A draft carries exactly its package generator's inputs (the web layer parses with that schema too). */
+export function assertDraftMatchesGenerator(g: SignalGenerator, d: StrategyVersionDraft): void {
+  if ((g === 'HULL_SUITE') !== isHullDraft(d)) {
+    throw new DomainError(422, ErrorCode.VALIDATION_FAILED, g === 'HULL_SUITE' ? 'This is a Hull Suite by InSilico package: enter Hull settings, not Supertrend ATR settings.' : 'This is a Supertrend package: enter ATR length and factor.');
+  }
+}
+
 export type VersionWrite = { ok: true; before: StrategyVersionDto; after: StrategyVersionDto } | { ok: false; reason: 'NOT_FOUND' | 'REVISION_CONFLICT' | 'IMMUTABLE' };
 
 export async function updateDraft(db: Executor, id: string, expectedRevision: number, d: StrategyVersionDraft): Promise<VersionWrite> {
   const before = await getVersion(db, id);
   if (!before) return { ok: false, reason: 'NOT_FOUND' };
   if (before.published) return { ok: false, reason: 'IMMUTABLE' };
+  assertDraftMatchesGenerator(before.signalGenerator, d);
   const rows = await db
     .update(strategyVersions)
     .set({ ...draftColumns(d), revision: sql`${strategyVersions.revision} + 1` })

@@ -12,7 +12,7 @@ export default async function AdminStrategiesPage() {
   return (
     <PageContainer
       title="Strategy Packages"
-      description="Supertrend packages with 5m or 15m timeframe, ATR length and factor, EMA 200 filter, permitted directions and opposite-signal behavior."
+      description="Supertrend or Hull Suite by InSilico packages with 5m or 15m timeframe, the indicator's TradingView settings, EMA 200 filter, permitted directions and opposite-signal behavior."
       scope="Edits happen in a draft. Publishing creates an immutable version; investor settings stay pinned to the version they chose. TradingView routing arrives in M2."
     >
       <StrategiesAdmin packages={packages} pairs={pairs} />

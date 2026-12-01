@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { BellIcon, PlusIcon, SlidersHorizontalIcon, Trash2Icon } from 'lucide-react';
 import { toast } from 'sonner';
-import { liveUnavailableReason, MODE_LABELS, type BlockMode, type CommonExitDefinition, type OrderBlockDto } from '@trendpilot/domain';
+import { liveUnavailableReason, MODE_LABELS, SIGNAL_GENERATOR_LABELS, type BlockMode, type CommonExitDefinition, type OrderBlockDto } from '@trendpilot/domain';
 import type { InstrumentDto, StrategyVersionDto } from '@trendpilot/db';
 import { api, request } from '@/lib/api';
 import { PageContainer } from '../layout/PageContainer';
@@ -101,7 +101,7 @@ export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, 
   };
   const strategyOf = (b: OrderBlockDto) => {
     const v = versions.find((x) => x.id === b.strategyVersionId);
-    return v ? `${v.packageName} · v${v.version} · ${v.timeframe}${v.isLatest ? '' : ' (pinned)'}` : 'Unpublished strategy version';
+    return v ? `${v.packageName} · ${SIGNAL_GENERATOR_LABELS[v.signalGenerator]} · v${v.version} · ${v.timeframe}${v.isLatest ? '' : ' (pinned)'}` : 'Unpublished strategy version';
   };
 
   const toggle = async (b: OrderBlockDto) => {

@@ -2,6 +2,8 @@
 
 import React from 'react';
 import type { HoldingDto, LiveQuoteDto, TradeDetailDto } from '@trendpilot/db';
+import { SIGNAL_GENERATOR_LABELS } from '@trendpilot/domain';
+import { EntryExecutionRows, TakeProfitExecutionNote, TargetExecution } from '../trades/ExecutionEvidence';
 import { cn } from '@/lib/cn';
 import { currencyOfExchange, EXIT_LABEL, signedUsdt, takeProfitPlanLabel, TARGET_STATUS_LABEL, TRAILING_STATUS_LABEL, trailingName } from '@/lib/exitLabels';
 import { ConnectionPill } from '../market/LiveQuotesPanel';
@@ -152,6 +154,8 @@ export function HoldingDetailClient({ t, holdingPrice, quotes, timezone }: { t: 
           <p className="mb-2 text-xs text-muted" data-testid="detail-tp-plan">
             {takeProfitPlanLabel(t.takeProfitPlan, t.side)}
           </p>
+          <EntryExecutionRows entry={t.execution.entry} />
+          <TakeProfitExecutionNote t={t} />
           {t.targets.length === 0 && !t.trailing && <p className="text-muted">No take-profit target or trailing exit. The stop loss and close signals manage this position.</p>}
           <ul className="space-y-2">
             {t.targets.map((x) => (
@@ -160,7 +164,17 @@ export function HoldingDetailClient({ t, holdingPrice, quotes, timezone }: { t: 
                   Take profit {x.ordinal} · {priceOrUnavailable(x.triggerPrice)}{' '}
                   <span className="text-xs text-subtle">
                     {x.filledContracts}/{x.plannedContracts} contracts ·{' '}
-                    {x.triggerRule === 'ARM_PULLBACK' ? (x.armedAt ? `armed at ${priceOrUnavailable(x.armedPrice)} — closes on a pullback through the target` : 'arms when reached') : 'closes when reached (saved rule)'}
+                    {t.execution.takeProfit?.targets.some((y) => y.levelId === x.levelId) ? (
+                      <TargetExecution t={t} levelId={x.levelId} />
+                    ) : x.triggerRule === 'ARM_PULLBACK' ? (
+                      x.armedAt ? (
+                        `armed at ${priceOrUnavailable(x.armedPrice)} — closes on a pullback through the target`
+                      ) : (
+                        'arms when reached'
+                      )
+                    ) : (
+                      'closes when reached (saved rule)'
+                    )}
                   </span>
                 </span>
                 <span className="text-xs text-muted">{TARGET_STATUS_LABEL[x.status] ?? x.status}</span>
@@ -182,6 +196,11 @@ export function HoldingDetailClient({ t, holdingPrice, quotes, timezone }: { t: 
         </section>
         <section className="rounded-xl border border-line bg-surface p-4 text-sm">
           <h3 className="mb-2 font-semibold text-ink">Linked signals</h3>
+          {t.strategy && (
+            <p className="mb-2 text-xs text-muted" data-testid="position-strategy">
+              Strategy: {t.strategy.name} v{t.strategy.version} · {SIGNAL_GENERATOR_LABELS[t.strategy.signalGenerator]} (kept for the life of this position)
+            </p>
+          )}
           {t.signals.length === 0 ? (
             <p className="text-muted">No TradingView signal is linked to this position.</p>
           ) : (
@@ -191,7 +210,7 @@ export function HoldingDetailClient({ t, holdingPrice, quotes, timezone }: { t: 
                   <span className="text-ink">
                     {s.role === 'OPEN' ? 'Opened by' : 'Closed by'} {ACTION_LABEL[s.action] ?? s.action}{' '}
                     <span className="text-xs text-subtle">
-                      {s.source} · {s.interval}m · ref {s.referencePrice}
+                      {SIGNAL_GENERATOR_LABELS[s.signalGenerator]} · {s.source} · {s.interval}m · ref {s.referencePrice}
                     </span>
                   </span>
                   <span className="text-xs text-muted">bar closed {fmtTime(s.barCloseAt, timezone)}</span>
