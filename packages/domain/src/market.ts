@@ -24,7 +24,14 @@ export interface Candle {
 
 export type EmaResult =
   | { ok: true; ema: string; close: string; candlesUsed: number; seedFrom: string; through: string; source: string | null }
-  | { ok: false; reason: 'EMA_UNAVAILABLE'; detail: 'NO_ALIGNED_CANDLE' | 'ALIGNED_CANDLE_NOT_CLOSED' | 'INSUFFICIENT_HISTORY'; candlesAvailable: number };
+  | {
+      ok: false;
+      reason: 'EMA_UNAVAILABLE';
+      detail: 'NO_ALIGNED_CANDLE' | 'ALIGNED_CANDLE_NOT_CLOSED' | 'INSUFFICIENT_HISTORY';
+      candlesAvailable: number;
+      /** INSUFFICIENT_HISTORY: open time of the first bar (walking back) that was missing, forming or from another source. */
+      brokeAt?: string;
+    };
 
 /**
  * EMA through the signal bar. The aligned candle is the one whose open equals the signal bar
@@ -40,12 +47,16 @@ export function emaAtSignalBar(candles: Candle[], signalBarOpen: Date, intervalM
 
   // Walk back over consecutive closed candles from the aligned candle's source, newest first.
   const run: Candle[] = [];
+  let brokeAt: number | null = null;
   for (let t = signalBarOpen.getTime(); run.length < maxWindow; t -= intervalMs) {
     const c = byOpen.get(t);
-    if (!c || !c.closed || (c.source ?? null) !== (aligned.source ?? null)) break;
+    if (!c || !c.closed || (c.source ?? null) !== (aligned.source ?? null)) {
+      brokeAt = t;
+      break;
+    }
     run.push(c);
   }
-  if (run.length < period) return { ok: false, reason: 'EMA_UNAVAILABLE', detail: 'INSUFFICIENT_HISTORY', candlesAvailable: run.length };
+  if (run.length < period) return { ok: false, reason: 'EMA_UNAVAILABLE', detail: 'INSUFFICIENT_HISTORY', candlesAvailable: run.length, ...(brokeAt !== null ? { brokeAt: new Date(brokeAt).toISOString() } : {}) };
   run.reverse(); // oldest first
 
   const D = Decimal.clone({ precision: 50 });
@@ -74,6 +85,60 @@ export function applyEmaFilter(filter: 'OFF' | 'EMA200', side: 'LONG' | 'SHORT',
   const pass = side === 'LONG' ? cmp > 0 : cmp < 0;
   const detail = { emaFilter: 'EMA200', close: ema.close, ema: ema.ema, candlesUsed: ema.candlesUsed, through: ema.through, source: ema.source, relation: cmp > 0 ? 'ABOVE' : cmp < 0 ? 'BELOW' : 'EQUAL' };
   return pass ? { pass: true, detail } : { pass: false, reason: 'EMA_FILTERED', detail };
+}
+
+/* ───────────────────────── EMA_UNAVAILABLE diagnostics ───────────────────────── */
+
+/**
+ * The specific reason behind EMA_UNAVAILABLE (the public reason stays EMA_UNAVAILABLE). Derived only
+ * from candles at or before the signal cutoff and the feed status as they were at evaluation.
+ */
+export type EmaUnavailableCause =
+  | 'NO_CANDLE_HISTORY'
+  | 'SIGNAL_CANDLE_NOT_STORED'
+  | 'STALE_HISTORY'
+  | 'SIGNAL_CANDLE_FORMING'
+  | 'MISSING_REQUIRED_CANDLE'
+  | 'INSUFFICIENT_WARMUP'
+  | 'INVALID_TIMESTAMP_ALIGNMENT';
+
+export const EMA_CAUSE_TEXT: Record<EmaUnavailableCause, string> = {
+  NO_CANDLE_HISTORY: 'No closed candles of this contract were stored for this timeframe.',
+  SIGNAL_CANDLE_NOT_STORED: 'The closed candle of the signal bar had not been stored yet when the signal was evaluated (the history before it was present).',
+  STALE_HISTORY: 'The stored candles stop well before the signal bar: the candle history was not being updated.',
+  SIGNAL_CANDLE_FORMING: 'Only a still-forming candle existed for the signal bar; forming candles never feed EMA 200.',
+  MISSING_REQUIRED_CANDLE: 'A closed candle inside the 200-bar window is missing, so the consecutive history is too short.',
+  INSUFFICIENT_WARMUP: 'Fewer than 200 consecutive closed candles exist before the signal bar (history not yet backfilled).',
+  INVALID_TIMESTAMP_ALIGNMENT: 'Stored candle times are not aligned to the timeframe, so the signal bar cannot be matched.'
+};
+
+/** Pure: classify an EMA failure from what was eligible at the cutoff (closed candles ≤ signal bar open). */
+export function classifyEmaUnavailable(i: { ema: Extract<EmaResult, { ok: false }>; candles: Pick<Candle, 'openTime' | 'closed'>[]; signalBarOpen: Date; intervalMs: number }): EmaUnavailableCause {
+  const eligible = i.candles.filter((c) => c.openTime.getTime() <= i.signalBarOpen.getTime());
+  if (!eligible.length) return 'NO_CANDLE_HISTORY';
+  if (eligible.some((c) => c.openTime.getTime() % i.intervalMs !== 0)) return 'INVALID_TIMESTAMP_ALIGNMENT';
+  if (i.ema.detail === 'ALIGNED_CANDLE_NOT_CLOSED') return 'SIGNAL_CANDLE_FORMING';
+  if (i.ema.detail === 'NO_ALIGNED_CANDLE') {
+    const newest = Math.max(...eligible.filter((c) => c.closed).map((c) => c.openTime.getTime()), -Infinity);
+    // Only the signal bar itself is missing (its predecessor is stored): it had not arrived yet.
+    return newest === i.signalBarOpen.getTime() - i.intervalMs ? 'SIGNAL_CANDLE_NOT_STORED' : 'STALE_HISTORY';
+  }
+  const brokeAt = i.ema.brokeAt ? Date.parse(i.ema.brokeAt) : null;
+  return brokeAt !== null && eligible.some((c) => c.openTime.getTime() < brokeAt) ? 'MISSING_REQUIRED_CANDLE' : 'INSUFFICIENT_WARMUP';
+}
+
+/**
+ * Bounded wait for the signal bar's own closed candle (EMA 200 only): an alert arrives a few
+ * seconds after the bar closes, before the exchange's kline API and the candle sync have it. The
+ * entry is re-evaluated shortly after instead of skipped, while the bar closed at most
+ * EMA_CANDLE_WAIT_SECONDS ago AND the next try is still inside the version's signal max age. No
+ * check is relaxed: after the wait the normal evaluation (and EMA_UNAVAILABLE) applies.
+ */
+export const EMA_CANDLE_WAIT_SECONDS = 45;
+export const EMA_CANDLE_RETRY_MS = 3_000;
+export function emaCandleWaitAllowed(i: { barCloseAt: Date; now: Date; signalMaxAgeSeconds: number }): boolean {
+  const ageMs = i.now.getTime() - i.barCloseAt.getTime();
+  return ageMs >= 0 && ageMs < EMA_CANDLE_WAIT_SECONDS * 1000 && ageMs + EMA_CANDLE_RETRY_MS < i.signalMaxAgeSeconds * 1000;
 }
 
 /* ───────────────────────── Deterministic fixtures ───────────────────────── */

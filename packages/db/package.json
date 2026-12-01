@@ -22,6 +22,7 @@
     "bitunix-check": "tsx src/cli/bitunix-check.ts",
     "bitunix-order-trace": "tsx src/cli/bitunix-order-trace.ts",
     "execution-trace": "tsx src/cli/execution-trace.ts",
+    "ema-trace": "tsx src/cli/ema-trace.ts",
     "bitunix-pilot": "tsx src/cli/bitunix-pilot.ts",
     "lighter-testnet-check": "tsx src/cli/lighter-testnet-check.ts",
     "live-preflight": "tsx src/cli/live-preflight.ts",

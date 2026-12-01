@@ -1,6 +1,9 @@
 import { and, count, eq, inArray, sql } from 'drizzle-orm';
 import {
   Decimal,
+  classifyEmaUnavailable,
+  EMA_CAUSE_TEXT,
+  EMA_PERIOD,
   emaAtSignalBar,
   takeProfitPrice,
   planExits,
@@ -23,7 +26,7 @@ import {
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { enqueueJob, completeJob, type JobRow } from '../jobs';
-import { entryExecutions, fills, instruments, marketQuotes, orderBlocks, orderIntents, positions, positionTargets, signalDecisions, signalEvents, strategyVersions } from '../schema';
+import { entryExecutions, fills, instruments, marketFeedStatus, marketQuotes, orderBlocks, orderIntents, positions, positionTargets, signalDecisions, signalEvents, strategyVersions } from '../schema';
 import { accountExchangeFor, availableOf, book, lockPaperAccount, type PaperAccountRow } from './accounts';
 import { latestQuote, loadClosedCandles } from './market';
 import { instrumentSpec, lighterSpecGap } from './spec';
@@ -187,10 +190,8 @@ export async function assessEntry(
   const quote = await latestQuote(tx, block.instrumentId, now);
   // EMA 200: consecutive closed candles of THIS contract's own exchange through the signal bar; a
   // candle from another exchange's feed is dropped, so a gap blocks the filtered entry.
-  const ema =
-    version.emaFilter === 'EMA200'
-      ? emaAtSignalBar((await loadClosedCandles(tx, block.instrumentId, event.interval, event.barOpenAt)).filter((c) => !isForeignPublicSource(inst!.exchange, c.source ?? '')), event.barOpenAt, Number(event.interval) * 60_000)
-      : null;
+  const emaCandles = version.emaFilter === 'EMA200' ? (await loadClosedCandles(tx, block.instrumentId, event.interval, event.barOpenAt)).filter((c) => !isForeignPublicSource(inst!.exchange, c.source ?? '')) : [];
+  const ema = version.emaFilter === 'EMA200' ? emaAtSignalBar(emaCandles, event.barOpenAt, Number(event.interval) * 60_000) : null;
   // Currency of the TradingView reference: that of the route's own (primary) contract, which the
   // source chart is configured for. Without the route's contract (preflight), the block's own.
   let referenceCurrency: string | null = inst!.quote;
@@ -240,6 +241,33 @@ export async function assessEntry(
       ctx.reasonText = `The ${venueLabel} price for ${inst!.exchangeSymbol} is too far from the TradingView reference price.`;
     }
     Object.assign(result.detail as Record<string, unknown>, ctx);
+  }
+  // EMA_UNAVAILABLE stays the public reason; the decision also records the specific cause and what
+  // was eligible at the signal cutoff (closed candles at or before the signal bar, as of this evaluation).
+  if (!result.ok && result.reason === 'EMA_UNAVAILABLE' && ema && !ema.ok) {
+    const intervalMs = Number(event.interval) * 60_000;
+    const cause = classifyEmaUnavailable({ ema, candles: emaCandles, signalBarOpen: event.barOpenAt, intervalMs });
+    const latestEligible = [...emaCandles].reverse().find((c) => c.closed) ?? null;
+    const [feed] = await tx.select().from(marketFeedStatus).where(eq(marketFeedStatus.instrumentId, block.instrumentId));
+    const lastSync = (feed?.lastCandleOpen as Record<string, string> | null)?.[event.interval] ?? null;
+    const emaDiagnostics = {
+      cause,
+      exchange: inst!.exchange,
+      instrument: inst!.exchangeSymbol,
+      timeframe: `${event.interval}m`,
+      required: EMA_PERIOD,
+      available: ema.candlesAvailable,
+      signalCutoff: event.barOpenAt.toISOString(),
+      signalBarClose: new Date(event.barOpenAt.getTime() + intervalMs).toISOString(),
+      latestEligibleCandle: latestEligible?.openTime.toISOString() ?? null,
+      brokeAt: ema.brokeAt ?? null,
+      candlesAtOrBeforeCutoff: emaCandles.length,
+      lastCandleSync: { newestStoredBar: lastSync, feedState: feed?.state ?? null, lastError: feed?.lastError ?? null, updatedAt: feed?.updatedAt?.toISOString() ?? null }
+    };
+    Object.assign(result.detail as Record<string, unknown>, {
+      emaDiagnostics,
+      reasonText: `${ENTRY_REASON_TEXT.EMA_UNAVAILABLE} ${EMA_CAUSE_TEXT[cause]} (${exchangeLabel(inst!.exchange)} ${inst!.exchangeSymbol} ${event.interval}m: ${ema.candlesAvailable}/${EMA_PERIOD} consecutive closed candles through the signal bar; latest stored ${latestEligible ? latestEligible.openTime.toISOString() : 'none'}.)`
+    });
   }
   // Live: the same strategy result must also pass the Live gates (switches, approved account,
   // activation, allowlist, limits). The worker checks them again right before sending.
