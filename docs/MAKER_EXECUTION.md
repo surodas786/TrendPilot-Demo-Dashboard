@@ -177,6 +177,34 @@ Suggested pilot (smallest size, supervised, after `ops:bitunix-pilot` passes): o
 manual partial fill, one with no fill (fallback), one split TP with two legs, then a manual close while
 legs rest. Record evidence and only then set the capabilities.
 
+## 1 Dec 2026: execution evidence and fixes (migration 0041)
+
+Prompted by a Live Bitunix XAGUSDT Long (30 Nov 2026) whose split targets showed "arms when
+reached / Waiting". Code-level findings:
+
+- With the platform flag off, or any limit-TP capability not pilot-verified (they default to
+  PENDING), targets **by design** stay on the software trigger (arm, then market close). No closing
+  limit is sent. The trade page could not show this: it printed "arms when reached" for every target,
+  and nothing on the page said whether a limit existed at Bitunix.
+- **Bug fixed**: a TP leg refused by Bitunix for any reason other than Post Only was re-sent on every
+  `tp.limit` run (every 5 s), indefinitely. Only Post Only rejections were counted toward the retry
+  bound. A non-Post-Only refusal is now not resent (target stays software, reason shown); every
+  failure kind counts toward the retry bound.
+- **Evidence now stored**: `fills.fee_source` (exchange trades / order summary / simulated) and the
+  maker/taker split exactly as Bitunix labels each trade (`roleType`). Also
+  `order_intents.execution_decision`: what the entry used and why, plus limit-TP availability at
+  entry. This is written once; the old free-text note was overwritten by later steps.
+- The worker heartbeat reports its own `MAKER_EXECUTION` and transport flags (a PM2 process can
+  differ from `.env`).
+- **Display**: trade detail and holding detail show the entry outcome. That is: maker limit fill /
+  market fallback / mixed / market (with the reason) / unknown, the fee with its source, and maker /
+  taker as reported. Each target shows its exchange state. "Limit close pending · order <id>" appears
+  only after Bitunix accepted the leg. "Submitted — waiting for the exchange to confirm" covers an
+  unconfirmed placement. Refusals show their reason. Software targets say so.
+- `npm run ops:execution-trace` (read-only) traces one position: settings resolved and saved, the
+  decision, capabilities, worker revision and flags, TrendPilot order records, and Bitunix's own
+  orders, trades, open orders and TP/SL (GET only).
+
 ## Enable / roll back
 
 Enable (after the pilot): set `MAKER_EXECUTION=on` in the worker's and web's `.env`, restart both, and

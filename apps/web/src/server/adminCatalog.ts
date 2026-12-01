@@ -31,7 +31,7 @@ import {
   notFound,
   packageCreateSchema,
   parseWith,
-  strategyVersionDraftSchema,
+  versionDraftSchemaFor,
   type Issue
 } from '@trendpilot/domain';
 import { validationError } from './http';
@@ -139,10 +139,10 @@ export async function updatePair(admin: PublicUser, id: string, revision: number
 }
 
 export async function createStrategyPackage(admin: PublicUser, raw: unknown, correlationId: string) {
-  const { name } = parse(packageCreateSchema, raw);
+  const { name, signalGenerator } = parse(packageCreateSchema, raw);
   return getDb().transaction(async (tx) => {
-    const pkg = await createPackage(tx, name);
-    await recordAudit(tx, { actorUserId: admin.id, action: 'ADMIN_STRATEGY_PACKAGE_CREATE', targetType: 'strategy_package', targetId: pkg.id, result: 'SUCCESS', after: { name }, correlationId });
+    const pkg = await createPackage(tx, name, signalGenerator);
+    await recordAudit(tx, { actorUserId: admin.id, action: 'ADMIN_STRATEGY_PACKAGE_CREATE', targetType: 'strategy_package', targetId: pkg.id, result: 'SUCCESS', after: { name, signalGenerator }, correlationId });
     return pkg;
   });
 }
@@ -160,8 +160,8 @@ async function checkPairs(instrumentIds: string[]): Promise<void> {
 const versionSummary = (v: StrategyVersionDto) => ({
   version: v.version,
   timeframe: v.timeframe,
-  atrLength: v.atrLength,
-  atrFactor: v.atrFactor,
+  signalGenerator: v.signalGenerator,
+  ...(v.hull ? { hull: v.hull } : { atrLength: v.atrLength, atrFactor: v.atrFactor }),
   permittedDirections: v.permittedDirections,
   emaFilter: v.emaFilter,
   oppositePolicy: v.oppositePolicy,
@@ -171,8 +171,8 @@ const versionSummary = (v: StrategyVersionDto) => ({
 });
 
 export async function createVersionDraft(admin: PublicUser, packageId: string, raw: unknown, correlationId: string): Promise<StrategyVersionDto> {
-  const draft = parse(strategyVersionDraftSchema, raw);
-  await assertPackageActive(packageId);
+  const pkg = await assertPackageActive(packageId);
+  const draft = parse(versionDraftSchemaFor(pkg.signalGenerator), raw);
   await checkPairs(draft.instrumentIds);
   return getDb().transaction(async (tx) => {
     const v = await createDraft(tx, packageId, draft, admin.id);
@@ -182,9 +182,10 @@ export async function createVersionDraft(admin: PublicUser, packageId: string, r
 }
 
 export async function editVersionDraft(admin: PublicUser, id: string, revision: number, raw: unknown, correlationId: string): Promise<StrategyVersionDto> {
-  const draft = parse(strategyVersionDraftSchema, raw);
   const current = await getVersion(getDb(), id);
   if (current) await assertPackageActive(current.packageId);
+  // The draft schema of the package's generator (unknown id: Supertrend's, then 404 from the update).
+  const draft = parse(versionDraftSchemaFor(current?.signalGenerator ?? 'SUPERTREND'), raw);
   await checkPairs(draft.instrumentIds);
   return getDb().transaction(async (tx) => {
     const r = await updateDraft(tx, id, revision, draft);

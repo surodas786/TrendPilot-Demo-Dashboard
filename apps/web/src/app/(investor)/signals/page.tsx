@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { BellRingIcon } from 'lucide-react';
 import { getDb, listMyOutcomes, orderBlocksFor } from '@trendpilot/db';
-import { exchangeLabel, isReversalWithheld, OUTSIDE_WINDOW_TEXT } from '@trendpilot/domain';
+import { exchangeLabel, isReversalWithheld, OUTSIDE_WINDOW_TEXT, SIGNAL_GENERATOR_LABELS } from '@trendpilot/domain';
 import { PageContainer } from '@/components/layout/PageContainer';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { StatusPill } from '@/components/ui/StatusPill';
@@ -84,7 +84,9 @@ export default async function SignalsPage() {
                       {symbolOf(o.orderBlockId)}
                       <StatusPill tone={o.mode === 'LIVE' ? 'warn' : 'accent'}>{modeLabel(o.mode)}</StatusPill>
                     </span>
-                    <span className="block text-xs text-subtle">strategy v{o.strategyVersion}</span>
+                    <span className="block text-xs text-subtle" data-testid="outcome-strategy">
+                      {SIGNAL_GENERATOR_LABELS[o.strategy.signalGenerator]} · {o.strategy.name} v{o.strategyVersion}
+                    </span>
                   </td>
                   <td className="px-4 py-2.5" data-testid="outcome-status" data-entry={o.entry?.status ?? ''} data-entry-reason={o.entry?.reason ?? ''}>
                     {o.exit ? (

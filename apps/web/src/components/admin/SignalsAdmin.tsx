@@ -5,7 +5,17 @@ import { useRouter } from 'next/navigation';
 import { KeyRoundIcon, PencilIcon, PlusIcon, Trash2Icon } from 'lucide-react';
 import { toast } from 'sonner';
 import type { InstrumentDto, PackageDto, SignalEventOpsDto, SignalRouteDto } from '@trendpilot/db';
-import { contractMatchesSource, exchangeLabel, normalizeSource, SIGNAL_ACTIONS, signalContractIssue, type SignalAction } from '@trendpilot/domain';
+import {
+  contractMatchesSource,
+  exchangeLabel,
+  HULL_CONDITION_TITLES,
+  normalizeSource,
+  SIGNAL_ACTIONS,
+  SIGNAL_GENERATOR_LABELS,
+  signalContractIssue,
+  tradingViewAlertTemplate,
+  type SignalAction
+} from '@trendpilot/domain';
 import { issueMap, request } from '@/lib/api';
 import { CopyButtonInline } from './CopyButtonInline';
 import { Button } from '../ui/Button';
@@ -15,15 +25,47 @@ import { SegmentedControl } from '../ui/SegmentedControl';
 import { StatusPill } from '../ui/StatusPill';
 import { TextField } from '../ui/TextField';
 
-const template = (action: 'BULLISH_FLIP' | 'BEARISH_FLIP') => `{
-  "action": "${action}",
-  "source_exchange": "{{exchange}}",
-  "source_symbol": "{{ticker}}",
-  "interval": "{{interval}}",
-  "bar_open_utc": "{{time}}",
-  "alert_fired_utc": "{{timenow}}",
-  "reference_price": "{{close}}"
-}`;
+/**
+ * Alert messages to paste into TradingView. Supertrend keeps the original message (no strategy_id);
+ * each active Hull Suite package gets its own pair carrying its strategy_id, so its alerts reach only
+ * that strategy even on a chart, interval and direction a Supertrend route also uses.
+ */
+function AlertTemplates({ packages }: { packages: PackageDto[] }) {
+  const hull = packages.filter((p) => p.signalGenerator === 'HULL_SUITE' && !p.archivedAt);
+  return (
+    <>
+      <section className="grid gap-3 lg:grid-cols-2">
+        {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => (
+          <div key={a} className="rounded-xl border border-line bg-surface p-4" data-testid={`template-supertrend-${a}`}>
+            <p className="text-sm font-semibold text-ink">{a === 'BULLISH_FLIP' ? 'Supertrend · bullish alert message' : 'Supertrend · bearish alert message'}</p>
+            <p className="mt-0.5 text-xs text-subtle">Supertrend alert on a time-based chart, &ldquo;Once Per Bar Close&rdquo;. Reaches Supertrend routes only.</p>
+            <pre className="mt-2 overflow-x-auto rounded-lg bg-inset p-3 text-xs text-ink">{tradingViewAlertTemplate(a)}</pre>
+            <CopyButtonInline value={tradingViewAlertTemplate(a)} />
+          </div>
+        ))}
+      </section>
+      {hull.map((p) => (
+        <section key={p.id} className="grid gap-3 lg:grid-cols-2" data-testid={`templates-${p.id}`}>
+          {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => {
+            const text = tradingViewAlertTemplate(a, { id: p.id, signalGenerator: p.signalGenerator });
+            return (
+              <div key={a} className="rounded-xl border border-line bg-surface p-4" data-testid={`template-${p.id}-${a}`}>
+                <p className="text-sm font-semibold text-ink">
+                  {p.name} · {a === 'BULLISH_FLIP' ? 'bullish' : 'bearish'} alert message
+                </p>
+                <p className="mt-0.5 text-xs text-subtle">
+                  {SIGNAL_GENERATOR_LABELS.HULL_SUITE} condition &ldquo;{HULL_CONDITION_TITLES[a]}&rdquo;, &ldquo;Once Per Bar Close&rdquo;, chart timeframe (higher timeframe off). Strategy ID {p.id}.
+                </p>
+                <pre className="mt-2 overflow-x-auto rounded-lg bg-inset p-3 text-xs text-ink">{text}</pre>
+                <CopyButtonInline value={text} />
+              </div>
+            );
+          })}
+        </section>
+      ))}
+    </>
+  );
+}
 
 interface Props {
   ingress: { namespace: string; tokenHint: string; rotatedAt: string | null; urlTemplate: string } | null;
@@ -65,7 +107,8 @@ const formFrom = (r: SignalRouteDto): RouteForm => ({
 const latestOf = (p: PackageDto) => p.versions.find((v) => v.isLatest) ?? null;
 const lineageLabel = (p: PackageDto) => {
   const v = latestOf(p);
-  return v ? `${p.name} — current v${v.version}: ${v.timeframe}` : `${p.name} — no published version`;
+  const g = SIGNAL_GENERATOR_LABELS[p.signalGenerator];
+  return v ? `${p.name} (${g}) — current v${v.version}: ${v.timeframe}` : `${p.name} (${g}) — no published version`;
 };
 
 function TimeframeTag({ latest, interval }: { latest: { version: number; timeframe: string } | null; interval: string }) {
@@ -363,16 +406,7 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
         )}
       </section>
 
-      <section className="grid gap-3 lg:grid-cols-2">
-        {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => (
-          <div key={a} className="rounded-xl border border-line bg-surface p-4">
-            <p className="text-sm font-semibold text-ink">{a === 'BULLISH_FLIP' ? 'Bullish alert message' : 'Bearish alert message'}</p>
-            <p className="mt-0.5 text-xs text-subtle">Supertrend alert on a time-based chart, &ldquo;Once Per Bar Close&rdquo;.</p>
-            <pre className="mt-2 overflow-x-auto rounded-lg bg-inset p-3 text-xs text-ink">{template(a)}</pre>
-            <CopyButtonInline value={template(a)} />
-          </div>
-        ))}
-      </section>
+      <AlertTemplates packages={packages} />
 
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-ink">Signal routes</h3>
@@ -392,7 +426,7 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
             </thead>
             <tbody className="divide-y divide-line">
               {routes.map((r) => (
-                <tr key={r.id} data-testid={`route-${r.sourceSymbol}-${r.interval}-${r.action}`}>
+                <tr key={r.id} data-testid={`route-${r.sourceSymbol}-${r.interval}-${r.action}${r.package.signalGenerator === 'SUPERTREND' ? '' : `-${r.package.id}`}`}>
                   <td className="px-4 py-2.5 font-mono text-xs text-ink">
                     {r.sourceExchange}:{r.sourceSymbol}
                   </td>
@@ -403,8 +437,9 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
                   </td>
                   <td className="px-4 py-2.5 text-xs text-muted">
                     <div>
-                      {r.instrument.symbol} · {r.package.name}
+                      {r.instrument.symbol} · {r.package.name} <span data-testid="route-generator">({SIGNAL_GENERATOR_LABELS[r.package.signalGenerator]})</span>
                     </div>
+                    {r.package.signalGenerator !== 'SUPERTREND' && <div className="text-[11px] text-subtle">Alerts must carry strategy_id {r.package.id}</div>}
                     <div className="mt-1 text-[11px] text-subtle" data-testid="route-exchange-targets">
                       {r.instrument.exchange} <span className="font-mono">{r.instrument.exchangeSymbol}</span>
                       {r.targets.map((t) => (
@@ -494,6 +529,9 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
                   </td>
                   <td className="px-4 py-2 text-xs text-ink">
                     {e.action} · {e.source} · {e.interval}m · {e.referencePrice}
+                    <span className="block text-[11px] text-subtle">
+                      {SIGNAL_GENERATOR_LABELS[e.strategy.signalGenerator]} · {e.strategy.name ?? e.strategy.packageId}
+                    </span>
                   </td>
                   <td className="px-4 py-2 text-xs text-muted">
                     {e.disposition === 'INFO_ONLY' ? 'Information only' : e.job ? `${e.job.status} (attempts ${e.job.attempts})` : '—'}

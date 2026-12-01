@@ -6,6 +6,7 @@
  *                     [--exchange MEXC] [--symbol BTCUSDT.P] [--interval 15] [--price 65000.5]
  *                     [--repeat 2] [--content-type text/plain|application/json]
  *                     [--url http://localhost:3000] [--print]
+ *                     [--strategy-id <uuid> --generator HULL_SUITE]   (strategy-addressed alert, e.g. Hull Suite)
  *
  * Defaults target the seeded route (MEXC:BTCUSDT.P, 15m) and the most recently closed bar,
  * fired one second after the bar closed. With real time, an alert is only fresh for the route's
@@ -14,7 +15,7 @@
  * .env and is never printed.
  */
 import { loadRootEnv } from '@trendpilot/db';
-import { buildTradingViewPayload, lastClosedBarOpen, SIGNAL_ACTIONS, SIGNAL_INTERVALS, type SignalAction, type SignalInterval } from '@trendpilot/domain';
+import { buildTradingViewPayload, lastClosedBarOpen, SIGNAL_ACTIONS, SIGNAL_INTERVALS, type SignalAction, type SignalGenerator, type SignalInterval } from '@trendpilot/domain';
 
 loadRootEnv();
 
@@ -43,7 +44,10 @@ const payload = buildTradingViewPayload({
   interval,
   barOpen,
   firedAt,
-  referencePrice: arg('price') ?? '65000.5'
+  referencePrice: arg('price') ?? '65000.5',
+  // Hull Suite (or any non-Supertrend) alerts carry their strategy ID, as Admin -> TradingView Webhook & Routes prints it.
+  ...(arg('strategy-id') ? { strategyId: arg('strategy-id') } : {}),
+  ...(arg('generator') ? { signalGenerator: arg('generator') as SignalGenerator } : {})
 });
 const body = JSON.stringify(payload, null, 2);
 

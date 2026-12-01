@@ -30,6 +30,7 @@ import * as resume from '@/app/v1/me/order-blocks/[id]/resume/route';
 import * as support from '@/app/v1/me/order-blocks/execution-support/route';
 import * as makerList from '@/app/v1/me/maker-executions/route';
 import * as legsRoute from '@/app/v1/me/positions/[id]/take-profit-legs/route';
+import * as tradeRoute from '@/app/v1/me/trades/[id]/route';
 import * as conn from '@/app/v1/me/exchange-connection/route';
 import * as activate from '@/app/v1/me/live/activate/route';
 import * as bitunixInstrument from '@/app/v1/admin/instruments/bitunix/route';
@@ -486,7 +487,7 @@ describe('maker take profit (resting Post Only closing legs)', () => {
     await step(1);
     expect(market(x).filter((o) => o.tradeSide === 'CLOSE')).toHaveLength(0);
     const r = await call(legsRoute.GET, { path: '/x', cookie: cookies.a, params: { id: p.id } });
-    expect(r.body.targets[0]).toMatchObject({ label: 'Fixed TP pending (resting limit)' });
+    expect(r.body.targets[0]).toMatchObject({ exchange: { state: 'PENDING' }, label: expect.stringMatching(/^Limit close pending · order \S+/) });
     expect((await call(legsRoute.GET, { path: '/x', cookie: cookies.b, params: { id: p.id } })).status).toBe(404);
   });
 
@@ -530,8 +531,16 @@ describe('maker take profit (resting Post Only closing legs)', () => {
     const p = (await openPos(idA))!;
     const ts = await targets(p.id);
     expect(ts.map((t) => t.execution)).toEqual(['EXCHANGE_LIMIT', 'SOFTWARE']);
-    expect(ts[1]!.executionNote).toMatch(/Limit refused \(BITUNIX_30013\)/);
+    expect(ts[1]!.executionNote).toMatch(/LIMIT_REFUSED: BITUNIX_30013/);
     expect((await legsOf(p.id)).map((l) => l.status)).toEqual(['OPEN', 'REJECTED']);
+    // A refusal that is not a Post Only race is never re-sent (before: a new leg on every 5 s run).
+    const batchesBefore = x.batches.length;
+    for (let i = 0; i < 4; i++) await step(6);
+    expect(x.batches.length).toBe(batchesBefore);
+    expect((await legsOf(p.id)).map((l) => l.status)).toEqual(['OPEN', 'REJECTED']);
+    const t = (await call(tradeRoute.GET, { path: '/x', cookie: cookies.a, params: { id: p.id } })).body;
+    expect(t.execution.takeProfit.targets[1]).toMatchObject({ exchange: { state: 'REFUSED' }, label: expect.stringMatching(/^Limit close refused by the exchange \(BITUNIX_30013\) · Software target/) });
+    expect(t.execution.takeProfit.targets[0]).toMatchObject({ exchange: { state: 'PENDING' }, label: expect.stringMatching(/^Limit close pending · order /) });
   });
 
   it('an already executable target closes only its share at market (reason recorded); the next target rests', async () => {
@@ -604,5 +613,126 @@ describe('maker take profit (resting Post Only closing legs)', () => {
     expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: legs.map((l) => ({ clientId: l.clientOrderId })) });
     await step(2);
     expect((await legsOf(p.id)).every((l) => l.status === 'CANCELED')).toBe(true);
+  });
+});
+
+/* ───────────── Execution evidence (what the investor sees): the XAGUSDT 30 Nov report ───────────── */
+
+describe('execution evidence and investor display', () => {
+  const SPLIT3 = { mode: 'SPLIT', levels: [{ id: 'tp1', movePct: '0.3', closePct: '25' }, { id: 'tp2', movePct: '0.4', closePct: '25' }, { id: 'tp3', movePct: '0.5', closePct: '50' }], allocationPct: '100' };
+  const trade = async (positionId: string, cookie = cookies.a) => call(tradeRoute.GET, { path: '/x', cookie, params: { id: positionId } });
+  const setCapability = (capability: string, state: string) => call(capabilities.POST, { method: 'POST', path: '/x', cookie: cookies.admin, body: { capability, state, evidence: 'test: mocked exchange' } });
+
+  it('maker entry fills, then all three fixed TP closing limits are placed at once (one batch), each pending only with an exchange order ID', async () => {
+    await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT3);
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+    await step(2);
+    const p = (await openPos(idA))!;
+    const legs = await legsOf(p.id);
+    expect(legs.map((l) => [l.targetLevelId, l.status, l.action, l.postOnly])).toEqual([
+      ['tp1', 'OPEN', 'CLOSE', true],
+      ['tp2', 'OPEN', 'CLOSE', true],
+      ['tp3', 'OPEN', 'CLOSE', true]
+    ]);
+    expect(legs.every((l) => l.exchangeOrderId)).toBe(true);
+    expect(x.batches).toHaveLength(1); // placed together right after the entry, not when price reaches them
+    expect(x.batches[0]!.orderList).toHaveLength(3);
+    expect(legs.reduce((s, l) => s.plus(l.requestedContracts), D(0)).lte(p.contracts)).toBe(true);
+    const t = (await trade(p.id)).body;
+    expect(t.execution.entry).toMatchObject({ requested: 'MAKER_FIRST', outcome: 'MAKER_LIMIT_FILL', fee: { source: 'EXCHANGE_TRADES' }, liquidity: { classification: 'MAKER' } });
+    expect(t.execution.takeProfit).toMatchObject({ requested: 'MAKER_LIMIT' });
+    expect(t.execution.takeProfit.targets.map((y: any) => [y.levelId, y.exchange.state, y.exchange.orderId === legs.find((l) => l.targetLevelId === y.levelId)!.exchangeOrderId])).toEqual([
+      ['tp1', 'PENDING', true],
+      ['tp2', 'PENDING', true],
+      ['tp3', 'PENDING', true]
+    ]);
+    expect(t.execution.takeProfit.targets.every((y: any) => /^Limit close pending · order /.test(y.label))).toBe(true);
+    // Another investor cannot read this position or its legs.
+    expect((await trade(p.id, cookies.b)).status).toBe(404);
+  });
+
+  it('a submission whose acceptance is not confirmed is shown as submitted, never as pending at the exchange', async () => {
+    await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT3);
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    const realPost = x.post.bind(x);
+    x.post = async (path: string, body: Record<string, unknown>) => {
+      if (path.endsWith('/batch_order')) x.nextBatch = { timeout: 'BEFORE_ACCEPT' };
+      return realPost(path, body);
+    };
+    x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+    await step(2);
+    x.post = realPost;
+    const p = (await openPos(idA))!;
+    expect((await legsOf(p.id)).map((l) => l.status)).toEqual(['SUBMIT_UNCERTAIN', 'SUBMIT_UNCERTAIN', 'SUBMIT_UNCERTAIN']);
+    const t = (await trade(p.id)).body;
+    expect(t.execution.takeProfit.targets.map((y: any) => y.exchange.state)).toEqual(['SUBMITTING', 'SUBMITTING', 'SUBMITTING']);
+    expect(t.execution.takeProfit.targets.every((y: any) => y.label === 'Limit close submitted — waiting for the exchange to confirm')).toBe(true);
+  });
+
+  it('limit TP requested but not verified (the 30 Nov XAGUSDT case): no closing order is sent, targets stay software and say why', async () => {
+    expect((await setCapability('BITUNIX_LIMIT_TP_COEXISTENCE', 'PENDING')).status).toBe(200);
+    try {
+      await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT3);
+      const x = exOf(idA);
+      const intent = await enter(idA);
+      const [limit] = await ordersOf(intent.id);
+      x.fillResting(limit!.clientOrderId, D(intent.contracts).toFixed());
+      await step(2);
+      await step(6);
+      const p = (await openPos(idA))!;
+      expect(x.batches).toHaveLength(0);
+      expect(await legsOf(p.id)).toHaveLength(0);
+      const ts = await targets(p.id);
+      expect(ts.every((t) => t.execution === 'SOFTWARE' && t.executionNote === 'limit take profit unavailable (CAPABILITY_UNVERIFIED:BITUNIX_LIMIT_TP_COEXISTENCE)')).toBe(true);
+      expect((await latestIntent(idA)).executionDecision).toMatchObject({ requested: { entry: 'MAKER_FIRST', takeProfit: 'MAKER_LIMIT' }, used: 'MAKER_FIRST', takeProfitAvailable: false, takeProfitReason: 'CAPABILITY_UNVERIFIED:BITUNIX_LIMIT_TP_COEXISTENCE' });
+      const t = (await trade(p.id)).body;
+      expect(t.execution.takeProfit).toMatchObject({ requested: 'MAKER_LIMIT', availableAtEntry: false, unavailableReason: 'CAPABILITY_UNVERIFIED:BITUNIX_LIMIT_TP_COEXISTENCE' });
+      expect(t.execution.takeProfit.targets.map((y: any) => y.exchange.state)).toEqual(['NONE', 'NONE', 'NONE']);
+      expect(t.execution.takeProfit.targets.every((y: any) => y.label.startsWith('Software target'))).toBe(true);
+    } finally {
+      expect((await setCapability('BITUNIX_LIMIT_TP_COEXISTENCE', 'PILOT_ACCEPTED')).status).toBe(200);
+    }
+  });
+
+  it('flag off: the entry is a market order with the reason, and the exchange-reported fee and taker label are kept as evidence', async () => {
+    process.env.MAKER_EXECUTION = 'off';
+    try {
+      await setExecution(idA, MAKER, 'MAKER_LIMIT', SPLIT3);
+      const x = exOf(idA);
+      const intent = await enter(idA);
+      expect(x.limitPosts).toHaveLength(0);
+      expect(await latestIntent(idA)).toMatchObject({ executionDecision: { used: 'MARKET', reason: 'MAKER_EXECUTION_OFF', takeProfitAvailable: false, takeProfitReason: 'MAKER_EXECUTION_OFF' } });
+      const [f] = await direct.db.select().from(schema.fills).where(eq(schema.fills.intentId, intent.id));
+      expect(f).toMatchObject({ feeSource: 'EXCHANGE_TRADES', makerContracts: '0.000000000000', takerContracts: D(intent.contracts).toFixed(12) });
+      const p = (await openPos(idA))!;
+      const t = (await trade(p.id)).body;
+      expect(t.execution.entry).toMatchObject({ requested: 'MAKER_FIRST', outcome: 'MARKET', reason: 'MAKER_EXECUTION_OFF', fee: { source: 'EXCHANGE_TRADES', amount: D(f!.fee).toFixed() }, liquidity: { classification: 'TAKER' } });
+      expect(t.marketData.execution).toBe('LIVE_EXCHANGE');
+    } finally {
+      process.env.MAKER_EXECUTION = 'on';
+    }
+  });
+
+  it('no fill → market fallback, and partial fill → mixed, are reported as such', async () => {
+    const x = exOf(idA);
+    await enter(idA);
+    await step(46);
+    await settle();
+    const p1 = (await openPos(idA))!;
+    expect((await trade(p1.id)).body.execution.entry).toMatchObject({ outcome: 'MARKET_FALLBACK', liquidity: { classification: 'TAKER' } });
+    await flat();
+    await setExecution(idA, MAKER);
+    const i2 = await enter(idA);
+    const [limit] = await ordersOf(i2.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    await step(46);
+    await settle();
+    const p2 = (await openPos(idA))!;
+    expect((await trade(p2.id)).body.execution.entry).toMatchObject({ outcome: 'MIXED', liquidity: { classification: 'MIXED' } });
   });
 });

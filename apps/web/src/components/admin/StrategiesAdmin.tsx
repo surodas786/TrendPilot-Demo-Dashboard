@@ -10,13 +10,23 @@ import {
   EMA_FILTERS,
   EMA_LABELS,
   exchangeLabel,
+  HULL_CONDITION_TITLES,
+  HULL_DEFAULTS,
+  HULL_SOURCES,
+  HULL_VARIATION_LABELS,
+  HULL_VARIATIONS,
   OPPOSITE_LABELS,
   OPPOSITE_POLICIES,
   PAPER_TEMPLATE,
+  SIGNAL_GENERATOR_LABELS,
+  SIGNAL_GENERATORS,
   TIMEFRAMES,
   type Direction,
   type EmaFilter,
+  type HullSource,
+  type HullVariation,
   type OppositePolicy,
+  type SignalGenerator,
   type Timeframe
 } from '@trendpilot/domain';
 import { issueMap, request } from '@/lib/api';
@@ -30,9 +40,15 @@ import { TextField } from '../ui/TextField';
 const DIRECTION_LABELS: Record<Direction, string> = { LONG_ONLY: 'Long only', SHORT_ONLY: 'Short only', BOTH: 'Long and Short' };
 
 interface Form {
+  /** The package's generator: decides which indicator inputs the form shows and sends. */
+  generator: SignalGenerator;
   timeframe: Timeframe;
   atrLength: string;
   atrFactor: string;
+  hullVariation: HullVariation;
+  hullSource: HullSource;
+  hullLength: string;
+  hullLengthMultiplier: string;
   permittedDirections: Direction;
   emaFilter: EmaFilter;
   oppositePolicy: OppositePolicy;
@@ -41,10 +57,15 @@ interface Form {
   instrumentIds: string[];
 }
 
-const formFrom = (v?: StrategyVersionDto, fallbackPairs: string[] = []): Form => ({
+const formFrom = (generator: SignalGenerator, v?: StrategyVersionDto, fallbackPairs: string[] = []): Form => ({
+  generator,
   timeframe: v?.timeframe ?? PAPER_TEMPLATE.timeframe,
   atrLength: String(v?.atrLength ?? PAPER_TEMPLATE.atrLength),
   atrFactor: v?.atrFactor ?? PAPER_TEMPLATE.atrFactor,
+  hullVariation: v?.hull?.variation ?? HULL_DEFAULTS.hullVariation,
+  hullSource: v?.hull?.source ?? HULL_DEFAULTS.hullSource,
+  hullLength: String(v?.hull?.length ?? HULL_DEFAULTS.hullLength),
+  hullLengthMultiplier: v?.hull?.lengthMultiplier ?? HULL_DEFAULTS.hullLengthMultiplier,
   permittedDirections: v?.permittedDirections ?? PAPER_TEMPLATE.permittedDirections,
   emaFilter: v?.emaFilter ?? PAPER_TEMPLATE.emaFilter,
   oppositePolicy: v?.oppositePolicy ?? PAPER_TEMPLATE.oppositePolicy,
@@ -55,8 +76,9 @@ const formFrom = (v?: StrategyVersionDto, fallbackPairs: string[] = []): Form =>
 
 const body = (f: Form) => ({
   timeframe: f.timeframe,
-  atrLength: Number(f.atrLength),
-  atrFactor: f.atrFactor.trim(),
+  ...(f.generator === 'HULL_SUITE'
+    ? { hullVariation: f.hullVariation, hullSource: f.hullSource, hullLength: Number(f.hullLength), hullLengthMultiplier: f.hullLengthMultiplier.trim(), hullUseHigherTimeframe: false }
+    : { atrLength: Number(f.atrLength), atrFactor: f.atrFactor.trim() }),
   permittedDirections: f.permittedDirections,
   emaFilter: f.emaFilter,
   oppositePolicy: f.oppositePolicy,
@@ -73,9 +95,33 @@ function VersionForm({ form, onChange, errors, pairs }: { form: Form; onChange: 
         <SegmentedControl<Timeframe> label="Timeframe" value={form.timeframe} onChange={(v) => set({ timeframe: v })} options={TIMEFRAMES.map((t) => ({ value: t, label: t }))} />
         <SegmentedControl<EmaFilter> label="Trend filter" value={form.emaFilter} onChange={(v) => set({ emaFilter: v })} options={EMA_FILTERS.map((e) => ({ value: e, label: EMA_LABELS[e] }))} />
       </div>
+      {form.generator === 'HULL_SUITE' && (
+        <div className="space-y-3 rounded-lg border border-line bg-inset/50 p-3" data-testid="hull-settings">
+          <p className="text-xs text-muted">
+            Hull Suite by InSilico inputs of the TradingView alert, recorded with this version. They describe how the alert is configured; a webhook cannot prove which settings generated it. Alerts use the
+            conditions &ldquo;{HULL_CONDITION_TITLES.BULLISH_FLIP}&rdquo; (bullish) and &ldquo;{HULL_CONDITION_TITLES.BEARISH_FLIP}&rdquo; (bearish) with &ldquo;Once Per Bar Close&rdquo; on a chart of the timeframe above.
+          </p>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <SegmentedControl<HullVariation> label="Hull Variation" value={form.hullVariation} onChange={(v) => set({ hullVariation: v })} options={HULL_VARIATIONS.map((h) => ({ value: h, label: HULL_VARIATION_LABELS[h] }))} />
+            <SegmentedControl<HullSource> label="Source" value={form.hullSource} onChange={(v) => set({ hullSource: v })} options={HULL_SOURCES.map((h) => ({ value: h, label: h }))} />
+          </div>
+          <div className="grid gap-3 sm:grid-cols-3 sm:items-start">
+            <TextField label="Hull length" inputMode="numeric" value={form.hullLength} onChange={(v) => set({ hullLength: v })} error={errors.hullLength} />
+            <TextField label="Length multiplier" inputMode="decimal" value={form.hullLengthMultiplier} onChange={(v) => set({ hullLengthMultiplier: v })} error={errors.hullLengthMultiplier} />
+            <p className="text-xs text-muted sm:mt-7">
+              Higher timeframe (&ldquo;Show Hull MA from X timeframe?&rdquo;): <span className="font-medium text-ink">off — not supported</span>
+            </p>
+          </div>
+          {(errors.hullVariation || errors.hullSource || errors.hullUseHigherTimeframe) && <p className="text-xs text-loss">{errors.hullVariation ?? errors.hullSource ?? errors.hullUseHigherTimeframe}</p>}
+        </div>
+      )}
       <div className="grid gap-3 sm:grid-cols-4 sm:items-start">
-        <TextField label="Supertrend ATR length" inputMode="numeric" value={form.atrLength} onChange={(v) => set({ atrLength: v })} error={errors.atrLength} />
-        <TextField label="Supertrend factor" inputMode="decimal" value={form.atrFactor} onChange={(v) => set({ atrFactor: v })} error={errors.atrFactor} />
+        {form.generator === 'SUPERTREND' && (
+          <>
+            <TextField label="Supertrend ATR length" inputMode="numeric" value={form.atrLength} onChange={(v) => set({ atrLength: v })} error={errors.atrLength} />
+            <TextField label="Supertrend factor" inputMode="decimal" value={form.atrFactor} onChange={(v) => set({ atrFactor: v })} error={errors.atrFactor} />
+          </>
+        )}
         <TextField label="Signal max age (s)" inputMode="numeric" value={form.signalMaxAgeSeconds} onChange={(v) => set({ signalMaxAgeSeconds: v })} error={errors.signalMaxAgeSeconds} />
         <TextField label="Max price deviation (%)" inputMode="decimal" value={form.maxPriceDeviationPct} onChange={(v) => set({ maxPriceDeviationPct: v })} error={errors.maxPriceDeviationPct} />
       </div>
@@ -109,7 +155,7 @@ function VersionRow({ v, pairs, hasDraft, archived, onEdit, onDelete, onDeriveFr
         <StatusPill tone="warn">Draft</StatusPill>
       )}
       <span className="text-xs text-muted">
-        {v.timeframe} · ATR {v.atrLength} × {v.atrFactor} · {v.emaFilter === 'OFF' ? 'EMA off' : 'EMA 200'} · {DIRECTION_LABELS[v.permittedDirections]} · {OPPOSITE_LABELS[v.oppositePolicy]} · pairs: {names}
+        {v.timeframe} · {indicatorSummary(v)} · {v.emaFilter === 'OFF' ? 'EMA off' : 'EMA 200'} · {DIRECTION_LABELS[v.permittedDirections]} · {OPPOSITE_LABELS[v.oppositePolicy]} · pairs: {names}
       </span>
       {!archived && (
         <span className="ml-auto flex gap-1.5">
@@ -133,6 +179,12 @@ function VersionRow({ v, pairs, hasDraft, archived, onEdit, onDelete, onDeriveFr
   );
 }
 
+/** "Supertrend ATR 10 × 3" or "Hull Suite by InSilico Hma(close, 55 × 1 = 55) · HTF off". */
+const indicatorSummary = (v: StrategyVersionDto) =>
+  v.hull
+    ? `${SIGNAL_GENERATOR_LABELS.HULL_SUITE} ${HULL_VARIATION_LABELS[v.hull.variation]}(${v.hull.source}, ${v.hull.length} × ${v.hull.lengthMultiplier} = ${v.hull.effectiveLength}) · HTF off`
+    : `${SIGNAL_GENERATOR_LABELS.SUPERTREND} ATR ${v.atrLength} × ${v.atrFactor}`;
+
 type Confirm = 'publish' | 'deleteDraft' | 'archive' | 'restore' | 'deletePackage';
 
 function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: InstrumentDto[]; autoOpen: boolean }) {
@@ -142,7 +194,7 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
   const published = pkg.versions.filter((v) => v.status === 'PUBLISHED');
   const archived = pkg.archivedAt !== null;
   const livePairs = pairs.filter((p) => p.status === 'PUBLISHED');
-  const [form, setForm] = useState<Form | null>(() => (draft && !archived ? formFrom(draft) : autoOpen && !archived ? formFrom(undefined, livePairs.map((p) => p.id)) : null));
+  const [form, setForm] = useState<Form | null>(() => (draft && !archived ? formFrom(pkg.signalGenerator, draft) : autoOpen && !archived ? formFrom(pkg.signalGenerator, undefined, livePairs.map((p) => p.id)) : null));
   const [derivedFrom, setDerivedFrom] = useState<number | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [confirm, setConfirm] = useState<Confirm | null>(null);
@@ -256,6 +308,9 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
         {rename === null ? (
           <>
             <h3 className="text-base font-semibold text-ink">{pkg.name}</h3>
+            <StatusPill tone="neutral">
+              <span data-testid="package-generator">{SIGNAL_GENERATOR_LABELS[pkg.signalGenerator]}</span>
+            </StatusPill>
             {latest ? (
               <StatusPill tone="neutral">
                 <span data-testid="package-current">
@@ -289,7 +344,7 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
             </Button>
           )}
           {!archived && !form && !draft && (
-            <Button size="sm" icon={PlusIcon} onClick={() => (setDerivedFrom(latest?.version ?? null), setForm(formFrom(latest, latest ? undefined : livePairs.map((p) => p.id))))}>
+            <Button size="sm" icon={PlusIcon} onClick={() => (setDerivedFrom(latest?.version ?? null), setForm(formFrom(pkg.signalGenerator, latest, latest ? undefined : livePairs.map((p) => p.id))))}>
               New version
             </Button>
           )}
@@ -316,9 +371,9 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
             pairs={pairs}
             hasDraft={!!draft}
             archived={archived}
-            onEdit={() => (setDerivedFrom(null), setForm(formFrom(v)))}
+            onEdit={() => (setDerivedFrom(null), setForm(formFrom(pkg.signalGenerator, v)))}
             onDelete={() => setConfirm('deleteDraft')}
-            onDeriveFrom={() => (setDerivedFrom(v.version), setForm(formFrom(v)))}
+            onDeriveFrom={() => (setDerivedFrom(v.version), setForm(formFrom(pkg.signalGenerator, v)))}
           />
         ))}
         {pkg.versions.length === 0 && <li className="px-3 py-2 text-xs text-subtle">No versions yet.</li>}
@@ -363,6 +418,7 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
 export function StrategiesAdmin({ packages, pairs }: { packages: PackageDto[]; pairs: InstrumentDto[] }) {
   const router = useRouter();
   const [name, setName] = useState('');
+  const [generator, setGenerator] = useState<SignalGenerator>('SUPERTREND');
   const [error, setError] = useState<string | undefined>();
   const [justCreated, setJustCreated] = useState<string | null>(null);
   const active = packages.filter((p) => !p.archivedAt);
@@ -370,7 +426,7 @@ export function StrategiesAdmin({ packages, pairs }: { packages: PackageDto[]; p
 
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
-    const r = await request<{ id: string; name: string }>('POST', '/v1/admin/strategy-packages', { body: { name } });
+    const r = await request<{ id: string; name: string }>('POST', '/v1/admin/strategy-packages', { body: { name, signalGenerator: generator } });
     if (!r.ok) return setError(issueMap(r.issues).name ?? r.message);
     setName('');
     setError(undefined);
@@ -384,7 +440,13 @@ export function StrategiesAdmin({ packages, pairs }: { packages: PackageDto[]; p
   return (
     <div className="space-y-5">
       <form onSubmit={create} className="flex flex-wrap items-start gap-2 rounded-xl border border-line bg-surface p-4" noValidate>
-        <TextField label="New strategy package" placeholder="e.g. Supertrend 5m momentum" value={name} onChange={setName} error={error} className="min-w-[260px] flex-1" />
+        <TextField label="New strategy package" placeholder={generator === 'HULL_SUITE' ? 'e.g. Hull 55 15m swing' : 'e.g. Supertrend 5m momentum'} value={name} onChange={setName} error={error} className="min-w-[260px] flex-1" />
+        <SegmentedControl<SignalGenerator>
+          label="Signal generator"
+          value={generator}
+          onChange={setGenerator}
+          options={SIGNAL_GENERATORS.map((g) => ({ value: g, label: SIGNAL_GENERATOR_LABELS[g] }))}
+        />
         <Button type="submit" icon={PlusIcon} className="mt-7" disabled={!name}>
           Create package
         </Button>

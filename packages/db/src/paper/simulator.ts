@@ -37,6 +37,10 @@ export interface SimFill {
   price: string;
   fee: string;
   filledAt: Date;
+  /** Where `fee` came from (Live venues set it; Paper is SIMULATED). Absent = unknown. */
+  feeSource?: 'EXCHANGE_TRADES' | 'EXCHANGE_ORDER_SUMMARY' | 'SIMULATED';
+  /** The exchange's maker/taker labels for the fill's trades (Bitunix roleType). Absent = not reported. */
+  liquidity?: { maker: string; taker: string; unknown: string };
 }
 
 export type SimResult =

@@ -646,7 +646,16 @@ async function finalize(c: Ctx): Promise<MakerEntryStep> {
   const fallbackFilled = rows.filter((r) => r.order.purpose === 'ENTRY_MARKET_FALLBACK').reduce((s, r) => s.plus(r.summary.contracts), D(0));
   const ex = c.ex;
   const summary = await recordOpeningOutcome(c.db, c.job, c.intent, sim, c.now, false, c.venue, {
-    fillRows: rows.map((r) => ({ fillId: `bitunix:${r.order.exchangeOrderId}`, contracts: r.summary.contracts, price: r.summary.avgPrice!, fee: r.summary.fee ?? '0', filledAt: r.at })),
+    fillRows: rows.map((r) => ({
+      fillId: `bitunix:${r.order.exchangeOrderId}`,
+      contracts: r.summary.contracts,
+      price: r.summary.avgPrice!,
+      fee: r.summary.fee ?? '0',
+      // The child orders' fills are the exchange's trade records; a fee Bitunix did not report stays unknown.
+      ...(r.summary.fee !== null ? { feeSource: 'EXCHANGE_TRADES' as const } : {}),
+      liquidity: { maker: r.summary.makerContracts, taker: r.summary.takerContracts, unknown: r.summary.unknownContracts },
+      filledAt: r.at
+    })),
     inTx: async (tx, positionId) => {
       await tx
         .update(entryExecutions)

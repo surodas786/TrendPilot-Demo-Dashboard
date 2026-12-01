@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import type { HullSource, HullVariation, SignalGenerator } from '@trendpilot/domain';
 import {
   bigint,
   boolean,
@@ -136,6 +137,8 @@ export const strategyPackages = pgTable('strategy_packages', {
   /** Archived packages keep their history but are hidden from new selections. */
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   archivedBy: uuid('archived_by'),
+  /** SUPERTREND | HULL_SUITE (migration 0040). Fixed at creation (DB trigger); existing packages are SUPERTREND. */
+  signalGenerator: text('signal_generator').$type<SignalGenerator>().notNull().default('SUPERTREND'),
   revision: integer('revision').notNull().default(1),
   createdAt: createdAt()
 });
@@ -150,8 +153,21 @@ export const strategyVersions = pgTable(
       .references(() => strategyPackages.id),
     version: integer('version').notNull(),
     timeframe: timeframe('timeframe').notNull(),
-    atrLength: integer('atr_length').notNull(),
-    atrFactor: numeric('atr_factor', { precision: 10, scale: 4 }).notNull(),
+    /** Copied from the package on insert (DB trigger). A CHECK ties the indicator columns below to it. */
+    signalGenerator: text('signal_generator').$type<SignalGenerator>().notNull().default('SUPERTREND'),
+    /** Supertrend inputs (null for Hull Suite versions since migration 0040). */
+    atrLength: integer('atr_length'),
+    atrFactor: numeric('atr_factor', { precision: 10, scale: 4 }),
+    /**
+     * Hull Suite by InSilico inputs of the configured TradingView alert (null for Supertrend). They
+     * describe the alert setup; a webhook does not prove which settings generated it.
+     */
+    hullVariation: text('hull_variation').$type<HullVariation>(),
+    hullSource: text('hull_source').$type<HullSource>(),
+    hullLength: integer('hull_length'),
+    hullLengthMultiplier: numeric('hull_length_multiplier', { precision: 10, scale: 4 }),
+    /** "Show Hull MA from X timeframe?": always false (higher-timeframe Hull is unsupported). */
+    hullUseHtf: boolean('hull_use_htf'),
     permittedDirections: direction('permitted_directions').notNull(),
     emaFilter: emaFilter('ema_filter').notNull().default('OFF'),
     oppositePolicy: oppositePolicy('opposite_policy').notNull().default('KEEP_OPEN'),
@@ -406,6 +422,8 @@ export const signalRoutes = pgTable(
     packageId: uuid('package_id')
       .notNull()
       .references(() => strategyPackages.id),
+    /** The package's generator (DB trigger on insert / package change). Supertrend routes match alerts without strategy_id. */
+    signalGenerator: text('signal_generator').$type<SignalGenerator>().notNull().default('SUPERTREND'),
     maxSignalAgeSeconds: integer('max_signal_age_seconds').notNull().default(120),
     clockToleranceSeconds: integer('clock_tolerance_seconds').notNull().default(5),
     enabled: boolean('enabled').notNull().default(true),
@@ -415,9 +433,13 @@ export const signalRoutes = pgTable(
     updatedAt: updatedAt()
   },
   (t) => [
-    // Reject ambiguous routes: one enabled route per source tuple.
+    // Reject ambiguous routes. Supertrend alerts carry no strategy_id: one enabled Supertrend route
+    // per source tuple. Every enabled route is also unique per tuple and package (migration 0040).
     uniqueIndex('signal_routes_tuple_key')
       .on(t.ingressId, t.sourceExchange, t.sourceSymbol, t.interval, t.action)
+      .where(sql`${t.enabled} AND ${t.signalGenerator} = 'SUPERTREND'`),
+    uniqueIndex('signal_routes_package_tuple_key')
+      .on(t.ingressId, t.sourceExchange, t.sourceSymbol, t.interval, t.action, t.packageId)
       .where(sql`${t.enabled}`),
     check('signal_routes_interval_valid', sql`${t.interval} IN ('5', '15')`),
     check('signal_routes_age_range', sql`${t.maxSignalAgeSeconds} BETWEEN 10 AND 3600`),
@@ -470,6 +492,8 @@ export const signalEvents = pgTable(
     packageId: uuid('package_id')
       .notNull()
       .references(() => strategyPackages.id),
+    /** The route's generator when the event was accepted (migration 0040; older events are SUPERTREND). */
+    signalGenerator: text('signal_generator').$type<SignalGenerator>().notNull().default('SUPERTREND'),
     barOpenAt: timestamp('bar_open_at', { withTimezone: true }).notNull(),
     barCloseAt: timestamp('bar_close_at', { withTimezone: true }).notNull(),
     alertFiredAt: timestamp('alert_fired_at', { withTimezone: true }).notNull(),
@@ -717,6 +741,11 @@ export const orderIntents = pgTable(
     reconcileAttempts: integer('reconcile_attempts').notNull().default(0),
     lastReconcileAt: timestamp('last_reconcile_at', { withTimezone: true }),
     lastReconcileNote: text('last_reconcile_note'),
+    /**
+     * Entry execution actually used and why, written once at submission (migration 0041). Null for
+     * closes and for intents submitted before 0041. See ExecutionDecision (paper/entry.ts).
+     */
+    executionDecision: jsonb('execution_decision'),
     /** Exchange status last reported for this order, never regressed (NEW < PART_FILLED < final). */
     exchangeOrderStatus: text('exchange_order_status'),
     exchangeOrderStatusAt: timestamp('exchange_order_status_at', { withTimezone: true }),
@@ -808,6 +837,12 @@ export const fills = pgTable(
     contracts: qty('contracts').notNull(),
     price: price('price').notNull(),
     fee: money('fee').notNull(),
+    /** EXCHANGE_TRADES | EXCHANGE_ORDER_SUMMARY | SIMULATED; null = recorded before migration 0041 (unknown). */
+    feeSource: text('fee_source').$type<'EXCHANGE_TRADES' | 'EXCHANGE_ORDER_SUMMARY' | 'SIMULATED'>(),
+    /** The exchange's maker/taker labels for this fill's trades; null = not reported. */
+    makerContracts: qty('maker_contracts'),
+    takerContracts: qty('taker_contracts'),
+    unknownLiquidityContracts: qty('unknown_liquidity_contracts'),
     filledAt: timestamp('filled_at', { withTimezone: true }).notNull(),
     createdAt: createdAt()
   },

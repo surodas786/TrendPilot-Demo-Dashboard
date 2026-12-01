@@ -1,4 +1,4 @@
-import { Decimal, MAKER_POLICY, type OrderBook } from '@trendpilot/domain';
+import { Decimal, MAKER_POLICY, summarizeFills, type OrderBook } from '@trendpilot/domain';
 import type { CloseResult, OpeningRequest, SimResult, VenueDiagnostics } from '../paper/simulator';
 import type { CloseRequest, ExecutionVenue, LegProtection, LimitOrderRequest, LimitPlacement, MakerVenueOps, ProtectionState, VenueOrderState, VenueTrade } from '../venue/types';
 import { BitunixPublicClient } from '../market/bitunixPublic';
@@ -326,7 +326,11 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
     }
     if (trades.length) {
       const qty = trades.reduce((t, x) => t.plus(x.qty), D(0));
+      // Maker/taker exactly as Bitunix labels each trade (roleType); never inferred from the order type.
+      const s = summarizeFills(trades.map((x) => ({ qty: x.qty, price: x.price, fee: x.fee ?? null, roleType: x.roleType ?? null })));
       return {
+        feeSource: 'EXCHANGE_TRADES' as const,
+        liquidity: { maker: s.makerContracts, taker: s.takerContracts, unknown: s.unknownContracts },
         fillId: `bitunix:${ord.orderId}`,
         contracts: qty.toFixed(),
         price: trades.reduce((t, x) => t.plus(D(x.price).times(x.qty)), D(0)).div(qty).toDecimalPlaces(12).toFixed(),
@@ -338,7 +342,7 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
     // Without listed trades only Bitunix's EXECUTED average may price the fill; the requested price
     // (a limit, or the reference a market order was placed at) never does.
     if (!ord.tradeQty || D(ord.tradeQty).lte(0) || !ord.avgPrice || D(ord.avgPrice).lte(0)) throw new UncertainSubmissionError(ord.clientId ?? ord.orderId, 'fills not listed yet');
-    return { fillId: `bitunix:${ord.orderId}`, contracts: ord.tradeQty, price: ord.avgPrice, fee: ord.fee ?? '0', filledAt: new Date(ord.mtimeMs ?? Date.now()) };
+    return { fillId: `bitunix:${ord.orderId}`, contracts: ord.tradeQty, price: ord.avgPrice, fee: ord.fee ?? '0', feeSource: 'EXCHANGE_ORDER_SUMMARY' as const, liquidity: { maker: '0', taker: '0', unknown: ord.tradeQty }, filledAt: new Date(ord.mtimeMs ?? Date.now()) };
   };
 
   const legs = async (symbol: string): Promise<BitunixPosition[]> => (await readPendingPositions(r, { symbol })).items.filter((p) => p.symbol === symbol && D(p.qty).gt(0));

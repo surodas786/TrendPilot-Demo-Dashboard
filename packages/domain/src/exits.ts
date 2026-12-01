@@ -333,7 +333,8 @@ export type ReversalWithheldReason =
   | 'REVERSAL_ORDERS_UNRESOLVED'
   | 'REVERSAL_CLOSED_ON_EXCHANGE'
   | 'REVERSAL_BALANCE_UNAVAILABLE'
-  | 'REVERSAL_OPPOSITE_LEG_EXISTS';
+  | 'REVERSAL_OPPOSITE_LEG_EXISTS'
+  | 'REVERSAL_STRATEGY_CHANGED';
 
 export const REVERSAL_REASON_TEXT: Record<ReversalWithheldReason, string> = {
   REVERSAL_CLOSE_INCOMPLETE: 'The closing order did not confirm a flat position, so the opposite entry was withheld. The remainder stays protected by its stop.',
@@ -342,7 +343,9 @@ export const REVERSAL_REASON_TEXT: Record<ReversalWithheldReason, string> = {
   REVERSAL_ORDERS_UNRESOLVED: 'Another order is still unresolved for this contract, so the opposite entry was withheld.',
   REVERSAL_CLOSED_ON_EXCHANGE: 'The position was closed directly on the exchange, not by the closing order, so the opposite entry was withheld.',
   REVERSAL_BALANCE_UNAVAILABLE: 'The current MEXC balance could not be read, so the margin check could not run and the opposite entry was withheld.',
-  REVERSAL_OPPOSITE_LEG_EXISTS: 'MEXC (Hedge mode) already holds a position on the opposite side and this order block does not allow adding to a position, so the opposite entry was withheld.'
+  REVERSAL_OPPOSITE_LEG_EXISTS: 'MEXC (Hedge mode) already holds a position on the opposite side and this order block does not allow adding to a position, so the opposite entry was withheld.',
+  REVERSAL_STRATEGY_CHANGED:
+    'The order block now uses a different strategy than the one that opened and closed this position, so the opposite entry was withheld. New entries follow the strategy the block uses now.'
 };
 
 /** A reversal whose opening leg was withheld because the original close was not confirmed. */

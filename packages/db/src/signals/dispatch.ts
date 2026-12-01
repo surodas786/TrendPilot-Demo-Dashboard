@@ -1,8 +1,8 @@
 import { and, eq, inArray, lte, ne, or, isNull, sql } from 'drizzle-orm';
-import { DECISION_REASON_TEXT, decideSignalExit, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { DECISION_REASON_TEXT, decideSignalExit, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { claimNextJob, completeJob, failJob, FenceLostError, type JobRow } from '../jobs';
-import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, strategyVersions, users } from '../schema';
+import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, strategyPackages, strategyVersions, users } from '../schema';
 import { SIGNAL_DISPATCH_JOB } from './intake';
 import { ENTRY_STEP, evaluateAndReserveEntry, PAPER_SUBMIT_JOB, processPaperSubmit, windowOf, type SubmitHooks, type SubmitSummary } from '../paper/entry';
 import { MARKET_TICK_JOB, PAPER_CLOSE_JOB, PAPER_REVERSE_JOB, processMarketTick, processPaperClose, requestExit, type CloseSummary, type TickSummary } from '../paper/exits';
@@ -299,6 +299,8 @@ export interface SignalOutcomeDto {
   evaluatedAt: string;
   orderBlockId: string;
   strategyVersion: number;
+  /** The strategy (lineage) this alert was routed to and its TradingView indicator. */
+  strategy: { packageId: string; name: string; signalGenerator: SignalGenerator };
   /** Trading mode of the order block when this alert was evaluated (Paper simulator or Live MEXC). */
   mode: 'PAPER' | 'LIVE';
   /** Exit decision for an open position (close requested or held). */
@@ -340,11 +342,12 @@ export interface SignalOutcomeDto {
 
 const outcomeSelect = (db: Executor) =>
   db
-    .select({ d: signalDecisions, e: signalEvents })
+    .select({ d: signalDecisions, e: signalEvents, packageName: strategyPackages.name })
     .from(signalDecisions)
-    .innerJoin(signalEvents, eq(signalEvents.id, signalDecisions.eventId));
+    .innerJoin(signalEvents, eq(signalEvents.id, signalDecisions.eventId))
+    .innerJoin(strategyPackages, eq(strategyPackages.id, signalEvents.packageId));
 
-function toOutcome({ d, e }: { d: typeof signalDecisions.$inferSelect; e: typeof signalEvents.$inferSelect }): SignalOutcomeDto {
+function toOutcome({ d, e, packageName }: { d: typeof signalDecisions.$inferSelect; e: typeof signalEvents.$inferSelect; packageName: string }): SignalOutcomeDto {
   const detail = d.detail as { side: SignalOutcomeDto['side']; failedChecks: string[]; reasonText: string | null; strategyVersion: number; mode?: string };
   return {
     id: d.id,
@@ -356,6 +359,7 @@ function toOutcome({ d, e }: { d: typeof signalDecisions.$inferSelect; e: typeof
     evaluatedAt: d.evaluatedAt.toISOString(),
     orderBlockId: d.orderBlockId,
     strategyVersion: detail.strategyVersion,
+    strategy: { packageId: e.packageId, name: packageName, signalGenerator: e.signalGenerator },
     // Recorded with every routing decision; decisions from before Live existed are Paper.
     mode: detail.mode === 'LIVE' ? 'LIVE' : 'PAPER',
     signal: {

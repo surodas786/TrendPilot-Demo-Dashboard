@@ -1,4 +1,4 @@
-import { and, count, desc, eq, isNotNull, ne, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { exchangeUnavailableReason, type SignalRouteCreate } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { instruments, positions, signalEvents, signalRejections, signalRoutes, strategyPackages, strategyVersionInstruments, strategyVersions } from '../schema';
@@ -109,8 +109,17 @@ export async function lockSignalRoute(db: Executor, id: string): Promise<SignalR
   return row ?? null;
 }
 
-/** Another ENABLED route with the same source tuple (routes must stay unambiguous). */
-export async function conflictingRoute(db: Executor, r: { id?: string; ingressId: string; sourceExchange: string; sourceSymbol: string; interval: string; action: string }): Promise<{ id: string; name: string } | null> {
+/**
+ * Another ENABLED route that would make intake ambiguous (mirrors the two unique indexes of
+ * migration 0040): the same source tuple AND the same strategy package, or the same source tuple
+ * when both are Supertrend routes (Supertrend alerts carry no strategy_id). A Hull route may share
+ * the tuple with a Supertrend route or another Hull strategy: its alerts name their strategy_id.
+ */
+export async function conflictingRoute(
+  db: Executor,
+  r: { id?: string; ingressId: string; sourceExchange: string; sourceSymbol: string; interval: string; action: string; packageId: string }
+): Promise<{ id: string; name: string } | null> {
+  const [pkg] = await db.select({ g: strategyPackages.signalGenerator }).from(strategyPackages).where(eq(strategyPackages.id, r.packageId));
   const [row] = await db
     .select({ id: signalRoutes.id, name: signalRoutes.name })
     .from(signalRoutes)
@@ -122,7 +131,8 @@ export async function conflictingRoute(db: Executor, r: { id?: string; ingressId
         eq(signalRoutes.sourceSymbol, r.sourceSymbol),
         eq(signalRoutes.interval, r.interval),
         eq(signalRoutes.action, r.action as SignalRouteRow['action']),
-        eq(signalRoutes.enabled, true)
+        eq(signalRoutes.enabled, true),
+        pkg?.g === 'SUPERTREND' ? or(eq(signalRoutes.packageId, r.packageId), eq(signalRoutes.signalGenerator, 'SUPERTREND')) : eq(signalRoutes.packageId, r.packageId)
       )
     )
     .limit(1);

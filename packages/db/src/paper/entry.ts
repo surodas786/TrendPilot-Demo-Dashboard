@@ -27,7 +27,7 @@ import { entryExecutions, fills, instruments, marketQuotes, orderBlocks, orderIn
 import { accountExchangeFor, availableOf, book, lockPaperAccount, type PaperAccountRow } from './accounts';
 import { latestQuote, loadClosedCandles } from './market';
 import { instrumentSpec, lighterSpecGap } from './spec';
-import type { SimResult, VenueDiagnostics } from './simulator';
+import type { SimFill, SimResult, VenueDiagnostics } from './simulator';
 import { lighterLiveRefusalFor, liveEntryEligibility, resolveAccountVenue, type LiveEligibility } from '../live/liveMode';
 import type { ExecutionVenue } from '../venue/types';
 import { requestExit } from './exits';
@@ -116,7 +116,7 @@ function snapshotOf(block: BlockRow, version: VersionRow, side: 'LONG' | 'SHORT'
       /** Order execution in force for this entry (null = market, the behaviour before maker execution). */
       execution: block.execution ?? null
     },
-    strategyVersion: { id: version.id, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
+    strategyVersion: { id: version.id, packageId: version.packageId, signalGenerator: version.signalGenerator, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
   };
 }
 
@@ -479,8 +479,31 @@ export async function recordOpeningOutcome(db: Db, job: JobRow | null, intent: I
 
 /** Maker entries: one fill row per exchange order (the aggregate prices the position), and a hook in the booking transaction. */
 export interface RecordExtras {
-  fillRows?: { fillId: string; contracts: string; price: string; fee: string; filledAt: Date }[];
+  fillRows?: Pick<SimFill, 'fillId' | 'contracts' | 'price' | 'fee' | 'filledAt' | 'feeSource' | 'liquidity'>[];
   inTx?: (tx: Executor, positionId: string | null) => Promise<void>;
+}
+
+/** Fee source and maker/taker columns of a booked fill (unknown stays null, never guessed). */
+const fillEvidence = (row: Pick<SimFill, 'feeSource' | 'liquidity'>, venue: ExecutionVenue) => ({
+  feeSource: row.feeSource ?? (venue.kind === 'PAPER_SIMULATOR' ? ('SIMULATED' as const) : null),
+  makerContracts: row.liquidity?.maker ?? null,
+  takerContracts: row.liquidity?.taker ?? null,
+  unknownLiquidityContracts: row.liquidity?.unknown ?? null
+});
+
+/**
+ * How an entry was executed, recorded once at submission (order_intents.execution_decision).
+ * `requested` is the saved order-block setting; `used` is what TrendPilot actually ran.
+ */
+export interface ExecutionDecision {
+  at: string;
+  requested: { entry: 'MARKET' | 'MAKER_FIRST'; takeProfit: 'MARKET' | 'MAKER_LIMIT' };
+  used: 'MARKET' | 'MAKER_FIRST';
+  /** Why maker-first was not used when requested (e.g. MAKER_EXECUTION_OFF, CAPABILITY_UNVERIFIED:…). */
+  reason: string | null;
+  /** Limit take profit availability at entry time (the TP job re-checks on every run). */
+  takeProfitAvailable: boolean | null;
+  takeProfitReason: string | null;
 }
 
 async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimResult, now: Date, reconciled: boolean, venue: ExecutionVenue, extras: RecordExtras = {}): Promise<SubmitSummary> {
@@ -513,7 +536,7 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
     for (const row of extras.fillRows ?? [f])
       await tx
         .insert(fills)
-        .values({ ownerId: cur!.ownerId, paperAccountId: cur!.paperAccountId, intentId: cur!.id, exchangeFillId: row.fillId, side: cur!.side, contracts: row.contracts, price: row.price, fee: row.fee, filledAt: row.filledAt })
+        .values({ ownerId: cur!.ownerId, paperAccountId: cur!.paperAccountId, intentId: cur!.id, exchangeFillId: row.fillId, side: cur!.side, contracts: row.contracts, price: row.price, fee: row.fee, ...fillEvidence(row, venue), filledAt: row.filledAt })
         .onConflictDoNothing();
 
     const [inst] = await tx.select().from(instruments).where(eq(instruments.id, cur!.instrumentId));
@@ -696,17 +719,30 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
     // recorded on the order.
     let executionNote: string | null = null;
     const execution = executionOf((intent.settingsSnapshot as { block?: { execution?: unknown } }).block?.execution);
-    if (intent.mode === 'LIVE' && execution.entry.mode === 'MAKER_FIRST') {
+    // Durable evidence of what this entry actually used and why (the reconcile note is overwritten later).
+    const decision: ExecutionDecision = { at: now.toISOString(), requested: { entry: execution.entry.mode, takeProfit: execution.takeProfit.mode }, used: 'MARKET', reason: null, takeProfitAvailable: null, takeProfitReason: null };
+    if (intent.mode === 'LIVE' && (execution.entry.mode === 'MAKER_FIRST' || execution.takeProfit.mode === 'MAKER_LIMIT')) {
       const support = await makerSupportForAccount(tx, intent.paperAccountId);
-      if (support.entry.available && venue?.maker) {
-        await tx.update(orderIntents).set({ state: 'SUBMITTING', submittedAt: now, lastReconcileNote: `${now.toISOString()} EXECUTION: maker-first entry started`, updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
-        await startMakerEntry(tx, intent, execution.entry, now);
-        await completeJob(tx, job);
-        return { kind: 'maker' as const, intent };
+      decision.takeProfitAvailable = execution.takeProfit.mode === 'MAKER_LIMIT' ? support.takeProfit.available : null;
+      decision.takeProfitReason = execution.takeProfit.mode === 'MAKER_LIMIT' ? support.takeProfit.reason : null;
+      if (execution.entry.mode === 'MAKER_FIRST') {
+        if (support.entry.available && venue?.maker) {
+          await tx
+            .update(orderIntents)
+            .set({ state: 'SUBMITTING', submittedAt: now, executionDecision: { ...decision, used: 'MAKER_FIRST' }, lastReconcileNote: `${now.toISOString()} EXECUTION: maker-first entry started`, updatedAt: sql`now()` })
+            .where(eq(orderIntents.id, intent.id));
+          await startMakerEntry(tx, intent, execution.entry, now);
+          await completeJob(tx, job);
+          return { kind: 'maker' as const, intent };
+        }
+        decision.reason = support.entry.reason ?? 'VENUE_HAS_NO_MAKER_OPERATIONS';
+        executionNote = `${now.toISOString()} EXECUTION: maker-first requested, market used (${support.entry.reason ?? 'the venue has no maker operations'})`;
       }
-      executionNote = `${now.toISOString()} EXECUTION: maker-first requested, market used (${support.entry.reason ?? 'the venue has no maker operations'})`;
     }
-    await tx.update(orderIntents).set({ state: 'SUBMITTING', submittedAt: now, ...(executionNote ? { lastReconcileNote: executionNote } : {}), updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+    await tx
+      .update(orderIntents)
+      .set({ state: 'SUBMITTING', submittedAt: now, executionDecision: decision, ...(executionNote ? { lastReconcileNote: executionNote } : {}), updatedAt: sql`now()` })
+      .where(eq(orderIntents.id, intent.id));
     return { kind: 'submit' as const, intent, quote: q };
   });
 

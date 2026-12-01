@@ -12,7 +12,7 @@ import {
   type PackageDependencies,
   type PublicUser
 } from '@trendpilot/db';
-import { DomainError, ErrorCode, notFound, packageCreateSchema, parseWith } from '@trendpilot/domain';
+import { DomainError, ErrorCode, notFound, packageRenameSchema, parseWith } from '@trendpilot/domain';
 import { validationError } from './http';
 
 /**
@@ -45,14 +45,15 @@ function dependencyList(d: PackageDependencies, o: { forDelete: boolean }): stri
 }
 
 /** New routes, drafts, publishes and investor selections are refused for an archived package. */
-export async function assertPackageActive(packageId: string, path = 'packageId'): Promise<void> {
+export async function assertPackageActive(packageId: string, path = 'packageId') {
   const pkg = await getDb().query.strategyPackages.findFirst({ where: (p, { eq }) => eq(p.id, packageId) });
   if (!pkg) throw notFound();
   if (pkg.archivedAt) throw validationError([{ path, message: `“${pkg.name}” is archived. Restore it before using it for new routes, drafts or investor settings.` }]);
+  return pkg;
 }
 
 export async function renameStrategyPackage(admin: PublicUser, id: string, revision: number, raw: unknown, correlationId: string) {
-  const r = parseWith(packageCreateSchema, raw);
+  const r = parseWith(packageRenameSchema, raw);
   if (!r.ok) throw validationError(r.issues);
   return getDb().transaction(async (tx) => {
     const before = await lockPackage(tx, id);
