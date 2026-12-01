@@ -4,6 +4,7 @@ import {
   candleRevised,
   clockOffsetMs,
   Decimal,
+  CANDLE_SYNC_POLICY,
   FEED_POLICY,
   FUNDING_CYCLE_HOURS,
   isBitunixFuturesSymbol,
@@ -713,7 +714,13 @@ export class MarketFeed {
           .from(marketCandles)
           .where(and(eq(marketCandles.instrumentId, inst.id), eq(marketCandles.interval, interval), eq(marketCandles.source, this.source), gte(marketCandles.openTime, windowStart), lte(marketCandles.openTime, newest)))
       ).map((r) => r.t.getTime());
-    const gaps = missingBarRanges(await have(), interval, windowStart, newest);
+    // The newest closed bar may not be published by the exchange yet (its kline API lags the close by
+    // a few seconds). Within the first minute after its close that is "not yet available", not a gap:
+    // it is re-requested by the next sync (see lastCandleOpen below) instead of being reported.
+    const haveNow = await have();
+    const newestPending = !haveNow.includes(newest.getTime()) && this.exchangeNow() - (newest.getTime() + ms) < CANDLE_SYNC_POLICY.fastWindowMs;
+    const gapEnd = newestPending ? new Date(newest.getTime() - ms) : newest;
+    const gaps = gapEnd >= windowStart ? missingBarRanges(haveNow, interval, windowStart, gapEnd) : [];
     // A first run's whole window is a backfill, not a gap.
     const isFirstFill = !storedAt;
     for (const g of gaps) {
@@ -722,7 +729,7 @@ export class MarketFeed {
       written += n;
       backfilled += n;
     }
-    const remaining = gaps.length ? missingBarRanges(await have(), interval, windowStart, newest) : [];
+    const remaining = gaps.length ? missingBarRanges(await have(), interval, windowStart, gapEnd) : [];
     for (const g of remaining) {
       const key = `${inst.id}:${interval}:${g.from.getTime()}:${g.to.getTime()}`;
       if (this.reportedGaps.has(key)) continue;
@@ -737,7 +744,13 @@ export class MarketFeed {
     }
     if (backfilled && !isFirstFill) await this.event(inst.id, 'GAP_BACKFILLED', `${inst.symbol} ${interval}m: backfilled ${backfilled} closed bar(s)`, { interval, bars: backfilled });
 
-    const lastCandleOpen = { ...((status?.lastCandleOpen as Record<string, string> | null) ?? {}), [interval]: newest.toISOString() };
+    // Advance the sync mark only to the newest bar actually STORED. Before, it was set to `newest`
+    // even when the exchange had not published that bar yet, so the next sync saw it as done and the
+    // signal bar's candle stayed missing until the following bar closed (EMA 200 unavailable for
+    // every signal on that bar).
+    const storedTimes = await have();
+    const newestStored = storedTimes.length ? new Date(Math.max(...storedTimes)).toISOString() : (stored ?? null);
+    const lastCandleOpen = { ...((status?.lastCandleOpen as Record<string, string> | null) ?? {}), ...(newestStored ? { [interval]: newestStored } : {}) };
     await this.save(inst.id, inst.exchangeSymbol, { lastCandleOpen });
     return { written, backfilled };
   }

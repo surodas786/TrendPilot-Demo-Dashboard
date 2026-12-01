@@ -27,7 +27,7 @@ import {
   type StreamTicker,
   type WsFactory
 } from '@trendpilot/db';
-import { assertLiveTransportDisabled, bitunixSymbolFor, FEED_POLICY } from '@trendpilot/domain';
+import { assertLiveTransportDisabled, bitunixSymbolFor, candleSyncDue, FEED_POLICY } from '@trendpilot/domain';
 
 /**
  * MKT-01/02 public price feed process (Paper mode). MEXC Futures PUBLIC data only: no credentials,
@@ -432,13 +432,13 @@ export async function startFeed(o: FeedProcessOptions = {}): Promise<RunningFeed
       if (stream) stream.setSymbols(await feed.refreshCoverage());
       await ensureBitunix();
       await ensureLighter();
-      if (lighterCandles && Date.now() - lastLighterCandles >= 15_000) {
+      if (lighterCandles && candleSyncDue(Date.now(), lastLighterCandles)) {
         lastLighterCandles = Date.now();
         const r = await lighterCandles.candleCycle();
         lighterCandleSummary = r;
         for (const x of r) if (x.error || x.backfilled) log(`lighter candles ${x.symbol} ${x.interval}m: written=${x.written} backfilled=${x.backfilled}${x.error ? ` error="${x.error}"` : ''}`);
       }
-      if (bitunixCandles && Date.now() - lastBitunixCandles >= 15_000) {
+      if (bitunixCandles && candleSyncDue(Date.now(), lastBitunixCandles)) {
         lastBitunixCandles = Date.now();
         const r = await bitunixCandles.candleCycle();
         bitunixCandleSummary = r;

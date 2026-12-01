@@ -15,6 +15,26 @@ export async function loadClosedCandles(db: Executor, instrumentId: string, inte
   return rows.reverse().map((r) => ({ openTime: r.openTime, open: r.open, high: r.high, low: r.low, close: r.close, closed: r.closed, source: r.source }));
 }
 
+/** Is this bar's own CLOSED candle stored for the contract (from its own exchange's feed or a fixture)? */
+async function ownClosedCandleStored(db: Executor, instrumentId: string, interval: string, barOpen: Date): Promise<boolean> {
+  const rows = await db
+    .select({ source: marketCandles.source, exchange: instruments.exchange })
+    .from(marketCandles)
+    .innerJoin(instruments, eq(instruments.id, marketCandles.instrumentId))
+    .where(and(eq(marketCandles.instrumentId, instrumentId), eq(marketCandles.interval, interval), eq(marketCandles.openTime, barOpen), eq(marketCandles.closed, true)));
+  return rows.some((r) => !isForeignPublicSource(r.exchange, r.source));
+}
+
+/**
+ * The history is current and only the signal bar's own closed candle is not stored yet: the
+ * situation in which waiting a few seconds helps (the exchange / candle sync deliver it just after
+ * the close). With no or stale history, waiting cannot help and the entry is evaluated at once.
+ */
+export async function signalCandlePending(db: Executor, instrumentId: string, interval: string, barOpen: Date): Promise<boolean> {
+  if (await ownClosedCandleStored(db, instrumentId, interval, barOpen)) return false;
+  return ownClosedCandleStored(db, instrumentId, interval, new Date(barOpen.getTime() - Number(interval) * 60_000));
+}
+
 /** Newest quote stamped at or before `now` (plus a small skew allowance). */
 export async function latestQuote(db: Executor, instrumentId: string, now: Date, skewSeconds = 2): Promise<(PaperQuote & { source: string }) | null> {
   const [row] = await db

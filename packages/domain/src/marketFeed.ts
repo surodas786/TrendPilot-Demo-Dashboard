@@ -128,6 +128,19 @@ export function newestClosedBarOpen(interval: CandleInterval, exchangeNowMs: num
   return new Date(Math.floor((exchangeNowMs - graceMs) / ms) * ms - ms);
 }
 
+/**
+ * Cadence of the closed-candle sync for candle-only feeds (Bitunix, Lighter: quotes come from their
+ * WebSockets). Normally every 15 s; during the first minute after each 5 m boundary (15 m
+ * boundaries are 5 m boundaries too), on every poll, so a just-closed bar is stored within seconds
+ * of the exchange publishing it. A sync that is already up to date makes no exchange request.
+ */
+export const CANDLE_SYNC_POLICY = { normalMs: 15_000, fastWindowMs: 60_000, fastMs: 2_000 };
+export function candleSyncDue(nowMs: number, lastRunMs: number): boolean {
+  const since = nowMs - lastRunMs;
+  if (since >= CANDLE_SYNC_POLICY.normalMs) return true;
+  return nowMs % INTERVAL_MS['5'] < CANDLE_SYNC_POLICY.fastWindowMs && since >= CANDLE_SYNC_POLICY.fastMs;
+}
+
 export interface BarRange {
   /** First missing bar open (inclusive). */
   from: Date;

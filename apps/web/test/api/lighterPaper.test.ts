@@ -7,7 +7,7 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { addLighterInstrument, assessEntry, listSignalRoutes, ExchangePriceCache, installLiveTestSeam, LighterQuoteWriter, lighterSignerLoads, listMyOutcomes, lockPaperAccount, recordMarketTick, schema } from '@trendpilot/db';
-import { buildTradingViewPayload, Decimal, fixtureCandles, PAPER_USDT_USDC_PARITY } from '@trendpilot/domain';
+import { buildTradingViewPayload, Decimal, EMA_CANDLE_WAIT_SECONDS, fixtureCandles, PAPER_USDT_USDC_PARITY } from '@trendpilot/domain';
 import * as blocks from '@/app/v1/me/order-blocks/route';
 import * as blockById from '@/app/v1/me/order-blocks/[id]/route';
 import * as resume from '@/app/v1/me/order-blocks/[id]/resume/route';
@@ -352,7 +352,16 @@ describe('entry checks on Lighter data only', () => {
     const cs2 = fixtureCandles({ endBarOpen: nb, intervalMs: M15, count: 4, endClose: '3861', trend: 'UP', step: '0.5', tick: '0.01' });
     await direct.db.insert(schema.marketCandles).values(cs2.map((c) => ({ instrumentId: lighterXau, interval: '15', openTime: c.openTime, open: c.open, high: c.high, low: c.low, close: c.close, closed: true, source: c.openTime.getTime() === nb.getTime() ? 'MEXC_PUBLIC' : 'LIGHTER_PUBLIC' }))).onConflictDoNothing();
     const blocked = await alert('BULLISH_FLIP', { lighter: '3861' });
+    // The signal bar has no Lighter candle while the bar before it does: the entry waits (bounded)
+    // for the Lighter candle; it never arrives (only a MEXC one), so after the wait it is blocked.
+    expect(await entryDecision(blocked.event.id, blockOf.bLighter!)).toBeUndefined();
+    clock.now = plus(new Date(blocked.event.barCloseAt.getTime()), EMA_CANDLE_WAIT_SECONDS + 3);
+    setTestClock(() => clock.now);
+    await lighterPrice('3861');
+    await mexcPrice('3861');
+    await drain(clock.now);
     expect((await entryDecision(blocked.event.id, blockOf.bLighter!))!).toMatchObject({ status: 'SKIPPED', reason: 'EMA_UNAVAILABLE' });
+    expect(((await entryDecision(blocked.event.id, blockOf.bLighter!))!.detail as { emaDiagnostics: { cause: string } }).emaDiagnostics.cause).toBe('SIGNAL_CANDLE_NOT_STORED');
   });
 
   it('sizing: Lighter order-value limits (min 10 USDC; max from the catalog), never the stored max_qty default', async () => {

@@ -1,13 +1,14 @@
 import { and, eq, inArray, lte, ne, or, isNull, sql } from 'drizzle-orm';
-import { DECISION_REASON_TEXT, decideSignalExit, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { DECISION_REASON_TEXT, decideSignalExit, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
-import { claimNextJob, completeJob, failJob, FenceLostError, type JobRow } from '../jobs';
+import { claimNextJob, completeJob, enqueueJob, failJob, FenceLostError, type JobRow } from '../jobs';
 import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, strategyPackages, strategyVersions, users } from '../schema';
 import { SIGNAL_DISPATCH_JOB } from './intake';
 import { ENTRY_STEP, evaluateAndReserveEntry, PAPER_SUBMIT_JOB, processPaperSubmit, windowOf, type SubmitHooks, type SubmitSummary } from '../paper/entry';
 import { MARKET_TICK_JOB, PAPER_CLOSE_JOB, PAPER_REVERSE_JOB, processMarketTick, processPaperClose, requestExit, type CloseSummary, type TickSummary } from '../paper/exits';
 import { processPaperReverse, type ReverseSummary } from '../paper/reversal';
 import { PAPER_FUNDING_JOB, processPaperFunding, type FundingSummary } from '../paper/funding';
+import { signalCandlePending } from '../paper/market';
 import { MAKER_ENTRY_JOB, processMakerEntry, supersedeMakerEntries, type MakerEntryStep } from '../live/makerEntry';
 import { processTakeProfitLimits, TP_LIMIT_JOB, type TakeProfitSyncSummary } from '../live/takeProfitLimits';
 
@@ -42,12 +43,17 @@ export interface DispatchSummary {
   exitsHeld: number;
   /** CLOSE_AND_REVERSE: blocks whose opening leg waits for the confirmed close (paper.reverse). */
   reversalsPending: number;
+  /**
+   * EMA 200 entries whose signal-bar candle was not stored yet: not evaluated in this run; the event
+   * is dispatched again shortly (bounded, see emaCandleWaitAllowed). Exits and screens are not delayed.
+   */
+  entriesWaitingForCandle: number;
 }
 
 export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Date, hooks: DispatchHooks = {}): Promise<DispatchSummary> {
   const [event] = await tx.select().from(signalEvents).where(eq(signalEvents.id, eventId)).for('update');
   if (!event) throw new Error(`Signal event ${eventId} not found.`);
-  const summary: DispatchSummary = { eventId, evaluated: 0, inserted: 0, ready: 0, skipped: 0, entriesApproved: 0, entriesSkipped: 0, exitsRequested: 0, exitsHeld: 0, reversalsPending: 0 };
+  const summary: DispatchSummary = { eventId, evaluated: 0, inserted: 0, ready: 0, skipped: 0, entriesApproved: 0, entriesSkipped: 0, exitsRequested: 0, exitsHeld: 0, reversalsPending: 0, entriesWaitingForCandle: 0 };
 
   if (event.disposition === 'DISPATCH') {
     // The instruments this event reaches: the route's own (MEXC) instrument and the explicit Bitunix
@@ -197,6 +203,19 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
 
       // STR-01/02: a bullish flip can open a Long, a bearish flip a Short, from a confirmed flat scope.
       if (screenStatus === 'READY_FOR_EVALUATION' && result.side && !reversing.has(c.block.id)) {
+        // EMA 200 needs the signal bar's own closed candle, which the exchange's kline API and the
+        // candle sync deliver a few seconds after the bar closes, i.e. often after the alert. While
+        // the bounded wait allows, leave this entry for the next run instead of recording
+        // EMA_UNAVAILABLE (an entry already decided in an earlier run is not affected: it is returned as is).
+        if (
+          c.version.emaFilter === 'EMA200' &&
+          emaCandleWaitAllowed({ barCloseAt: event.barCloseAt, now, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds }) &&
+          (await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt)) &&
+          !(await entryDecided(tx, event.id, c.block.id))
+        ) {
+          summary.entriesWaitingForCandle += 1;
+          continue;
+        }
         const entry = await evaluateAndReserveEntry(tx, { event, block: c.block, version: c.version, side: result.side, now });
         if (entry.status === 'ENTRY_APPROVED') summary.entriesApproved += 1;
         else summary.entriesSkipped += 1;
@@ -204,9 +223,18 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
     }
   }
 
+  if (summary.entriesWaitingForCandle) {
+    // Dispatch this event again shortly. Idempotent: one job per retry slot (dedupe key); exits,
+    // screens and decided entries are not repeated. The wait is bounded by emaCandleWaitAllowed.
+    const slot = Math.floor((now.getTime() - event.barCloseAt.getTime()) / EMA_CANDLE_RETRY_MS) + 1;
+    await enqueueJob(tx, { kind: SIGNAL_DISPATCH_JOB, dedupeKey: `${SIGNAL_DISPATCH_JOB}:${event.id}:ema-candle:${slot}`, payload: { eventId: event.id, correlationId: event.correlationId, reason: 'EMA_SIGNAL_CANDLE_PENDING' }, runAfter: new Date(now.getTime() + EMA_CANDLE_RETRY_MS) });
+  }
   await tx.update(signalEvents).set({ status: 'DISPATCHED', dispatchedAt: event.dispatchedAt ?? now }).where(eq(signalEvents.id, event.id));
   return summary;
 }
+
+const entryDecided = async (tx: Executor, eventId: string, blockId: string) =>
+  (await tx.select({ id: signalDecisions.id }).from(signalDecisions).where(and(eq(signalDecisions.eventId, eventId), eq(signalDecisions.orderBlockId, blockId), eq(signalDecisions.step, ENTRY_STEP)))).length > 0;
 
 export interface ProcessResult {
   job: Pick<JobRow, 'id' | 'kind' | 'attempts'> | null;
