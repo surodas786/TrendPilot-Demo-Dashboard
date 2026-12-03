@@ -343,6 +343,30 @@ export interface SignalOutcomeDto {
     orderStateReason: string | null;
     positionId: string | null;
     /**
+     * The EMA 200 check as recorded with the decision (null when the evaluation stopped before it).
+     * `diagnostics` explains EMA_UNAVAILABLE: category, exchange, contract, timeframe, required and
+     * available history, signal cutoff and the latest eligible candle.
+     */
+    ema: {
+      filter: 'OFF' | 'EMA200';
+      relation: 'ABOVE' | 'BELOW' | 'EQUAL' | null;
+      ema: string | null;
+      close: string | null;
+      diagnostics: {
+        category: string;
+        categoryLabel: string;
+        cause: string;
+        exchange: string;
+        instrument: string;
+        timeframe: string;
+        required: number;
+        available: number;
+        signalCutoff: string;
+        latestEligibleCandle: string | null;
+        lastSyncError: string | null;
+      } | null;
+    } | null;
+    /**
      * Prices behind this entry decision, kept apart: the TradingView reference (source chart), the
      * venue price the evaluation used (its own exchange, currency, price types and time) and the
      * simulated or real fill. `comparison` says how the two were compared for the deviation check.
@@ -440,7 +464,13 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
     if (!e) return o;
     const detail = e.d.detail as {
       reasonText: string | null;
-      checks?: { quote?: { bid?: string; ask?: string; mark?: string; asOf?: string; source?: string; currency?: string; priceTypes?: string }; reference?: { currency?: string | null }; comparison?: { policy?: string; note?: string }; deviationPct?: string };
+      emaFilter?: 'OFF' | 'EMA200';
+      emaDiagnostics?: Record<string, unknown> & { lastCandleSync?: { lastError?: string | null } };
+      relation?: 'ABOVE' | 'BELOW' | 'EQUAL';
+      ema?: string;
+      close?: string;
+      checks?: {
+        ema?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string }; quote?: { bid?: string; ask?: string; mark?: string; asOf?: string; source?: string; currency?: string; priceTypes?: string }; reference?: { currency?: string | null }; comparison?: { policy?: string; note?: string }; deviationPct?: string };
       referenceCurrency?: string | null;
       venueCurrency?: string;
     };
@@ -452,9 +482,36 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
       comparison: detail.checks?.comparison?.policy ? { policy: detail.checks.comparison.policy, note: detail.checks.comparison.note ?? null, deviationPct: detail.checks.deviationPct ?? null } : null,
       fill: e.fillPrice && e.openedAt ? { price: trim(e.fillPrice)!, at: e.openedAt.toISOString(), simulated: o.mode !== 'LIVE' } : null
     };
+    // EMA_FILTERED / EMA_UNAVAILABLE keep the EMA detail at the top level; approvals under checks.ema.
+    const emaSrc = detail.checks?.ema ?? (detail.emaFilter ? detail : null);
+    const dg = detail.emaDiagnostics;
+    const ema: NonNullable<SignalOutcomeDto['entry']>['ema'] = emaSrc?.emaFilter
+      ? {
+          filter: emaSrc.emaFilter,
+          relation: emaSrc.relation ?? null,
+          ema: emaSrc.ema ?? null,
+          close: emaSrc.close ?? null,
+          diagnostics: dg
+            ? {
+                category: String(dg.category ?? ''),
+                categoryLabel: String(dg.categoryLabel ?? ''),
+                cause: String(dg.cause ?? ''),
+                exchange: String(dg.exchange ?? ''),
+                instrument: String(dg.instrument ?? ''),
+                timeframe: String(dg.timeframe ?? ''),
+                required: Number(dg.required ?? 0),
+                available: Number(dg.available ?? 0),
+                signalCutoff: String(dg.signalCutoff ?? ''),
+                latestEligibleCandle: (dg.latestEligibleCandle as string | null) ?? null,
+                lastSyncError: dg.lastCandleSync?.lastError ?? null
+              }
+            : null
+        }
+      : null;
     return {
       ...o,
       entry: {
+        ema,
         prices,
         status: e.d.status as 'ENTRY_APPROVED' | 'SKIPPED',
         reason: e.d.reason,

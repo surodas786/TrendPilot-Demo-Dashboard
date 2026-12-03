@@ -692,7 +692,37 @@ export class MarketFeed {
     return fresh.length;
   }
 
-  private async syncCandles(inst: Covered, interval: CandleInterval): Promise<{ written: number; backfilled: number }> {
+  /**
+   * Closed-candle sync with its outcome recorded per interval (market_feed_status.candle_sync), so
+   * operations and EMA_UNAVAILABLE diagnostics can tell "the sync was failing" from "the exchange had
+   * not published the bar yet". An up-to-date sync that made no exchange request writes nothing.
+   */
+  private async syncCandles(inst: Covered, interval: CandleInterval): Promise<{ written: number; backfilled: number; requested?: boolean }> {
+    try {
+      const r = await this.syncCandlesInner(inst, interval);
+      if (r.requested) await this.recordCandleSync(inst, interval, null);
+      return r;
+    } catch (e) {
+      await this.recordCandleSync(inst, interval, (e instanceof Error ? e.message : String(e)).slice(0, 300)).catch(() => undefined);
+      throw e;
+    }
+  }
+
+  private async recordCandleSync(inst: Covered, interval: CandleInterval, error: string | null): Promise<void> {
+    const at = this.now().toISOString();
+    const prev = ((await this.status(inst.id))?.candleSync as Record<string, Record<string, string | null>> | null)?.[interval] ?? {};
+    const entry = error ? { ...prev, lastAttemptAt: at, lastError: error, lastErrorAt: at } : { ...prev, lastAttemptAt: at, lastSuccessAt: at, lastError: null };
+    // Merge in SQL so a concurrent write for the other interval is not lost.
+    await this.db
+      .insert(marketFeedStatus)
+      .values({ instrumentId: inst.id, source: this.source, exchangeSymbol: inst.exchangeSymbol, candleSync: { [interval]: entry }, updatedAt: this.now() })
+      .onConflictDoUpdate({
+        target: [marketFeedStatus.instrumentId, marketFeedStatus.source],
+        set: { candleSync: sql`coalesce(${marketFeedStatus.candleSync}, '{}'::jsonb) || ${JSON.stringify({ [interval]: entry })}::jsonb`, updatedAt: this.now() }
+      });
+  }
+
+  private async syncCandlesInner(inst: Covered, interval: CandleInterval): Promise<{ written: number; backfilled: number; requested?: boolean }> {
     const ms = INTERVAL_MS[interval];
     const newest = newestClosedBarOpen(interval, this.exchangeNow());
     const windowStart = new Date(newest.getTime() - (this.backfillBars - 1) * ms);
@@ -752,7 +782,7 @@ export class MarketFeed {
     const newestStored = storedTimes.length ? new Date(Math.max(...storedTimes)).toISOString() : (stored ?? null);
     const lastCandleOpen = { ...((status?.lastCandleOpen as Record<string, string> | null) ?? {}), ...(newestStored ? { [interval]: newestStored } : {}) };
     await this.save(inst.id, inst.exchangeSymbol, { lastCandleOpen });
-    return { written, backfilled };
+    return { written, backfilled, requested: true };
   }
 }
 

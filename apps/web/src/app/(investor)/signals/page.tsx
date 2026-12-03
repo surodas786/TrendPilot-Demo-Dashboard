@@ -1,7 +1,8 @@
 import Link from 'next/link';
 import { BellRingIcon } from 'lucide-react';
 import { getDb, listMyOutcomes, orderBlocksFor } from '@trendpilot/db';
-import { exchangeLabel, isReversalWithheld, OUTSIDE_WINDOW_TEXT, SIGNAL_GENERATOR_LABELS } from '@trendpilot/domain';
+import { EMA_CATEGORY_LABELS, EMA_CAUSE_CATEGORY, exchangeLabel, isReversalWithheld, OUTSIDE_WINDOW_TEXT, SIGNAL_GENERATOR_LABELS, type EmaUnavailableCause } from '@trendpilot/domain';
+import type { SignalOutcomeDto } from '@trendpilot/db';
 import { PageContainer } from '@/components/layout/PageContainer';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { StatusPill } from '@/components/ui/StatusPill';
@@ -30,6 +31,30 @@ const closeOutcome = (state: string | null | undefined, reason: string | null | 
         : state === 'FILLED'
           ? 'filled'
           : 'unconfirmed';
+
+type EntryEma = NonNullable<NonNullable<SignalOutcomeDto['entry']>['ema']>;
+/** Decisions recorded before categories existed carry only the cause: derive the category from it. */
+const emaCategoryLabel = (d: NonNullable<EntryEma['diagnostics']>) =>
+  d.categoryLabel || (d.cause in EMA_CAUSE_CATEGORY ? EMA_CATEGORY_LABELS[EMA_CAUSE_CATEGORY[d.cause as EmaUnavailableCause]] : d.cause);
+
+/** The EMA 200 filter as applied to this entry, and why it was unavailable when it was. */
+function EmaLine({ ema, fmt }: { ema: EntryEma; fmt: (iso: string) => string }) {
+  if (ema.filter === 'OFF') return <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-ema">EMA 200 filter: off for this strategy version</span>;
+  const d = ema.diagnostics;
+  return (
+    <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-ema" data-ema-category={d?.category ?? ''}>
+      EMA 200 filter: on
+      {ema.relation && ema.ema ? ` · close ${ema.close} ${ema.relation.toLowerCase()} EMA ${Number(ema.ema).toPrecision(8)}` : ''}
+      {d && (
+        <span className="mt-0.5 block" data-testid="outcome-ema-diagnostics">
+          <span className="font-semibold text-warn">{emaCategoryLabel(d)}</span> · {exchangeLabel(d.exchange)} {d.instrument} {d.timeframe} · {d.available}/{d.required} consecutive closed candles · signal bar {fmt(d.signalCutoff)} · latest
+          stored candle {d.latestEligibleCandle ? fmt(d.latestEligibleCandle) : 'none'}
+          {d.lastSyncError ? ` · candle sync error: ${d.lastSyncError}` : ''}
+        </span>
+      )}
+    </span>
+  );
+}
 
 /** The signed-in investor's own signal outcomes (SIG-05: one private decision per investor). */
 export default async function SignalsPage() {
@@ -132,6 +157,7 @@ export default async function SignalsPage() {
                     ) : (
                       <StatusPill tone="neutral">Entry skipped · {reasonLabel(o.entry.reason)}</StatusPill>
                     )}
+                    {o.entry?.ema && <EmaLine ema={o.entry.ema} fmt={fmt} />}
                   </td>
                   <td className="px-4 py-2.5 text-xs text-muted">
                     {o.exit ? (

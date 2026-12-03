@@ -1,8 +1,12 @@
 import { and, count, eq, inArray, sql } from 'drizzle-orm';
 import {
   Decimal,
+  candleSyncFailing,
   classifyEmaUnavailable,
+  EMA_CATEGORY_LABELS,
+  EMA_CAUSE_CATEGORY,
   EMA_CAUSE_TEXT,
+  type CandleSyncRecord,
   EMA_PERIOD,
   emaAtSignalBar,
   takeProfitPrice,
@@ -246,11 +250,17 @@ export async function assessEntry(
   // was eligible at the signal cutoff (closed candles at or before the signal bar, as of this evaluation).
   if (!result.ok && result.reason === 'EMA_UNAVAILABLE' && ema && !ema.ok) {
     const intervalMs = Number(event.interval) * 60_000;
-    const cause = classifyEmaUnavailable({ ema, candles: emaCandles, signalBarOpen: event.barOpenAt, intervalMs });
-    const latestEligible = [...emaCandles].reverse().find((c) => c.closed) ?? null;
-    const [feed] = await tx.select().from(marketFeedStatus).where(eq(marketFeedStatus.instrumentId, block.instrumentId));
+    // The contract's OWN feed row (an instrument belongs to one exchange; rows of another source never count).
+    const feeds = await tx.select().from(marketFeedStatus).where(eq(marketFeedStatus.instrumentId, block.instrumentId));
+    const feed = feeds.find((f) => f.source === `${inst!.exchange}_PUBLIC`) ?? feeds[0];
     const lastSync = (feed?.lastCandleOpen as Record<string, string> | null)?.[event.interval] ?? null;
+    const syncRecord = (feed?.candleSync as Record<string, CandleSyncRecord> | null)?.[event.interval] ?? null;
+    const cause = classifyEmaUnavailable({ ema, candles: emaCandles, signalBarOpen: event.barOpenAt, intervalMs, syncFailing: candleSyncFailing(syncRecord, now) });
+    const category = EMA_CAUSE_CATEGORY[cause];
+    const latestEligible = [...emaCandles].reverse().find((c) => c.closed) ?? null;
     const emaDiagnostics = {
+      category,
+      categoryLabel: EMA_CATEGORY_LABELS[category],
       cause,
       exchange: inst!.exchange,
       instrument: inst!.exchangeSymbol,
@@ -262,11 +272,19 @@ export async function assessEntry(
       latestEligibleCandle: latestEligible?.openTime.toISOString() ?? null,
       brokeAt: ema.brokeAt ?? null,
       candlesAtOrBeforeCutoff: emaCandles.length,
-      lastCandleSync: { newestStoredBar: lastSync, feedState: feed?.state ?? null, lastError: feed?.lastError ?? null, updatedAt: feed?.updatedAt?.toISOString() ?? null }
+      lastCandleSync: {
+        newestStoredBar: lastSync,
+        lastSuccessAt: syncRecord?.lastSuccessAt ?? null,
+        lastAttemptAt: syncRecord?.lastAttemptAt ?? null,
+        lastError: syncRecord?.lastError ?? null,
+        lastErrorAt: syncRecord?.lastErrorAt ?? null,
+        feedState: feed?.state ?? null,
+        updatedAt: feed?.updatedAt?.toISOString() ?? null
+      }
     };
     Object.assign(result.detail as Record<string, unknown>, {
       emaDiagnostics,
-      reasonText: `${ENTRY_REASON_TEXT.EMA_UNAVAILABLE} ${EMA_CAUSE_TEXT[cause]} (${exchangeLabel(inst!.exchange)} ${inst!.exchangeSymbol} ${event.interval}m: ${ema.candlesAvailable}/${EMA_PERIOD} consecutive closed candles through the signal bar; latest stored ${latestEligible ? latestEligible.openTime.toISOString() : 'none'}.)`
+      reasonText: `${ENTRY_REASON_TEXT.EMA_UNAVAILABLE} ${EMA_CATEGORY_LABELS[category]}: ${EMA_CAUSE_TEXT[cause]} (${exchangeLabel(inst!.exchange)} ${inst!.exchangeSymbol} ${event.interval}m: ${ema.candlesAvailable}/${EMA_PERIOD} consecutive closed candles through the signal bar; latest stored ${latestEligible ? latestEligible.openTime.toISOString() : 'none'}.)`
     });
   }
   // Live: the same strategy result must also pass the Live gates (switches, approved account,

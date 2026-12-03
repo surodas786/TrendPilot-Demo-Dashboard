@@ -100,7 +100,9 @@ export type EmaUnavailableCause =
   | 'SIGNAL_CANDLE_FORMING'
   | 'MISSING_REQUIRED_CANDLE'
   | 'INSUFFICIENT_WARMUP'
-  | 'INVALID_TIMESTAMP_ALIGNMENT';
+  | 'INVALID_TIMESTAMP_ALIGNMENT'
+  /** The candle sync of this contract and timeframe was failing when the signal was evaluated. */
+  | 'CANDLE_SYNC_FAILURE';
 
 export const EMA_CAUSE_TEXT: Record<EmaUnavailableCause, string> = {
   NO_CANDLE_HISTORY: 'No closed candles of this contract were stored for this timeframe.',
@@ -109,11 +111,62 @@ export const EMA_CAUSE_TEXT: Record<EmaUnavailableCause, string> = {
   SIGNAL_CANDLE_FORMING: 'Only a still-forming candle existed for the signal bar; forming candles never feed EMA 200.',
   MISSING_REQUIRED_CANDLE: 'A closed candle inside the 200-bar window is missing, so the consecutive history is too short.',
   INSUFFICIENT_WARMUP: 'Fewer than 200 consecutive closed candles exist before the signal bar (history not yet backfilled).',
-  INVALID_TIMESTAMP_ALIGNMENT: 'Stored candle times are not aligned to the timeframe, so the signal bar cannot be matched.'
+  INVALID_TIMESTAMP_ALIGNMENT: 'Stored candle times are not aligned to the timeframe, so the signal bar cannot be matched.',
+  CANDLE_SYNC_FAILURE: 'The candle sync for this contract and timeframe was failing (see the sync error), so the needed candles were not stored.'
 };
 
+/**
+ * The six diagnostic categories shown beneath EMA_UNAVAILABLE. Each specific cause belongs to one.
+ * MISSING_ELIGIBLE_CANDLE covers the signal bar's own candle not stored yet or still forming, and a
+ * closed candle missing inside the 200-bar window.
+ */
+export type EmaDiagnosticCategory = 'NO_HISTORY' | 'INSUFFICIENT_HISTORY' | 'MISSING_ELIGIBLE_CANDLE' | 'STALE_HISTORY' | 'ALIGNMENT_ERROR' | 'SYNC_FAILURE';
+export const EMA_CAUSE_CATEGORY: Record<EmaUnavailableCause, EmaDiagnosticCategory> = {
+  NO_CANDLE_HISTORY: 'NO_HISTORY',
+  INSUFFICIENT_WARMUP: 'INSUFFICIENT_HISTORY',
+  SIGNAL_CANDLE_NOT_STORED: 'MISSING_ELIGIBLE_CANDLE',
+  SIGNAL_CANDLE_FORMING: 'MISSING_ELIGIBLE_CANDLE',
+  MISSING_REQUIRED_CANDLE: 'MISSING_ELIGIBLE_CANDLE',
+  STALE_HISTORY: 'STALE_HISTORY',
+  INVALID_TIMESTAMP_ALIGNMENT: 'ALIGNMENT_ERROR',
+  CANDLE_SYNC_FAILURE: 'SYNC_FAILURE'
+};
+export const EMA_CATEGORY_LABELS: Record<EmaDiagnosticCategory, string> = {
+  NO_HISTORY: 'No history',
+  INSUFFICIENT_HISTORY: 'Insufficient history',
+  MISSING_ELIGIBLE_CANDLE: 'Missing eligible candle',
+  STALE_HISTORY: 'Stale history',
+  ALIGNMENT_ERROR: 'Alignment error',
+  SYNC_FAILURE: 'Sync failure'
+};
+
+/**
+ * Was the candle sync for this contract/timeframe failing at `at`? True when its last recorded
+ * attempt failed after its last success (or it never succeeded). Feeds without the per-timeframe
+ * record (older rows) count as not failing, so nothing is claimed without evidence.
+ */
+export interface CandleSyncRecord {
+  lastAttemptAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
+  lastErrorAt?: string | null;
+}
+export function candleSyncFailing(r: CandleSyncRecord | null | undefined, at: Date): boolean {
+  if (!r?.lastErrorAt || !r.lastError) return false;
+  const err = Date.parse(r.lastErrorAt);
+  if (!(err <= at.getTime())) return false;
+  return !r.lastSuccessAt || Date.parse(r.lastSuccessAt) < err;
+}
+
 /** Pure: classify an EMA failure from what was eligible at the cutoff (closed candles ≤ signal bar open). */
-export function classifyEmaUnavailable(i: { ema: Extract<EmaResult, { ok: false }>; candles: Pick<Candle, 'openTime' | 'closed'>[]; signalBarOpen: Date; intervalMs: number }): EmaUnavailableCause {
+export function classifyEmaUnavailable(i: { ema: Extract<EmaResult, { ok: false }>; candles: Pick<Candle, 'openTime' | 'closed'>[]; signalBarOpen: Date; intervalMs: number; syncFailing?: boolean }): EmaUnavailableCause {
+  const cause = classifyFromCandles(i);
+  // A failing sync explains missing or stale candles; it does not explain a gap deeper in history,
+  // a forming signal candle or misaligned timestamps.
+  return i.syncFailing && (cause === 'NO_CANDLE_HISTORY' || cause === 'SIGNAL_CANDLE_NOT_STORED' || cause === 'STALE_HISTORY') ? 'CANDLE_SYNC_FAILURE' : cause;
+}
+
+function classifyFromCandles(i: { ema: Extract<EmaResult, { ok: false }>; candles: Pick<Candle, 'openTime' | 'closed'>[]; signalBarOpen: Date; intervalMs: number }): EmaUnavailableCause {
   const eligible = i.candles.filter((c) => c.openTime.getTime() <= i.signalBarOpen.getTime());
   if (!eligible.length) return 'NO_CANDLE_HISTORY';
   if (eligible.some((c) => c.openTime.getTime() % i.intervalMs !== 0)) return 'INVALID_TIMESTAMP_ALIGNMENT';
@@ -139,6 +192,46 @@ export const EMA_CANDLE_RETRY_MS = 3_000;
 export function emaCandleWaitAllowed(i: { barCloseAt: Date; now: Date; signalMaxAgeSeconds: number }): boolean {
   const ageMs = i.now.getTime() - i.barCloseAt.getTime();
   return ageMs >= 0 && ageMs < EMA_CANDLE_WAIT_SECONDS * 1000 && ageMs + EMA_CANDLE_RETRY_MS < i.signalMaxAgeSeconds * 1000;
+}
+
+/* ───────────────────────── EMA 200 readiness (operations) ───────────────────────── */
+
+export type EmaReadinessState = 'READY' | 'NO_HISTORY' | 'INSUFFICIENT_HISTORY' | 'STALE_HISTORY' | 'SYNC_FAILURE';
+export interface EmaReadiness {
+  state: EmaReadinessState;
+  /** Consecutive closed candles back from the newest stored one (capped at the evaluation window). */
+  consecutive: number;
+  required: number;
+  latestOpen: string | null;
+  /** Newest bar that should be closed and stored by now. */
+  expectedOpen: string;
+  /** Closed bars between the newest stored one and the expected one. */
+  behindBars: number;
+  /** Open time of the first missing bar walking back, when the run is shorter than required. */
+  gapAt: string | null;
+}
+
+/**
+ * Would an EMA 200 signal on the most recent closed bar find its history now? The newest stored
+ * closed candle may trail the expected one by one bar (the exchange publishes a bar a few seconds
+ * after its close, and the signal path waits for it); more than that is stale. Same rule as
+ * evaluation: consecutive closed candles of the contract's own source only.
+ */
+export function emaReadiness(i: { candles: Pick<Candle, 'openTime' | 'closed'>[]; expectedOpen: Date; intervalMs: number; syncFailing?: boolean; period?: number }): EmaReadiness {
+  const period = i.period ?? EMA_PERIOD;
+  const closed = new Set(i.candles.filter((c) => c.closed && c.openTime.getTime() <= i.expectedOpen.getTime()).map((c) => c.openTime.getTime()));
+  const latest = closed.size ? Math.max(...closed) : null;
+  const base = { required: period, expectedOpen: i.expectedOpen.toISOString() };
+  if (latest === null) return { ...base, state: i.syncFailing ? 'SYNC_FAILURE' : 'NO_HISTORY', consecutive: 0, latestOpen: null, behindBars: 0, gapAt: null };
+  let consecutive = 0;
+  let t = latest;
+  while (closed.has(t) && consecutive < EMA_MAX_WINDOW) {
+    consecutive += 1;
+    t -= i.intervalMs;
+  }
+  const behindBars = Math.max(0, Math.round((i.expectedOpen.getTime() - latest) / i.intervalMs));
+  const state: EmaReadinessState = behindBars > 1 ? (i.syncFailing ? 'SYNC_FAILURE' : 'STALE_HISTORY') : consecutive < period ? 'INSUFFICIENT_HISTORY' : 'READY';
+  return { ...base, state, consecutive, latestOpen: new Date(latest).toISOString(), behindBars, gapAt: consecutive < period && consecutive < EMA_MAX_WINDOW ? new Date(t).toISOString() : null };
 }
 
 /* ───────────────────────── Deterministic fixtures ───────────────────────── */

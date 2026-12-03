@@ -1141,6 +1141,8 @@ export const marketFeedStatus = pgTable(
     lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
     /** Newest closed bar open synced, per interval: {"5": iso, "15": iso}. */
     lastCandleOpen: jsonb('last_candle_open'),
+    /** Closed-candle sync outcome per interval: {"5": {lastAttemptAt, lastSuccessAt, lastError, lastErrorAt}}. */
+    candleSync: jsonb('candle_sync'),
     consecutiveFailures: integer('consecutive_failures').notNull().default(0),
     nextRetryAt: timestamp('next_retry_at', { withTimezone: true }),
     lastError: text('last_error'),

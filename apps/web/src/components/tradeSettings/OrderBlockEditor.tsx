@@ -476,7 +476,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           )}
           {version && (
             <p className="rounded-lg bg-inset px-3 py-2 text-xs text-muted" data-testid="strategy-summary">
-              {indicatorText(version)} · EMA filter {version.emaFilter === 'OFF' ? 'off' : '200'} · Opposite signal: {OPPOSITE_LABELS[version.oppositePolicy]} · Signal max age {version.signalMaxAgeSeconds}s. Published by the administrator; a version never changes after publishing.
+              {indicatorText(version)} · <span data-testid="strategy-ema">EMA 200 filter {version.emaFilter === 'OFF' ? 'off' : 'on'} (set by the administrator for this version)</span> · Opposite signal: {OPPOSITE_LABELS[version.oppositePolicy]} · Signal max age {version.signalMaxAgeSeconds}s. Published by the administrator; a version never changes after publishing.
             </p>
           )}
           <SegmentedControl<Direction>
