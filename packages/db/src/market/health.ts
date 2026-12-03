@@ -1,7 +1,21 @@
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
-import { Decimal, FEED_POLICY, FEED_STATE_TEXT, isForeignPublicSource, quoteAgeState, quoteSourceLabel, type FeedState } from '@trendpilot/domain';
+import { and, desc, eq, isNull, lte, sql } from 'drizzle-orm';
+import {
+  candleSyncFailing,
+  Decimal,
+  EMA_MAX_WINDOW,
+  emaReadiness,
+  FEED_POLICY,
+  FEED_STATE_TEXT,
+  isForeignPublicSource,
+  newestClosedBarOpen,
+  quoteAgeState,
+  quoteSourceLabel,
+  type CandleSyncRecord,
+  type EmaReadiness,
+  type FeedState
+} from '@trendpilot/domain';
 import type { Executor } from '../client';
-import { instruments, marketFeedEvents, marketFeedStatus, marketQuotes, serviceHeartbeats } from '../schema';
+import { instruments, marketCandles, marketFeedEvents, marketFeedStatus, marketQuotes, orderBlocks, serviceHeartbeats, strategyVersions } from '../schema';
 import type { TickerStreamStatus } from './mexcWs';
 
 /** Admin read model for MKT-02 feed health. Contract-level only; no investor data. */
@@ -264,4 +278,67 @@ export async function getFeedTransport(db: Executor, now = new Date()): Promise<
     restPausedUntil: d.restPausedUntil ?? null,
     otherInstances: live.filter((r) => r.instance !== h.instance && (r.detail as { role?: string })?.role !== 'standby').map((r) => r.instance)
   };
+}
+
+/* ───────────────────────── EMA 200 candle readiness ───────────────────────── */
+
+export interface CandleReadinessDto {
+  instrumentId: string;
+  exchange: string;
+  symbol: string;
+  exchangeSymbol: string;
+  instrumentStatus: string;
+  interval: '5' | '15';
+  /** Order blocks on this contract whose strategy version uses EMA 200 at this timeframe. */
+  emaBlocks: number;
+  readiness: EmaReadiness;
+  sync: CandleSyncRecord & { failing: boolean };
+}
+
+/**
+ * Admin read model: would an EMA 200 signal on the most recent closed bar find its history now, per
+ * published contract (or one with an EMA 200 order block) and timeframe? Uses the evaluation's own
+ * rule: consecutive closed candles of the contract's own exchange source.
+ */
+export async function listCandleReadiness(db: Executor, now = new Date()): Promise<CandleReadinessDto[]> {
+  const insts = await db.select().from(instruments).orderBy(instruments.exchange, instruments.symbol);
+  const blockRows = await db
+    .select({ instrumentId: orderBlocks.instrumentId, timeframe: strategyVersions.timeframe, n: sql<number>`count(*)`.mapWith(Number) })
+    .from(orderBlocks)
+    .innerJoin(strategyVersions, eq(strategyVersions.id, orderBlocks.strategyVersionId))
+    .where(eq(strategyVersions.emaFilter, 'EMA200'))
+    .groupBy(orderBlocks.instrumentId, strategyVersions.timeframe);
+  const feeds = await db.select().from(marketFeedStatus);
+  const out: CandleReadinessDto[] = [];
+  for (const i of insts) {
+    if (i.exchange === 'LIGHTER' && i.status !== 'PUBLISHED') continue;
+    const blocksFor = (interval: string) => blockRows.filter((b) => b.instrumentId === i.id && b.timeframe === `${interval}m`).reduce((s, b) => s + b.n, 0);
+    if (i.status !== 'PUBLISHED' && !blocksFor('5') && !blocksFor('15')) continue;
+    const feed = feeds.find((f) => f.instrumentId === i.id && f.source === `${i.exchange}_PUBLIC`);
+    for (const interval of ['5', '15'] as const) {
+      const intervalMs = Number(interval) * 60_000;
+      const expectedOpen = newestClosedBarOpen(interval, now.getTime());
+      const rows = await db
+        .select({ openTime: marketCandles.openTime, closed: marketCandles.closed, source: marketCandles.source })
+        .from(marketCandles)
+        .where(and(eq(marketCandles.instrumentId, i.id), eq(marketCandles.interval, interval), lte(marketCandles.openTime, expectedOpen)))
+        .orderBy(desc(marketCandles.openTime))
+        .limit(EMA_MAX_WINDOW);
+      const own = rows.filter((r) => !isForeignPublicSource(i.exchange, r.source));
+      const sync = (feed?.candleSync as Record<string, CandleSyncRecord> | null)?.[interval] ?? {};
+      const failing = candleSyncFailing(sync, now);
+      out.push({
+        instrumentId: i.id,
+        exchange: i.exchange,
+        symbol: i.symbol,
+        exchangeSymbol: i.exchangeSymbol,
+        instrumentStatus: i.status,
+        interval,
+        emaBlocks: blocksFor(interval),
+        readiness: emaReadiness({ candles: own, expectedOpen, intervalMs, syncFailing: failing }),
+        sync: { ...sync, failing }
+      });
+    }
+  }
+  return out;
 }

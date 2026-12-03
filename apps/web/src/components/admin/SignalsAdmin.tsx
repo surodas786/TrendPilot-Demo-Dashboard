@@ -26,44 +26,93 @@ import { StatusPill } from '../ui/StatusPill';
 import { TextField } from '../ui/TextField';
 
 /**
- * Alert messages to paste into TradingView. Supertrend keeps the original message (no strategy_id);
- * each active Hull Suite package gets its own pair carrying its strategy_id, so its alerts reach only
- * that strategy even on a chart, interval and direction a Supertrend route also uses.
+ * Alert messages to paste into TradingView, per indicator. Supertrend keeps the original message (no
+ * strategy_id). A Hull Suite message carries the chosen package's strategy_id and signal_generator,
+ * so it reaches only that strategy even on a chart, interval and direction a Supertrend route also
+ * uses. The intake validator requires that ID for Hull, so a Hull message is only offered for copy
+ * once a Hull package exists: a placeholder ID would be rejected.
  */
+type Indicator = 'SUPERTREND' | 'HULL_SUITE';
+function TemplateCard({ testId, title, hint, text, copyable = true }: { testId: string; title: string; hint: React.ReactNode; text: string; copyable?: boolean }) {
+  return (
+    <div className="rounded-xl border border-line bg-surface p-4" data-testid={testId}>
+      <p className="text-sm font-semibold text-ink">{title}</p>
+      <p className="mt-0.5 text-xs text-subtle">{hint}</p>
+      <pre className="mt-2 overflow-x-auto rounded-lg bg-inset p-3 text-xs text-ink">{text}</pre>
+      {copyable ? <CopyButtonInline value={text} /> : <p className="mt-2 text-xs text-warn">Create a Hull Suite strategy package first: this message needs its strategy ID.</p>}
+    </div>
+  );
+}
+
+const directionLabel = (a: 'BULLISH_FLIP' | 'BEARISH_FLIP') => (a === 'BULLISH_FLIP' ? 'bullish' : 'bearish');
+
 function AlertTemplates({ packages }: { packages: PackageDto[] }) {
   const hull = packages.filter((p) => p.signalGenerator === 'HULL_SUITE' && !p.archivedAt);
+  const [indicator, setIndicator] = useState<Indicator>('SUPERTREND');
+  const [hullId, setHullId] = useState(hull[0]?.id ?? '');
+  const chosen = hull.find((p) => p.id === hullId) ?? hull[0] ?? null;
   return (
-    <>
-      <section className="grid gap-3 lg:grid-cols-2">
-        {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => (
-          <div key={a} className="rounded-xl border border-line bg-surface p-4" data-testid={`template-supertrend-${a}`}>
-            <p className="text-sm font-semibold text-ink">{a === 'BULLISH_FLIP' ? 'Supertrend · bullish alert message' : 'Supertrend · bearish alert message'}</p>
-            <p className="mt-0.5 text-xs text-subtle">Supertrend alert on a time-based chart, &ldquo;Once Per Bar Close&rdquo;. Reaches Supertrend routes only.</p>
-            <pre className="mt-2 overflow-x-auto rounded-lg bg-inset p-3 text-xs text-ink">{tradingViewAlertTemplate(a)}</pre>
-            <CopyButtonInline value={tradingViewAlertTemplate(a)} />
+    <section className="space-y-3 rounded-xl border border-line bg-surface/40 p-4" data-testid="alert-templates">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-ink">TradingView alert messages</h3>
+          <p className="text-xs text-subtle">Both indicators use the webhook URL above. Choose the indicator the alert is created on, then copy its bullish and bearish messages.</p>
+        </div>
+        <SegmentedControl<Indicator>
+          label="Indicator"
+          value={indicator}
+          onChange={setIndicator}
+          options={[
+            { value: 'SUPERTREND', label: SIGNAL_GENERATOR_LABELS.SUPERTREND },
+            { value: 'HULL_SUITE', label: SIGNAL_GENERATOR_LABELS.HULL_SUITE }
+          ]}
+        />
+      </div>
+      {indicator === 'SUPERTREND' ? (
+        <div className="grid gap-3 lg:grid-cols-2">
+          {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => (
+            <TemplateCard
+              key={a}
+              testId={`template-supertrend-${a}`}
+              title={`Supertrend · ${directionLabel(a)} alert message`}
+              hint={<>Supertrend alert on a time-based chart, &ldquo;Once Per Bar Close&rdquo;. No strategy ID: reaches Supertrend routes only, never a Hull route.</>}
+              text={tradingViewAlertTemplate(a)}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="space-y-3" data-testid="templates-hull">
+          {hull.length > 1 && (
+            <FilterSelect label="Hull Suite strategy package" value={chosen?.id ?? ''} onChange={setHullId} options={hull.map((p) => ({ value: p.id, label: lineageLabel(p) }))} />
+          )}
+          {chosen ? (
+            <p className="text-xs text-subtle">
+              Strategy <span className="text-ink">{chosen.name}</span> · strategy ID <span className="font-mono">{chosen.id}</span>. Alerts with this ID reach only this package&rsquo;s routes.
+            </p>
+          ) : (
+            <p className="rounded-lg border border-warn/40 bg-warn/10 p-2 text-xs text-warn" data-testid="hull-no-package">
+              No Hull Suite strategy package exists yet. Create one in Admin → Strategy Packages (Signal generator: Hull Suite by InSilico), publish a version, add its routes below, then copy these messages.
+            </p>
+          )}
+          <div className="grid gap-3 lg:grid-cols-2">
+            {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => (
+              <TemplateCard
+                key={a}
+                testId={chosen ? `template-${chosen.id}-${a}` : `template-hull-placeholder-${a}`}
+                title={`Hull Suite by InSilico · ${directionLabel(a)} alert message`}
+                hint={
+                  <>
+                    Condition &ldquo;Hull Suite by InSilico&rdquo; → &ldquo;{HULL_CONDITION_TITLES[a]}&rdquo;, trigger &ldquo;Once Per Bar Close&rdquo;, chart timeframe = the version&rsquo;s timeframe, &ldquo;Show Hull MA from X timeframe?&rdquo; off.
+                  </>
+                }
+                text={tradingViewAlertTemplate(a, { id: chosen?.id ?? '<strategy_id of your Hull package>', signalGenerator: 'HULL_SUITE' })}
+                copyable={!!chosen}
+              />
+            ))}
           </div>
-        ))}
-      </section>
-      {hull.map((p) => (
-        <section key={p.id} className="grid gap-3 lg:grid-cols-2" data-testid={`templates-${p.id}`}>
-          {(['BULLISH_FLIP', 'BEARISH_FLIP'] as const).map((a) => {
-            const text = tradingViewAlertTemplate(a, { id: p.id, signalGenerator: p.signalGenerator });
-            return (
-              <div key={a} className="rounded-xl border border-line bg-surface p-4" data-testid={`template-${p.id}-${a}`}>
-                <p className="text-sm font-semibold text-ink">
-                  {p.name} · {a === 'BULLISH_FLIP' ? 'bullish' : 'bearish'} alert message
-                </p>
-                <p className="mt-0.5 text-xs text-subtle">
-                  {SIGNAL_GENERATOR_LABELS.HULL_SUITE} condition &ldquo;{HULL_CONDITION_TITLES[a]}&rdquo;, &ldquo;Once Per Bar Close&rdquo;, chart timeframe (higher timeframe off). Strategy ID {p.id}.
-                </p>
-                <pre className="mt-2 overflow-x-auto rounded-lg bg-inset p-3 text-xs text-ink">{text}</pre>
-                <CopyButtonInline value={text} />
-              </div>
-            );
-          })}
-        </section>
-      ))}
-    </>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -135,6 +184,15 @@ const contractError = (instruments: InstrumentDto[], f: RouteForm) =>
 function RouteFields({ form, setForm, errors, instruments, packages }: { form: RouteForm; setForm: (f: RouteForm) => void; errors: Record<string, string>; instruments: InstrumentDto[]; packages: PackageDto[] }) {
   const pkg = packages.find((p) => p.id === form.packageId);
   const latest = pkg ? latestOf(pkg) : null;
+  // The indicator filters the strategy list: a route's lineage decides which alerts it accepts
+  // (Supertrend: the original message; Hull: messages carrying that package's strategy_id).
+  const [indicatorChoice, setIndicatorChoice] = useState<Indicator>(pkg?.signalGenerator ?? 'SUPERTREND');
+  const indicator: Indicator = pkg?.signalGenerator ?? indicatorChoice;
+  const compatible = packages.filter((p) => p.signalGenerator === indicator && (!p.archivedAt || p.id === form.packageId));
+  const chooseIndicator = (g: Indicator) => {
+    setIndicatorChoice(g);
+    if (pkg?.signalGenerator !== g) setForm({ ...form, packageId: packages.find((p) => p.signalGenerator === g && !p.archivedAt)?.id ?? '' });
+  };
   const contracts = contractsForSource(instruments, form);
   const hasSource = normalizeSource(form.sourceExchange) !== '' && normalizeSource(form.sourceSymbol) !== '';
   // A previous choice never survives a change of source: the contract must be re-chosen for the new chart.
@@ -155,6 +213,15 @@ function RouteFields({ form, setForm, errors, instruments, packages }: { form: R
         <FilterSelect label="Action" value={form.action} onChange={(v) => setForm({ ...form, action: v as SignalAction })} options={SIGNAL_ACTIONS.map((a) => ({ value: a, label: a }))} />
         <SegmentedControl<'ACTIONABLE' | 'INFO_ONLY'> label="Kind" value={form.kind} onChange={(v) => setForm({ ...form, kind: v })} options={[{ value: 'ACTIONABLE', label: 'Actionable' }, { value: 'INFO_ONLY', label: 'Info only' }]} />
       </div>
+      <SegmentedControl<Indicator>
+        label="Indicator (TradingView alert source)"
+        value={indicator}
+        onChange={chooseIndicator}
+        options={[
+          { value: 'SUPERTREND', label: SIGNAL_GENERATOR_LABELS.SUPERTREND },
+          { value: 'HULL_SUITE', label: SIGNAL_GENERATOR_LABELS.HULL_SUITE }
+        ]}
+      />
       <div className="grid gap-3 sm:grid-cols-4">
         <div>
           <FilterSelect
@@ -177,8 +244,16 @@ function RouteFields({ form, setForm, errors, instruments, packages }: { form: R
             label="Strategy lineage"
             value={form.packageId}
             onChange={(v) => setForm({ ...form, packageId: v })}
-            options={packages.filter((p) => !p.archivedAt || p.id === form.packageId).map((p) => ({ value: p.id, label: lineageLabel(p) + (p.archivedAt ? ' (archived)' : '') }))}
+            options={[
+              ...(form.packageId && compatible.some((p) => p.id === form.packageId) ? [] : [{ value: form.packageId, label: compatible.length ? `Select a ${SIGNAL_GENERATOR_LABELS[indicator]} strategy…` : `No ${SIGNAL_GENERATOR_LABELS[indicator]} strategy package`, disabled: true }]),
+              ...compatible.map((p) => ({ value: p.id, label: lineageLabel(p) + (p.archivedAt ? ' (archived)' : '') }))
+            ]}
           />
+          {!compatible.length && (
+            <p className="mt-1 text-xs text-warn" data-testid="route-no-compatible-strategy">
+              No {SIGNAL_GENERATOR_LABELS[indicator]} strategy package exists. Create one in Admin → Strategy Packages first.
+            </p>
+          )}
           {latest && (
             <p className={`mt-1 text-xs ${latest.timeframe === `${form.interval}m` ? 'text-subtle' : 'text-warn'}`} data-testid="form-lineage-timeframe">
               Current version v{latest.version} uses {latest.timeframe}
@@ -415,6 +490,7 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
             <thead className="border-b border-line text-xs text-subtle">
               <tr>
                 <th className="px-4 py-2.5 font-medium">Source</th>
+                <th className="px-4 py-2.5 font-medium">Indicator</th>
                 <th className="px-4 py-2.5 font-medium">Interval</th>
                 <th className="px-4 py-2.5 font-medium">Action</th>
                 <th className="px-4 py-2.5 font-medium">Kind</th>
@@ -429,6 +505,9 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
                 <tr key={r.id} data-testid={`route-${r.sourceSymbol}-${r.interval}-${r.action}${r.package.signalGenerator === 'SUPERTREND' ? '' : `-${r.package.id}`}`}>
                   <td className="px-4 py-2.5 font-mono text-xs text-ink">
                     {r.sourceExchange}:{r.sourceSymbol}
+                  </td>
+                  <td className="px-4 py-2.5" data-testid="route-indicator">
+                    <StatusPill tone={r.package.signalGenerator === 'SUPERTREND' ? 'neutral' : 'accent'}>{SIGNAL_GENERATOR_LABELS[r.package.signalGenerator]}</StatusPill>
                   </td>
                   <td className="px-4 py-2.5 text-muted">{r.interval}m</td>
                   <td className="px-4 py-2.5 text-muted">{r.action}</td>

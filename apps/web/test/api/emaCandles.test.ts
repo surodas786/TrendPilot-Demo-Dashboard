@@ -5,7 +5,7 @@
 // like the live API. The feed, database, dispatch, entry checks and worker jobs are the real ones.
 import { and, desc, eq, like } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BitunixKlineSource, MarketFeed, schema, writeMarketFixture } from '@trendpilot/db';
+import { BitunixKlineSource, listCandleReadiness, MarketFeed, schema, writeMarketFixture } from '@trendpilot/db';
 import { Decimal, EMA_CANDLE_WAIT_SECONDS } from '@trendpilot/domain';
 import * as blocks from '@/app/v1/me/order-blocks/route';
 import * as resume from '@/app/v1/me/order-blocks/[id]/resume/route';
@@ -24,6 +24,8 @@ class BitunixKlineApi {
   publishDelayMs = 2_000;
   /** Open times (ms) the exchange never has. */
   missing = new Set<number>();
+  /** Answer every request with this HTTP status (an outage) instead of data. */
+  failStatus: number | null = null;
   requests: string[] = [];
   now = () => clock.now.getTime();
   close(t: number) {
@@ -36,6 +38,7 @@ class BitunixKlineApi {
     const end = Number(url.searchParams.get('endTime'));
     const limit = Number(url.searchParams.get('limit'));
     this.requests.push(`${symbol} ${url.searchParams.get('interval')} end=${new Date(end).toISOString()} limit=${limit}`);
+    if (this.failStatus) return new Response('upstream error', { status: this.failStatus });
     const data: Record<string, string>[] = [];
     for (let t = Math.floor((end - 1) / ms) * ms; data.length < limit; t -= ms) {
       if (t + ms + this.publishDelayMs > this.now() || this.missing.has(t)) continue; // forming or not yet published
@@ -111,6 +114,17 @@ describe('Bitunix closed-candle sync (EMA 200 history)', () => {
     expect((await eventsOf(xau)).filter((e) => e.kind.startsWith('GAP'))).toHaveLength(0);
   });
 
+  it('Operations readiness: both contracts have 200+ consecutive closed 5m candles through the newest closed bar', async () => {
+    const rows = (await listCandleReadiness(direct.db, clock.now)).filter((r) => r.exchange === 'BITUNIX' && r.interval === '5');
+    for (const id of [xau, xag]) {
+      const r = rows.find((x) => x.instrumentId === id)!;
+      expect(r.readiness.state, r.exchangeSymbol).toBe('READY');
+      expect(r.readiness.consecutive).toBeGreaterThanOrEqual(200);
+      expect(r.sync).toMatchObject({ failing: false, lastError: null });
+      expect(r.sync.lastSuccessAt).toBeTruthy();
+    }
+  });
+
   it('a bar the exchange never publishes is reported once the first minute has passed', async () => {
     const next = BAR.getTime() + M5;
     api.missing.add(next);
@@ -119,6 +133,28 @@ describe('Bitunix closed-candle sync (EMA 200 history)', () => {
     const gaps = (await eventsOf(xau)).filter((e) => e.kind === 'GAP_UNRESOLVED');
     expect(gaps.length).toBe(1);
     expect(((await statusOf(xau))!.lastCandleOpen as Record<string, string>)['5']).toBe(BAR.toISOString());
+  });
+
+  it('a failing candle sync is recorded per timeframe (readiness: sync failure) and cleared by the next successful sync', async () => {
+    api.failStatus = 503;
+    clock.now = new Date(CLOSE + 5 * M5 + 10_000); // several closed bars not yet stored
+    const r = await feed.candleCycle();
+    expect(r.find((x) => x.symbol === 'XAUUSDT')?.error).toMatch(/HTTP 503/);
+    const sync = ((await statusOf(xau))!.candleSync as Record<string, { lastError: string; lastErrorAt: string; lastSuccessAt: string }>)['5']!;
+    expect(sync.lastError).toMatch(/HTTP 503/);
+    expect(Date.parse(sync.lastErrorAt)).toBeGreaterThan(Date.parse(sync.lastSuccessAt));
+    const row = (await listCandleReadiness(direct.db, clock.now)).find((x) => x.instrumentId === xau && x.interval === '5')!;
+    expect(row.readiness.state).toBe('SYNC_FAILURE');
+    expect(row.sync.failing).toBe(true);
+    api.failStatus = null;
+    await feed.candleCycle();
+    const after = (await listCandleReadiness(direct.db, clock.now)).find((x) => x.instrumentId === xau && x.interval === '5')!;
+    expect(after.sync).toMatchObject({ failing: false, lastError: null });
+    expect(after.readiness.behindBars).toBeLessThanOrEqual(1);
+    // The bar the exchange never published (previous test) stays a hole: no invented candle fills it,
+    // so readiness reports the short run and where it breaks until 200 newer bars exist.
+    expect(after.readiness.state).toBe('INSUFFICIENT_HISTORY');
+    expect(after.readiness.gapAt).toBe(new Date(BAR.getTime() + M5).toISOString());
   });
 });
 
@@ -208,11 +244,36 @@ describe('EMA 200 entry evaluation at the signal cutoff', () => {
       signalCutoff: bar.toISOString(),
       latestEligibleCandle: new Date(bar.getTime() - M15).toISOString()
     });
-    expect(d.reasonText).toMatch(/^EMA 200 could not be calculated from aligned closed candles\. The closed candle of the signal bar had not been stored yet/);
+    expect(d.emaDiagnostics).toMatchObject({ category: 'MISSING_ELIGIBLE_CANDLE', categoryLabel: 'Missing eligible candle' });
+    expect(d.reasonText).toMatch(/^EMA 200 could not be calculated from aligned closed candles\. Missing eligible candle: The closed candle of the signal bar had not been stored yet/);
     expect((a!.evaluatedAt.getTime() - close.getTime()) / 1000).toBeGreaterThanOrEqual(EMA_CANDLE_WAIT_SECONDS);
     // The investor sees the explanation in Signals.
     const out = (await call(signalsApi.GET, { path: '/x', cookie: cookies.a })).body.items[0];
     expect(out.entry).toMatchObject({ status: 'SKIPPED', reason: 'EMA_UNAVAILABLE', reasonText: d.reasonText });
+    expect(out.entry.ema).toMatchObject({
+      filter: 'EMA200',
+      diagnostics: { category: 'MISSING_ELIGIBLE_CANDLE', categoryLabel: 'Missing eligible candle', exchange: 'MEXC', instrument: 'BTC_USDT', timeframe: '15m', required: 200, available: 0, signalCutoff: bar.toISOString() }
+    });
+    // B (EMA off) shows the filter as off, not as a failure.
+    const outB = (await call(signalsApi.GET, { path: '/x', cookie: cookies.b })).body.items[0];
+    expect(outB.entry.ema).toMatchObject({ filter: 'OFF', diagnostics: null });
+  });
+
+  it('the candle sync was failing at evaluation: EMA_UNAVAILABLE is classified "Sync failure" with the sync error', async () => {
+    await setup();
+    await writeMarketFixture(direct.db, { instrumentId: BTC, interval: '15', endBarOpen: new Date(bar.getTime() - 6 * M15), count: 260, endClose: '64990', trend: 'UP', quoteAt: clock.now });
+    const errAt = new Date(close.getTime() - 60_000).toISOString();
+    await direct.db
+      .insert(schema.marketFeedStatus)
+      .values({ instrumentId: BTC, source: 'MEXC_PUBLIC', exchangeSymbol: 'BTC_USDT', candleSync: { '15': { lastSuccessAt: new Date(close.getTime() - 3_600_000).toISOString(), lastAttemptAt: errAt, lastError: 'GET kline: HTTP 503', lastErrorAt: errAt } } })
+      .onConflictDoUpdate({ target: [schema.marketFeedStatus.instrumentId, schema.marketFeedStatus.source], set: { candleSync: { '15': { lastSuccessAt: new Date(close.getTime() - 3_600_000).toISOString(), lastAttemptAt: errAt, lastError: 'GET kline: HTTP 503', lastErrorAt: errAt } } } });
+    expect(await deliver('BULLISH_FLIP', bar, '65000.5')).toBe(202);
+    await drain(clock.now);
+    const a = await entryOf(USERS.investorA.email);
+    expect(a).toMatchObject({ status: 'SKIPPED', reason: 'EMA_UNAVAILABLE' });
+    expect((a!.detail as any).emaDiagnostics).toMatchObject({ category: 'SYNC_FAILURE', categoryLabel: 'Sync failure', cause: 'CANDLE_SYNC_FAILURE', lastCandleSync: { lastError: 'GET kline: HTTP 503' } });
+    const out = (await call(signalsApi.GET, { path: '/x', cookie: cookies.a })).body.items[0];
+    expect(out.entry.ema.diagnostics).toMatchObject({ categoryLabel: 'Sync failure', lastSyncError: 'GET kline: HTTP 503' });
   });
 
   it('insufficient warm-up, a missing candle inside the window and stale history each get their own cause (no wait when the signal bar exists)', async () => {

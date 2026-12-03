@@ -1,7 +1,11 @@
 # Hull Suite by InSilico alongside Supertrend
 
-Status (1 Dec 2026): implemented and tested locally on `feature/next-work`, migration `0040_m30_signal_generator`.
-Not deployed. Nothing in this change sends orders, alters Live gates, or changes production settings.
+Status: implemented in 31c56be (1 Dec 2026, migration `0040_m30_signal_generator`). 3 Dec 2026 follow-up: the
+webhook page has an **Indicator** selector (Supertrend | Hull Suite by InSilico) with bullish and bearish messages
+for both, the route form filters strategies by indicator, and the routes table has an Indicator column. Before
+that, Hull messages appeared only after a Hull package had been created, so a portal without one showed only the
+two Supertrend messages. Nothing in this change sends orders, alters Live gates, or changes production settings.
+EMA 200 candle history and diagnostics: see `docs/EMA_200_CANDLES.md`.
 
 ## 1. Audit: where Supertrend was assumed
 
@@ -86,7 +90,11 @@ state. TrendPilot refuses `hullUseHigherTimeframe: true` and stores `hull_use_ht
    (`BULLISH_FLIP`, `BEARISH_FLIP`): source exchange/ticker of the chart, interval, signal contract,
    Strategy lineage = the Hull package (shown as "name (Hull Suite by InSilico) — current vN: 15m").
    Optional Bitunix/Lighter targets work as for Supertrend.
-4. Copy the two messages under "<package> · bullish/bearish alert message" (they contain its strategy ID).
+   In the route form choose **Indicator → Hull Suite by InSilico** first; the Strategy lineage list then shows only
+   Hull packages (and only Supertrend packages for Supertrend).
+4. Under **TradingView alert messages** choose **Indicator → Hull Suite by InSilico** (and the package, when there
+   are several) and copy "Hull Suite by InSilico · bullish/bearish alert message" (they contain its strategy ID).
+   Without a Hull package the messages are shown with a placeholder and cannot be copied: the webhook would reject them.
 
 ## 5. TradingView alert setup (per chart, per direction)
 
@@ -148,7 +156,7 @@ Supertrend messages stay exactly as before (no `strategy_id`).
 ```bash
 git pull
 npm ci
-npm run db:migrate      # applies 0040_m30_signal_generator (additive)
+npm run db:migrate      # applies 0040…0042 as needed (all additive)
 npm run build
 pm2 restart all
 ```

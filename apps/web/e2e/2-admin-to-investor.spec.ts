@@ -182,7 +182,7 @@ test('the investor configures ETH/USDT, previews the order with fixture data and
   await chloe.getByRole('button', { name: 'Add Token' }).click();
   const panel = chloe.getByRole('dialog');
   await panel.getByLabel('Trading pair').selectOption({ label: 'ETH/USDT · MEXC ETH_USDT' });
-  await expect(panel.getByLabel('Strategy').locator('option:checked')).toHaveText(`${PKG} · Supertrend · v1 · 5m`);
+  await expect(panel.getByLabel('Strategy').locator('option:checked')).toContainText(`${PKG} · Supertrend · v1 · 5m · EMA`);
   await panel.getByRole('radio', { name: 'Long only' }).click();
   await panel.getByLabel('Order cost (USDT)').fill('40');
   await panel.getByLabel('Leverage').selectOption('5');

@@ -347,7 +347,7 @@ export const indicatorText = (v: StrategyVersionDto) =>
  * "Supertrend 15m — paper fixture · Supertrend · v2 · 5m": the real generator and timeframe,
  * whatever the package name says.
  */
-export const versionLabel = (v: StrategyVersionDto) => `${v.packageName} · ${SIGNAL_GENERATOR_LABELS[v.signalGenerator]} · v${v.version} · ${v.timeframe}${v.isLatest ? '' : ' (pinned — newer version available)'}${v.packageArchived ? ' (archived)' : ''}`;
+export const versionLabel = (v: StrategyVersionDto) => `${v.packageName} · ${SIGNAL_GENERATOR_LABELS[v.signalGenerator]} · v${v.version} · ${v.timeframe} · ${v.emaFilter === 'EMA200' ? 'EMA 200 on' : 'EMA off'}${v.isLatest ? '' : ' (pinned — newer version available)'}${v.packageArchived ? ' (archived)' : ''}`;
 
 /** Field errors keyed by path; the first message per path wins. */
 export function errorMap(issues: Issue[]): Record<string, string> {
