@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { DomainError, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type StrategyVersionDraft } from '@trendpilot/domain';
+import { adxDefaults, DomainError, type AdxSettings, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type StrategyVersionDraft } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { FIXTURE_LABEL, leverageChoicesFor, type MexcContractFixture } from '../mexcFixtures';
 import { instruments, strategyPackages, strategyVersionInstruments, strategyVersions } from '../schema';
@@ -155,6 +155,8 @@ export interface StrategyVersionDto {
   hull: { variation: HullVariation; source: HullSource; length: number; lengthMultiplier: string; effectiveLength: number; useHigherTimeframe: false } | null;
   permittedDirections: Direction;
   emaFilter: 'OFF' | 'EMA200';
+  /** Optional ADX entry filter (independent of emaFilter); off on every version created before migration 0043. */
+  adxFilter: AdxSettings;
   oppositePolicy: 'KEEP_OPEN' | 'CLOSE_ONLY' | 'CLOSE_AND_REVERSE';
   signalMaxAgeSeconds: number;
   maxPriceDeviationPct: string;
@@ -165,6 +167,25 @@ export interface StrategyVersionDto {
   isLatest: boolean;
   revision: number;
 }
+
+/** The ADX settings stored on a version row (the analysis timeframe is always the version's own). */
+export function adxSettingsOfVersion(v: Pick<typeof strategyVersions.$inferSelect, 'adxEnabled' | 'adxDiLength' | 'adxSmoothing' | 'adxActivationThreshold' | 'adxBlockingThreshold' | 'adxConfirmationBars'>): AdxSettings {
+  return {
+    enabled: v.adxEnabled === true,
+    diLength: v.adxDiLength,
+    adxSmoothing: v.adxSmoothing,
+    activationThreshold: Number(v.adxActivationThreshold),
+    blockingThreshold: Number(v.adxBlockingThreshold),
+    confirmationBars: v.adxConfirmationBars,
+    timeframeMode: 'STRATEGY'
+  };
+}
+
+/** Draft ADX block → columns. Validated by adxSettingsSchema (both enabled and disabled values). */
+const adxColumns = (a: AdxSettings | undefined) => {
+  const s = a ?? adxDefaults();
+  return { adxEnabled: s.enabled, adxDiLength: s.diLength, adxSmoothing: s.adxSmoothing, adxActivationThreshold: String(s.activationThreshold), adxBlockingThreshold: String(s.blockingThreshold), adxConfirmationBars: s.confirmationBars };
+};
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -198,6 +219,7 @@ async function hydrateVersions(db: Executor, rows: { v: typeof strategyVersions.
     hull: hullOf(v),
     permittedDirections: v.permittedDirections,
     emaFilter: v.emaFilter,
+    adxFilter: adxSettingsOfVersion(v),
     oppositePolicy: v.oppositePolicy,
     signalMaxAgeSeconds: v.signalMaxAgeSeconds,
     maxPriceDeviationPct: normDecimal(v.maxPriceDeviationPct),
@@ -261,6 +283,7 @@ const draftColumns = (d: StrategyVersionDraft) => ({
   ...indicatorColumns(d),
   permittedDirections: d.permittedDirections,
   emaFilter: d.emaFilter,
+  ...adxColumns(d.adxFilter),
   oppositePolicy: d.oppositePolicy,
   signalMaxAgeSeconds: d.signalMaxAgeSeconds,
   maxPriceDeviationPct: d.maxPriceDeviationPct

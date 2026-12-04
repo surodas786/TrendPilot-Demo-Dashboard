@@ -7,6 +7,7 @@ import { ENTRY_STEP, evaluateAndReserveEntry, windowOf } from './entry';
 import { resolveAccountVenue } from '../live/liveMode';
 import { refreshLiveBalance } from '../live/liveSync';
 import type { ExecutionVenue } from '../venue/types';
+import { refreshAdxContexts } from '../market/adx';
 
 /**
  * STR-06 close and reverse — the opening leg. Runs only after the closing leg is terminal
@@ -39,10 +40,13 @@ export async function processPaperReverse(db: Db, job: JobRow, now: Date, hooks:
   const { closeIntentId } = job.payload as { closeIntentId: string };
   // Live: current MEXC available-to-open, read before the transaction (a network call).
   const [peek] = await db
-    .select({ mode: orderIntents.mode, ownerId: orderIntents.ownerId, state: orderIntents.state, exchange: paperAccounts.exchange })
+    .select({ mode: orderIntents.mode, ownerId: orderIntents.ownerId, state: orderIntents.state, exchange: paperAccounts.exchange, orderBlockId: orderIntents.orderBlockId })
     .from(orderIntents)
     .innerJoin(paperAccounts, eq(paperAccounts.id, orderIntents.paperAccountId))
     .where(eq(orderIntents.id, closeIntentId));
+  // The opening leg is a new entry: an ADX version's state is brought up to date first (own short
+  // transaction; the close itself never depended on it). Failure → the gate reports a data reason.
+  if (peek) await refreshAdxContexts(db, now, { orderBlockId: peek.orderBlockId }).catch(() => undefined);
   let liveBalance: { equityUsdt: string; availableUsdt: string; refreshedAt: string } | null = null;
   let balanceError: string | null = null;
   if (peek?.mode === 'LIVE' && peek.exchange === 'LIGHTER') {

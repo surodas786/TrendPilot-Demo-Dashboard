@@ -452,7 +452,9 @@ export type EntryInterruption =
   | 'PROTECTION_UNVERIFIED'
   | 'BOOK_UNAVAILABLE'
   | 'ORDER_REJECTED'
-  | 'POST_ONLY_RETRIES_EXHAUSTED';
+  | 'POST_ONLY_RETRIES_EXHAUSTED'
+  /** The strategy version's ADX filter no longer allows new entries (or its data became unavailable). */
+  | 'ADX_ENTRY_BLOCKED';
 
 export const ENTRY_INTERRUPTION_TEXT: Record<EntryInterruption, string> = {
   SUPERSEDED_BY_SIGNAL: 'An opposite signal arrived while the entry was working: the unfilled remainder was cancelled and not sent to market.',
@@ -463,5 +465,6 @@ export const ENTRY_INTERRUPTION_TEXT: Record<EntryInterruption, string> = {
   PROTECTION_UNVERIFIED: 'A partial fill was not confirmed as covered by the stop loss: the remainder was cancelled and the filled part follows the existing protection-failure policy.',
   BOOK_UNAVAILABLE: 'The execution exchange order book could not be read (or was invalid) within the bounded retries: no order was sent.',
   ORDER_REJECTED: 'The exchange rejected the Post Only entry order.',
-  POST_ONLY_RETRIES_EXHAUSTED: 'Every Post Only attempt was rejected because the book moved onto the price; the remainder went to the market fallback check.'
+  POST_ONLY_RETRIES_EXHAUSTED: 'Every Post Only attempt was rejected because the book moved onto the price; the remainder went to the market fallback check.',
+  ADX_ENTRY_BLOCKED: 'The ADX entry filter blocked new entries (or its candle data became unavailable) while the entry was working: the unfilled remainder was cancelled and not sent to market. Any filled part keeps its stop loss and exits.'
 };

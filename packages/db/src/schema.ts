@@ -170,6 +170,16 @@ export const strategyVersions = pgTable(
     hullUseHtf: boolean('hull_use_htf'),
     permittedDirections: direction('permitted_directions').notNull(),
     emaFilter: emaFilter('ema_filter').notNull().default('OFF'),
+    /**
+     * Optional ADX entry filter (migration 0043), independent of emaFilter. Off by default; the other
+     * columns keep their (validated) values while it is off. Timeframe = the version's timeframe.
+     */
+    adxEnabled: boolean('adx_enabled').notNull().default(false),
+    adxDiLength: integer('adx_di_length').notNull().default(14),
+    adxSmoothing: integer('adx_smoothing').notNull().default(14),
+    adxActivationThreshold: numeric('adx_activation_threshold', { precision: 5, scale: 2 }).notNull().default('25'),
+    adxBlockingThreshold: numeric('adx_blocking_threshold', { precision: 5, scale: 2 }).notNull().default('20'),
+    adxConfirmationBars: integer('adx_confirmation_bars').notNull().default(2),
     oppositePolicy: oppositePolicy('opposite_policy').notNull().default('KEEP_OPEN'),
     signalMaxAgeSeconds: integer('signal_max_age_seconds').notNull().default(120),
     maxPriceDeviationPct: numeric('max_price_deviation_pct', { precision: 10, scale: 4 }).notNull().default('0.5'),
@@ -1119,6 +1129,42 @@ export const positionTargets = pgTable(
     check('position_targets_status_valid', sql`${t.status} IN ('PENDING', 'REQUESTED', 'PARTIAL', 'DONE', 'CANCELLED')`),
     check('position_targets_quantities', sql`${t.plannedContracts} >= 0 AND ${t.requestedContracts} >= 0 AND ${t.filledContracts} >= 0 AND ${t.filledContracts} <= ${t.plannedContracts}`)
   ]
+);
+
+/**
+ * ADX entry-permission state per analysis context (migration 0043): strategy version × execution
+ * contract × timeframe, with the candle source and configuration in config_hash. Written only by the
+ * ADX refresh (row lock; last_candle_open makes each closed candle count once across workers).
+ */
+export const adxFilterStates = pgTable(
+  'adx_filter_states',
+  {
+    strategyVersionId: uuid('strategy_version_id')
+      .notNull()
+      .references(() => strategyVersions.id),
+    instrumentId: uuid('instrument_id')
+      .notNull()
+      .references(() => instruments.id),
+    interval: text('interval').notNull(),
+    source: text('source').notNull(),
+    configHash: text('config_hash').notNull(),
+    effectiveFrom: timestamp('effective_from', { withTimezone: true }).notNull(),
+    permission: text('permission').$type<'BLOCKED' | 'ALLOWED'>().notNull().default('BLOCKED'),
+    confirmations: integer('confirmations').notNull().default(0),
+    readiness: text('readiness').$type<'WARMING_UP' | 'READY' | 'UNAVAILABLE'>().notNull().default('WARMING_UP'),
+    readinessCause: text('readiness_cause'),
+    reason: text('reason').notNull().default('ADX_BELOW_ACTIVATION'),
+    lastCandleOpen: timestamp('last_candle_open', { withTimezone: true }),
+    lastAdx: numeric('last_adx', { precision: 12, scale: 6 }),
+    lastPlusDi: numeric('last_plus_di', { precision: 12, scale: 6 }),
+    lastMinusDi: numeric('last_minus_di', { precision: 12, scale: 6 }),
+    lastTransitionAt: timestamp('last_transition_at', { withTimezone: true }),
+    /** Recent observations (newest last, bounded): candle, ADX, state before/after, counted or why not. */
+    history: jsonb('history').notNull().default([]),
+    createdAt: createdAt(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [primaryKey({ columns: [t.strategyVersionId, t.instrumentId, t.interval] })]
 );
 
 /* ─────────────────────── Step 8: MKT-01/02 public market-data feed ─────────────────────── */

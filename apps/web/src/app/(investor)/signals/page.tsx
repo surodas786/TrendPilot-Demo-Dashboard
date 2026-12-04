@@ -13,10 +13,19 @@ export const dynamic = 'force-dynamic';
 const ACTION_LABEL: Record<string, string> = { BULLISH_FLIP: 'Bullish flip', BEARISH_FLIP: 'Bearish flip', CLOSE_LONG: 'Close long', CLOSE_SHORT: 'Close short' };
 
 /** Reason codes with an investor-facing label; others show their code. */
-const REASON_LABEL: Record<string, string> = { OUTSIDE_TRADING_WINDOW: OUTSIDE_WINDOW_TEXT, DAY_DISABLED: 'Day not selected' };
+const REASON_LABEL: Record<string, string> = {
+  OUTSIDE_TRADING_WINDOW: OUTSIDE_WINDOW_TEXT,
+  DAY_DISABLED: 'Day not selected',
+  ADX_WARMING_UP: 'ADX warming up',
+  ADX_DATA_UNAVAILABLE: 'ADX data unavailable',
+  ADX_DATA_STALE: 'ADX data stale',
+  ADX_BELOW_ACTIVATION: 'ADX below activation threshold',
+  ADX_CONFIRMATION_PENDING: 'ADX confirmation pending',
+  ADX_BELOW_BLOCKING_THRESHOLD: 'ADX below blocking threshold'
+};
 const reasonLabel = (code: string | null | undefined) => (code ? (REASON_LABEL[code] ?? code) : '');
 /** An entry cancelled at submission records "<CODE> at submission (…)" on the order. */
-const submissionBlock = (stateReason: string | null | undefined) => (stateReason ? (/^(OUTSIDE_TRADING_WINDOW|DAY_DISABLED) at submission/.exec(stateReason)?.[1] ?? null) : null);
+const submissionBlock = (stateReason: string | null | undefined) => (stateReason ? (/^(OUTSIDE_TRADING_WINDOW|DAY_DISABLED|ADX_[A-Z_]+) at submission/.exec(stateReason)?.[1] ?? null) : null);
 /** The block's own mode as recorded at evaluation: a Live block's order is never labelled Paper. */
 const modeLabel = (mode: 'PAPER' | 'LIVE') => (mode === 'LIVE' ? 'Live' : 'Paper');
 const sideLabel = (side: 'LONG' | 'SHORT' | null) => (side === 'LONG' ? 'Long' : 'Short');
@@ -52,6 +61,23 @@ function EmaLine({ ema, fmt }: { ema: EntryEma; fmt: (iso: string) => string }) 
           {d.lastSyncError ? ` · candle sync error: ${d.lastSyncError}` : ''}
         </span>
       )}
+    </span>
+  );
+}
+
+type EntryAdx = NonNullable<NonNullable<NonNullable<SignalOutcomeDto['entry']>['adx']>>;
+/** The ADX entry filter as applied to this entry: value, candle, state and progress (a block is not always "sideways"). */
+function AdxLine({ adx, fmt }: { adx: EntryAdx; fmt: (iso: string) => string }) {
+  const allowed = adx.reason === 'ADX_ENTRY_ALLOWED';
+  return (
+    <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-adx" data-adx-reason={adx.reason}>
+      ADX filter: on · <span className={allowed ? 'font-semibold text-gain' : 'font-semibold text-warn'}>{allowed ? 'entry allowed' : reasonLabel(adx.reason)}</span>
+      {adx.adx ? ` · ADX ${Number(adx.adx).toFixed(2)}` : ''}
+      {adx.params ? ` (${adx.params.diLength},${adx.params.adxSmoothing}; ≥${adx.params.activationThreshold} activates, <${adx.params.blockingThreshold} blocks)` : ''}
+      {adx.confirmation ? ` · confirmation ${adx.confirmation}` : ''}
+      {adx.candleClose ? ` · candle closed ${fmt(adx.candleClose)}` : ''}
+      {adx.cause ? ` · ${adx.cause}` : ''} · {adx.analysis}
+      {adx.signalSource ? ` · signal ${adx.signalSource}` : ''}
     </span>
   );
 }
@@ -158,6 +184,7 @@ export default async function SignalsPage() {
                       <StatusPill tone="neutral">Entry skipped · {reasonLabel(o.entry.reason)}</StatusPill>
                     )}
                     {o.entry?.ema && <EmaLine ema={o.entry.ema} fmt={fmt} />}
+                    {o.entry?.adx && <AdxLine adx={o.entry.adx} fmt={fmt} />}
                   </td>
                   <td className="px-4 py-2.5 text-xs text-muted">
                     {o.exit ? (

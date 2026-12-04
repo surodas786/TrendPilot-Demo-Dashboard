@@ -164,6 +164,7 @@ const versionSummary = (v: StrategyVersionDto) => ({
   ...(v.hull ? { hull: v.hull } : { atrLength: v.atrLength, atrFactor: v.atrFactor }),
   permittedDirections: v.permittedDirections,
   emaFilter: v.emaFilter,
+  adxFilter: v.adxFilter,
   oppositePolicy: v.oppositePolicy,
   signalMaxAgeSeconds: v.signalMaxAgeSeconds,
   maxPriceDeviationPct: v.maxPriceDeviationPct,
