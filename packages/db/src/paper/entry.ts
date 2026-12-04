@@ -44,6 +44,8 @@ import { newClientOrderId } from './clientOrderId';
 import { makerSupportForAccount } from '../live/makerAvailability';
 import { startMakerEntry } from '../live/makerEntry';
 import { scheduleTakeProfitSync } from '../live/takeProfitLimits';
+import { adxGateFor, adxGateForIntent } from '../market/adx';
+import { adxSettingsOfVersion } from '../repos/catalog';
 
 /**
  * STR-01/02 paper entries from a confirmed flat scope (EXE-01…04, ARC-02).
@@ -123,7 +125,7 @@ function snapshotOf(block: BlockRow, version: VersionRow, side: 'LONG' | 'SHORT'
       /** Order execution in force for this entry (null = market, the behaviour before maker execution). */
       execution: block.execution ?? null
     },
-    strategyVersion: { id: version.id, packageId: version.packageId, signalGenerator: version.signalGenerator, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
+    strategyVersion: { id: version.id, packageId: version.packageId, signalGenerator: version.signalGenerator, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, adxFilter: adxSettingsOfVersion(version), oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
   };
 }
 
@@ -143,7 +145,7 @@ export interface EntryAssessment {
  */
 export async function assessEntry(
   tx: Executor,
-  input: { event: Pick<EventRow, 'interval' | 'barOpenAt' | 'referencePrice'> & Partial<Pick<EventRow, 'instrumentId' | 'sourceExchange' | 'sourceSymbol' | 'routeId'>>; block: BlockRow; version: VersionRow; side: 'LONG' | 'SHORT'; now: Date; account: PaperAccountRow }
+  input: { event: Pick<EventRow, 'interval' | 'barOpenAt' | 'referencePrice'> & Partial<Pick<EventRow, 'id' | 'instrumentId' | 'sourceExchange' | 'sourceSymbol' | 'routeId' | 'barCloseAt'>>; block: BlockRow; version: VersionRow; side: 'LONG' | 'SHORT'; now: Date; account: PaperAccountRow }
 ): Promise<EntryAssessment> {
   const { event, block, version, side, now, account } = input;
   const [inst] = await tx.select().from(instruments).where(eq(instruments.id, block.instrumentId));
@@ -196,6 +198,25 @@ export async function assessEntry(
   // candle from another exchange's feed is dropped, so a gap blocks the filtered entry.
   const emaCandles = version.emaFilter === 'EMA200' ? (await loadClosedCandles(tx, block.instrumentId, event.interval, event.barOpenAt)).filter((c) => !isForeignPublicSource(inst!.exchange, c.source ?? '')) : [];
   const ema = version.emaFilter === 'EMA200' ? emaAtSignalBar(emaCandles, event.barOpenAt, Number(event.interval) * 60_000) : null;
+  // Optional ADX strength filter: read-only from the persisted per-context state (refreshed once per
+  // closed candle by the worker and right before dispatch). Off = no ADX read at all. The decision
+  // must include the signal bar's own closed candle; never an unfinished or later-only candle.
+  const adx = version.adxEnabled
+    ? await adxGateFor(tx, {
+        version,
+        instrument: { id: inst!.id, exchange: inst!.exchange, exchangeSymbol: inst!.exchangeSymbol },
+        now,
+        requiredOpen: event.barOpenAt,
+        context: {
+          signalEventId: event.id ?? null,
+          signalSource: event.sourceExchange && event.sourceSymbol ? `${event.sourceExchange}:${event.sourceSymbol}` : null,
+          signalDirection: side,
+          signalBarOpen: event.barOpenAt.toISOString(),
+          signalBarClose: (event.barCloseAt ?? new Date(event.barOpenAt.getTime() + Number(event.interval) * 60_000)).toISOString(),
+          accountRef: account.id
+        }
+      })
+    : null;
   // Currency of the TradingView reference: that of the route's own (primary) contract, which the
   // source chart is configured for. Without the route's contract (preflight), the block's own.
   let referenceCurrency: string | null = inst!.quote;
@@ -222,6 +243,7 @@ export async function assessEntry(
     referencePrice: event.referencePrice,
     quote,
     ema,
+    adx,
     spec: instrumentSpec(inst!),
     priceComparison: { referenceCurrency, venueCurrency: inst!.quote, mode: block.mode === 'LIVE' ? 'LIVE' : 'PAPER' },
     account: { availableUsdt },
@@ -229,6 +251,8 @@ export async function assessEntry(
     trailingConversionRequired: block.trailingConversionRequired,
     now
   });
+  // Every decision of an ADX version records the ADX outcome, also when an earlier check stopped it.
+  if (adx && !result.ok && !(result.detail as Record<string, unknown>).adx) Object.assign(result.detail as Record<string, unknown>, { adx: adx.detail });
   // Signal logs: which exchange, contract and price source the decision used, and for feed problems
   // whether a price never arrived (feed off / not covering this contract) or is only stale.
   if (!result.ok && (result.reason === 'FEED_STALE' || result.reason === 'PRICE_DEVIATION')) {
@@ -749,6 +773,14 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
       await completeJob(tx, job);
       return { kind: 'stopped' as const, intent, reason: gate.reason };
     }
+    // ADX (only when the pinned version has it on): permission is rechecked right before a new entry
+    // is sent. Blocked or unavailable data cancels this entry; the signal is never queued for later.
+    const adx = await adxGateForIntent(tx, intent, now);
+    if (adx && !adx.pass) {
+      await release(tx, intent, 'CANCELLED', `${adx.reason} at submission`, now);
+      await completeJob(tx, job);
+      return { kind: 'stopped' as const, intent, reason: adx.reason };
+    }
     // MKT-02 and slippage policy at submission.
     const q = await latestQuote(tx, intent.instrumentId, now);
     const fresh = q && now.getTime() - q.asOf.getTime() <= PAPER_POLICY.maxQuoteAgeSeconds * 1000;
@@ -797,7 +829,7 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
   if (step.kind === 'stopped')
     return {
       intentId,
-      state: step.intent.state === 'INTENT' ? (step.reason === 'VENUE_UNAVAILABLE' ? 'REJECTED' : step.reason === 'DAY_DISABLED' || step.reason === 'OUTSIDE_TRADING_WINDOW' ? 'CANCELLED' : 'EXPIRED') : step.intent.state,
+      state: step.intent.state === 'INTENT' ? (step.reason === 'VENUE_UNAVAILABLE' ? 'REJECTED' : step.reason === 'DAY_DISABLED' || step.reason === 'OUTSIDE_TRADING_WINDOW' || step.reason.startsWith('ADX_') ? 'CANCELLED' : 'EXPIRED') : step.intent.state,
       reason: step.reason,
       reconciled: false
     };

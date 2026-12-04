@@ -302,6 +302,13 @@
       "when": 1796256000000,
       "tag": "0042_m32_candle_sync_status",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1796342400000,
+      "tag": "0043_m33_adx_entry_filter",
+      "breakpoints": true
     }
   ]
 }

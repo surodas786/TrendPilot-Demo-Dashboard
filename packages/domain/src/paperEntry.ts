@@ -1,6 +1,7 @@
 import { Decimal } from './decimal';
 import type { MarketSource } from './marketFeed';
 import { applyEmaFilter, type EmaResult } from './market';
+import { ADX_REASON_TEXT, type AdxGateResult } from './adx';
 import { PLATFORM_CEILINGS, type OrderBlockSettings } from './orderBlock';
 import { previewOrder, type ContractSpec, type SidePreview } from './preview';
 
@@ -40,7 +41,14 @@ export type EntryReason =
   | 'EXCHANGE_NOT_ENABLED'
   | 'CONTRACT_DISABLED'
   | 'ACCOUNT_CURRENCY_MISMATCH'
-  | 'PRICE_COMPARISON_UNAVAILABLE';
+  | 'PRICE_COMPARISON_UNAVAILABLE'
+  /** Optional ADX entry filter (only when enabled on the strategy version). */
+  | 'ADX_WARMING_UP'
+  | 'ADX_DATA_UNAVAILABLE'
+  | 'ADX_DATA_STALE'
+  | 'ADX_BELOW_ACTIVATION'
+  | 'ADX_CONFIRMATION_PENDING'
+  | 'ADX_BELOW_BLOCKING_THRESHOLD';
 
 export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   PRICE_COMPARISON_UNAVAILABLE: "The TradingView reference price and this exchange's price are in different currencies and no approved comparison exists for this mode, so the price-deviation check cannot run. The entry was not opened.",
@@ -61,7 +69,13 @@ export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   RISK_LIMIT: 'One of your risk limits would be exceeded.',
   PROTECTION_FAILED: 'A valid stop loss could not be attached to the opening order.',
   INSUFFICIENT_MARGIN: 'Your available balance (Paper, or the synced MEXC balance in Live) cannot cover the margin and fees.',
-  LIVE_NOT_ELIGIBLE: 'This Live entry is not allowed right now (see the Live reason). Paper is unaffected.'
+  LIVE_NOT_ELIGIBLE: 'This Live entry is not allowed right now (see the Live reason). Paper is unaffected.',
+  ADX_WARMING_UP: ADX_REASON_TEXT.ADX_WARMING_UP,
+  ADX_DATA_UNAVAILABLE: ADX_REASON_TEXT.ADX_DATA_UNAVAILABLE,
+  ADX_DATA_STALE: ADX_REASON_TEXT.ADX_DATA_STALE,
+  ADX_BELOW_ACTIVATION: ADX_REASON_TEXT.ADX_BELOW_ACTIVATION,
+  ADX_CONFIRMATION_PENDING: ADX_REASON_TEXT.ADX_CONFIRMATION_PENDING,
+  ADX_BELOW_BLOCKING_THRESHOLD: ADX_REASON_TEXT.ADX_BELOW_BLOCKING_THRESHOLD
 };
 
 export interface PaperQuote {
@@ -80,6 +94,11 @@ export interface EntryInput {
   referencePrice: string;
   quote: PaperQuote | null;
   ema: EmaResult | null;
+  /**
+   * ADX entry gate, evaluated by the caller from the persisted per-context state. Null/absent = the
+   * filter is off (no ADX dependency). Independent of EMA: each enabled filter must pass on its own.
+   */
+  adx?: AdxGateResult | null;
   spec: ContractSpec;
   account: { availableUsdt: string };
   exposure: { openPositionInScope: boolean; unresolvedIntentInScope: boolean; openPositionsForOwner: number };
@@ -158,10 +177,14 @@ export function evaluatePaperEntry(i: EntryInput): EntryEvaluation {
   checks.spreadPct = spreadPct.toFixed(4);
   checks.deviationPct = devPct.toFixed(4);
 
-  // STR-09 EMA filter (Off bypasses).
+  // STR-09 EMA filter (Off bypasses) and the optional ADX strength filter. Both are recorded; an
+  // enabled filter must pass independently (one filter never overrides the other's failure).
   const ema = applyEmaFilter(i.version.emaFilter, i.side, i.ema);
   checks.ema = ema.detail;
-  if (!ema.pass) return { ok: false, reason: ema.reason, detail: ema.detail };
+  const adx = i.adx ?? null;
+  if (adx) checks.adx = adx.detail;
+  if (!ema.pass) return { ok: false, reason: ema.reason, detail: { ...ema.detail, ...(adx ? { adx: adx.detail } : {}) } };
+  if (adx && !adx.pass) return { ok: false, reason: adx.reason, detail: { adx: adx.detail, emaCheck: ema.detail } };
 
   // EXE-01 sizing from the executable side of the fresh quote.
   const quote = { bid: i.quote.bid, ask: i.quote.ask, mark: i.quote.mark, asOf: i.quote.asOf.toISOString(), source };

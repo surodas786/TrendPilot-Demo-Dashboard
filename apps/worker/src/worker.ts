@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { sql } from 'drizzle-orm';
-import { BitunixAccountSupervisor, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
+import { BitunixAccountSupervisor, refreshAdxContexts, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
 import { assertLiveTransportAllowed } from '@trendpilot/domain';
 
 /**
@@ -220,6 +220,26 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
   };
   const lighterTimer = opts.processJobs === false || lighterMode === 'off' ? null : setInterval(() => (lighterBusy = lighterBusy.then(syncLighter)), Number(env.LIGHTER_SYNC_MS ?? 60_000));
   if (lighterTimer) log(`Lighter account sync: on (verified mainnet connections with Live on or managed exposure)${lighterTestnet ? '; LIGHTER_TESTNET enabled (isolated test setup; testnet is never scheduled)' : ''}`);
+  // ADX entry filter: once per newly completed candle, also when no signal arrives (only versions with
+  // ADX on and in use; nothing runs otherwise). Own loop and own short transactions: a failure here
+  // never delays jobs, exits or risk monitoring; the entry gate then reports a data reason.
+  let adxBusy: Promise<void> = Promise.resolve();
+  const adxErrors = new Map<string, string>();
+  const refreshAdx = async () => {
+    if (stopping) return;
+    try {
+      const r = await refreshAdxContexts(handle.db, clock());
+      for (const o of r.outcomes) if (o.counted || o.processed) log(`adx ${o.strategyVersionId} ${o.instrumentId} ${o.interval}m: ${o.readiness}${o.cause ? `(${o.cause})` : ''} ${o.permission} ${o.confirmations} adx=${o.adx ?? '-'} candle=${o.lastCandleOpen ?? '-'} counted=${o.counted}`);
+      for (const e of r.errors) {
+        if (adxErrors.get(e.context) === e.error) continue; // log changes, not every identical failure
+        adxErrors.set(e.context, e.error);
+        log(`adx refresh ${e.context} failed: ${e.error}`);
+      }
+    } catch (e) {
+      log(`adx refresh failed: ${(e as Error).message}`);
+    }
+  };
+  const adxTimer = opts.processJobs === false ? null : setInterval(() => (adxBusy = adxBusy.then(refreshAdx)), Number(env.ADX_REFRESH_MS ?? 5_000));
   const pruneStart = opts.processJobs === false ? null : setTimeout(() => void prune(), 60_000);
   const pruneTimer = opts.processJobs === false ? null : setInterval(() => void prune(), 3_600_000);
 
@@ -232,6 +252,7 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       if (syncTimer) clearInterval(syncTimer);
       if (bitunixTimer) clearInterval(bitunixTimer);
       if (lighterTimer) clearInterval(lighterTimer);
+      if (adxTimer) clearInterval(adxTimer);
       clearInterval(beatTimer);
       if (pruneStart) clearTimeout(pruneStart);
       if (pruneTimer) clearInterval(pruneTimer);
@@ -240,6 +261,7 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       await syncBusy;
       await bitunixBusy;
       await lighterBusy;
+      await adxBusy;
       await bitunix?.stop();
       await markStopped(handle.db, 'worker', workerId).catch(() => undefined);
       await handle.close();

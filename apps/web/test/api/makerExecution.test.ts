@@ -6,7 +6,7 @@
 // opposite signal and stop-out during a pending entry, restart / duplicate nudges, split TP legs with
 // partial fills and a refused child, already-executable targets, urgent exits while legs rest,
 // cleanup, investor isolation, and the unchanged market path with the flag off.
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   BitunixQuoteWriter,
@@ -364,6 +364,27 @@ describe('maker-first entry', () => {
     expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: [{ clientId: limit!.clientOrderId }] });
     expect(await execOf(intent.id)).toMatchObject({ phase: 'COMPLETE', abandonReason: 'SUPERSEDED_BY_SIGNAL', skipReason: 'SUPERSEDED_BY_SIGNAL' });
     expect((await direct.db.select().from(schema.positions).where(eq(schema.positions.openIntentId, intent.id)))[0]).toMatchObject({ contracts: '0.001000000000' });
+  });
+
+  it('ADX blocks (or its data becomes unavailable) while the entry works: the remainder is cancelled, the filled part is kept and protected', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    await step(2);
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'LIMIT_WORKING' });
+    // The entry's pinned version now has the ADX filter on with no usable state (e.g. its candles
+    // stopped): the next step must stop adding exposure.
+    const adxVersion = await publishVersion({ instrumentIds: [BTC, bxInstrument], adxFilter: { enabled: true, diLength: 14, adxSmoothing: 14, activationThreshold: 25, blockingThreshold: 20, confirmationBars: 2, timeframeMode: 'STRATEGY' } });
+    await direct.db.execute(sql`UPDATE order_intents SET settings_snapshot = jsonb_set(settings_snapshot, '{strategyVersion,id}', to_jsonb(${adxVersion}::text)) WHERE id = ${intent.id}`);
+    x.fillDuringCancel = '0.0005';
+    await settle();
+    await step(50);
+    expect(market(x)).toHaveLength(0);
+    expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: [{ clientId: limit!.clientOrderId }] });
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'COMPLETE', abandonReason: 'ADX_ENTRY_BLOCKED', skipReason: 'ADX_ENTRY_BLOCKED' });
+    // The fill that raced the cancel is reconciled and booked with the rest; the stop covers it.
+    expect(await openPos(idA)).toMatchObject({ contracts: '0.001500000000', protectionStatus: 'PROTECTED' });
   });
 
   it('the filled part stopped out while the remainder was pending: the remainder is cancelled and can never reopen the position', async () => {

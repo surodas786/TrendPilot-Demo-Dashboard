@@ -11,6 +11,7 @@ import { PAPER_FUNDING_JOB, processPaperFunding, type FundingSummary } from '../
 import { signalCandlePending } from '../paper/market';
 import { MAKER_ENTRY_JOB, processMakerEntry, supersedeMakerEntries, type MakerEntryStep } from '../live/makerEntry';
 import { processTakeProfitLimits, TP_LIMIT_JOB, type TakeProfitSyncSummary } from '../live/takeProfitLimits';
+import { refreshAdxContexts } from '../market/adx';
 
 /**
  * Signal routing worker step (SIG-04/05, ARC-01). For one accepted event, every matching Paper
@@ -203,12 +204,13 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
 
       // STR-01/02: a bullish flip can open a Long, a bearish flip a Short, from a confirmed flat scope.
       if (screenStatus === 'READY_FOR_EVALUATION' && result.side && !reversing.has(c.block.id)) {
-        // EMA 200 needs the signal bar's own closed candle, which the exchange's kline API and the
-        // candle sync deliver a few seconds after the bar closes, i.e. often after the alert. While
+        // EMA 200 and ADX need the signal bar's own closed candle, which the exchange's kline API and
+        // the candle sync deliver a few seconds after the bar closes, i.e. often after the alert. While
         // the bounded wait allows, leave this entry for the next run instead of recording
-        // EMA_UNAVAILABLE (an entry already decided in an earlier run is not affected: it is returned as is).
+        // EMA_UNAVAILABLE / ADX_DATA_UNAVAILABLE (an entry already decided in an earlier run is not
+        // affected: it is returned as is). Exits above never wait.
         if (
-          c.version.emaFilter === 'EMA200' &&
+          (c.version.emaFilter === 'EMA200' || c.version.adxEnabled) &&
           emaCandleWaitAllowed({ barCloseAt: event.barCloseAt, now, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds }) &&
           (await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt)) &&
           !(await entryDecided(tx, event.id, c.block.id))
@@ -290,6 +292,7 @@ export async function processNextJob(
       return { job: ref, outcome: 'DONE', tick };
     }
     const { eventId } = job.payload as { eventId: string };
+    await refreshAdxForEvent(db, eventId, now);
     const summary = await db.transaction(async (tx) => {
       const s = await dispatchSignalEvent(tx, eventId, now, opts.hooks);
       // Fenced: if the lease expired and another worker reclaimed the job, this rolls back.
@@ -301,6 +304,22 @@ export async function processNextJob(
     if (e instanceof FenceLostError) return { job: ref, outcome: 'FENCE_LOST', error: e.message };
     const r = await failJob(db, job, e, leaseNow);
     return { job: ref, outcome: r, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * Brings the ADX state of the contexts this event can open entries in up to date with the newest
+ * closed candles, in short transactions of their own BEFORE the dispatch transaction (which then only
+ * reads it). No ADX-enabled version in scope = one cheap query and nothing else. A failure here never
+ * fails the dispatch: an out-of-date state blocks only ADX entries (data reason); exits are unaffected.
+ */
+export async function refreshAdxForEvent(db: Db, eventId: string, now: Date): Promise<void> {
+  try {
+    const [event] = await db.select({ instrumentId: signalEvents.instrumentId, targets: signalEvents.targetInstrumentIds, packageId: signalEvents.packageId, disposition: signalEvents.disposition }).from(signalEvents).where(eq(signalEvents.id, eventId));
+    if (!event || event.disposition !== 'DISPATCH') return;
+    await refreshAdxContexts(db, now, { instrumentIds: [event.instrumentId, ...(event.targets ?? [])], packageId: event.packageId });
+  } catch {
+    // The worker loop refreshes again; the entry gate reports stale data meanwhile.
   }
 }
 
@@ -365,6 +384,24 @@ export interface SignalOutcomeDto {
         latestEligibleCandle: string | null;
         lastSyncError: string | null;
       } | null;
+    } | null;
+    /**
+     * The ADX entry filter as recorded with the decision (null when the version has ADX off or the
+     * decision predates it). Recorded separately from EMA; `reason` is machine-readable.
+     */
+    adx?: {
+      reason: string;
+      cause: string | null;
+      adx: string | null;
+      confirmation: string;
+      permission: string;
+      readiness: string;
+      candleOpen: string | null;
+      candleClose: string | null;
+      decisionAt: string | null;
+      analysis: string;
+      signalSource: string | null;
+      params: { diLength: number; adxSmoothing: number; activationThreshold: number; blockingThreshold: number; confirmationBars: number } | null;
     } | null;
     /**
      * Prices behind this entry decision, kept apart: the TradingView reference (source chart), the
@@ -470,9 +507,11 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
       ema?: string;
       close?: string;
       checks?: {
-        ema?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string }; quote?: { bid?: string; ask?: string; mark?: string; asOf?: string; source?: string; currency?: string; priceTypes?: string }; reference?: { currency?: string | null }; comparison?: { policy?: string; note?: string }; deviationPct?: string };
+        ema?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string }; quote?: { bid?: string; ask?: string; mark?: string; asOf?: string; source?: string; currency?: string; priceTypes?: string }; reference?: { currency?: string | null }; comparison?: { policy?: string; note?: string }; deviationPct?: string; adx?: Record<string, unknown> };
       referenceCurrency?: string | null;
       venueCurrency?: string;
+      emaCheck?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string };
+      adx?: Record<string, unknown>;
     };
     const q = detail.checks?.quote;
     const trim = (v: string | null | undefined) => (v ? v.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '') : null);
@@ -482,8 +521,27 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
       comparison: detail.checks?.comparison?.policy ? { policy: detail.checks.comparison.policy, note: detail.checks.comparison.note ?? null, deviationPct: detail.checks.deviationPct ?? null } : null,
       fill: e.fillPrice && e.openedAt ? { price: trim(e.fillPrice)!, at: e.openedAt.toISOString(), simulated: o.mode !== 'LIVE' } : null
     };
-    // EMA_FILTERED / EMA_UNAVAILABLE keep the EMA detail at the top level; approvals under checks.ema.
-    const emaSrc = detail.checks?.ema ?? (detail.emaFilter ? detail : null);
+    // EMA_FILTERED / EMA_UNAVAILABLE keep the EMA detail at the top level; approvals under checks.ema;
+    // an ADX skip keeps the EMA result under emaCheck.
+    const emaSrc = detail.checks?.ema ?? (detail.emaFilter ? detail : (detail.emaCheck ?? null));
+    const ax = (detail.checks?.adx ?? detail.adx ?? null) as (Record<string, unknown> & { adxFilter?: string }) | null;
+    const adx: NonNullable<SignalOutcomeDto['entry']>['adx'] =
+      ax && ax.adxFilter === 'ON'
+        ? {
+            reason: String(ax.adxReason ?? ''),
+            cause: (ax.cause as string | null) ?? null,
+            adx: (ax.adx as string | null) ?? null,
+            confirmation: String(ax.confirmation ?? ''),
+            permission: String(ax.permission ?? ''),
+            readiness: String(ax.readiness ?? ''),
+            candleOpen: (ax.adxCandleOpen as string | null) ?? null,
+            candleClose: (ax.adxCandleClose as string | null) ?? null,
+            decisionAt: (ax.decisionAt as string | null) ?? null,
+            analysis: `${String(ax.analysisExchange ?? '')}:${String(ax.analysisSymbol ?? '')} ${String(ax.timeframe ?? '')} (${String(ax.candleSource ?? ax.analysisSource ?? '')})`,
+            signalSource: (ax.signalSource as string | null) ?? null,
+            params: (ax.params as NonNullable<NonNullable<SignalOutcomeDto['entry']>['adx']>['params']) ?? null
+          }
+        : null;
     const dg = detail.emaDiagnostics;
     const ema: NonNullable<SignalOutcomeDto['entry']>['ema'] = emaSrc?.emaFilter
       ? {
@@ -512,6 +570,7 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
       ...o,
       entry: {
         ema,
+        adx,
         prices,
         status: e.d.status as 'ENTRY_APPROVED' | 'SKIPPED',
         reason: e.d.reason,

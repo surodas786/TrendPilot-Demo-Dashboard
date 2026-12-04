@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { Decimal, percentDistance, positiveDecimal } from './decimal';
 import { DIRECTIONS } from './orderBlock';
+import { adxDefaults, adxSettingsSchema } from './adx';
 
 /** CFG-02 strategy package versions and UI-05 trading pairs (admin configuration). */
 
@@ -81,6 +82,11 @@ const versionCommon = {
   oppositePolicy: z.enum(OPPOSITE_POLICIES),
   signalMaxAgeSeconds: z.number().int().min(10).max(3600),
   maxPriceDeviationPct: percentDistance.refine((v) => new Decimal(v).lte(10), 'At most 10%.'),
+  /**
+   * Optional ADX entry filter, independent of emaFilter. Omitted (older clients) = off with the
+   * defaults; when sent, every value is validated (also while disabled), never silently defaulted.
+   */
+  adxFilter: adxSettingsSchema.default(adxDefaults),
   /** Approved contract mappings: pairs this version may trade. */
   instrumentIds: z.array(z.uuid()).min(1, 'Approve at least one pair.').max(50)
 };
@@ -126,6 +132,7 @@ export const PAPER_TEMPLATE: Omit<SupertrendVersionDraft, 'instrumentIds'> = {
   atrFactor: '3',
   permittedDirections: 'BOTH',
   emaFilter: 'OFF',
+  adxFilter: adxDefaults(),
   oppositePolicy: 'KEEP_OPEN',
   signalMaxAgeSeconds: 120,
   maxPriceDeviationPct: '0.5'
