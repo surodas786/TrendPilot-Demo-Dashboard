@@ -45,6 +45,8 @@ export const api = {
   resumeBlock: (id: string, revision: number) => request<OrderBlockDto>('POST', `/v1/me/order-blocks/${id}/resume`, { revision }),
   closePosition: (id: string, idempotencyKey: string) =>
     request<{ commandId: string; positionId: string; state: string; replayed: boolean }>('POST', `/v1/me/positions/${id}/close`, { idempotencyKey }),
+  closeCommand: (commandId: string) =>
+    request<{ id: string; state: string; reference: string; exchangeOrderId: string | null; outcome: { phase: string; message: string; sentToExchange: boolean | null; retryAllowed: boolean } }>('GET', `/v1/me/commands/${commandId}`),
   previewDraft: <T>(body: unknown) => request<T>('POST', '/v1/me/order-blocks/preview', { body }),
   executionSupport: (instrumentId: string, mode: 'PAPER' | 'LIVE') =>
     request<{ exchange: string; entry: { available: boolean; reason: string | null }; takeProfit: { available: boolean; reason: string | null } }>('GET', `/v1/me/order-blocks/execution-support?instrumentId=${encodeURIComponent(instrumentId)}&mode=${mode}`)

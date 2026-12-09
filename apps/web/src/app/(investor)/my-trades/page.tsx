@@ -245,7 +245,7 @@ export default async function MyTradesPage({ searchParams }: { searchParams: Pro
                     <Link href={`/my-trades/${p.id}`} className="block text-sm font-semibold text-accent hover:underline">
                       Details
                     </Link>
-                    {p.venueSync?.closeState !== 'FILLS_PENDING' && <ClosePositionButton positionId={p.id} symbol={p.symbol} side={p.side} contracts={p.contracts} />}
+                    {p.venueSync?.closeState !== 'FILLS_PENDING' && <ClosePositionButton positionId={p.id} symbol={p.symbol} side={p.side} contracts={p.contracts} mode={p.mode} exchange={p.exchange} />}
                   </td>
                 </tr>
               ))}

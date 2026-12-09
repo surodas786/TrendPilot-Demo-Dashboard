@@ -28,7 +28,15 @@ export interface MockOrder {
 }
 
 export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequester {
-  orders = new Map<string, MockOrder>(); // by clientId
+  orders = new Map<string, MockOrder>(); // by clientId (the first order with it)
+  /** Every accepted order, including repeats of a clientId (production Bitunix, 7 Dec 2026). */
+  allOrders: MockOrder[] = [];
+  /** true: a repeated clientId is ACCEPTED as a new order (no 30042), as Bitunix did on 7 Dec 2026. */
+  acceptsDuplicateClientIds = false;
+  /** Remaining get_order_detail reads BY CLIENT ID that answer "not found" although the order exists (by orderId it is found). */
+  clientLookupLag = 0;
+  /** true: every opening order gets its own Hedge leg (seen on production: three SHORT legs for three orders). */
+  separateLegs = false;
   posts: Record<string, unknown>[] = [];
   settings: Record<string, { marginMode: string; longLeverage: number; shortLeverage: number }> = {};
   fillPrice: Record<string, string> = { BTCUSDT: '64000', XAUUSDT: '3866.2' };
@@ -61,6 +69,10 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
   override reset(): void {
     super.reset();
     this.orders.clear();
+    this.allOrders = [];
+    this.acceptsDuplicateClientIds = false;
+    this.clientLookupLag = 0;
+    this.separateLegs = false;
     this.posts = [];
     this.settings = {};
     this.next = {};
@@ -76,6 +88,34 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
 
   setSettings(symbol: string, s: { marginMode?: string; longLeverage?: number; shortLeverage?: number } = {}): void {
     this.settings[symbol] = { marginMode: s.marginMode ?? 'ISOLATION', longLeverage: s.longLeverage ?? 10, shortLeverage: s.shortLeverage ?? 10 };
+  }
+
+  legsOf(symbol: string, side: 'LONG' | 'SHORT') {
+    return [...this.positions.values()].filter((p) => p.symbol === symbol && p.side === side);
+  }
+
+  /**
+   * The investor closes a leg on the Bitunix website (not via TrendPilot): a reduce-only market order
+   * with its own (non-TrendPilot) clientId, its trade in history, and the leg moved to history when flat.
+   * `listTrades: false` = Bitunix has not listed the trade yet (flat snapshot only).
+   */
+  closeLegManually(positionId: string, o: { qty?: string; price: string; fee?: string; listTrades?: boolean }): MockOrder {
+    const pos = this.positions.get(positionId)!;
+    const qty = D(o.qty ?? pos.qty);
+    const now = this.nowMs();
+    const side = pos.side === 'LONG' ? 'SELL' : 'BUY';
+    const order: MockOrder = { orderId: String(900_000_000_000 + this.seq++), clientId: `web-${this.seq}`, symbol: pos.symbol, side, tradeSide: 'CLOSE', orderType: 'MARKET', qty: qty.toFixed(), tradeQty: qty.toFixed(), price: o.price, status: 'FILLED', positionId, ctime: now, mtime: now };
+    this.allOrders.push(order);
+    const pnl = D(o.price).minus(pos.avgOpenPrice ?? o.price).times(qty).times(pos.side === 'LONG' ? 1 : -1);
+    if (o.listTrades !== false)
+      this.trades.push({ tradeId: String(800_000_000_000 + this.seq++), orderId: order.orderId, positionId, symbol: pos.symbol, side, qty: qty.toFixed(), price: o.price, fee: o.fee ?? qty.times(o.price).times('0.0006').toFixed(), realizedPNL: pnl.isZero() ? '0.0000001' : pnl.toFixed(), reduceOnly: true, clientId: order.clientId, ctime: now });
+    pos.qty = D(pos.qty).minus(qty).toFixed();
+    pos.mtime = now;
+    if (D(pos.qty).isZero()) {
+      this.closeOnExchange(positionId, { closePrice: o.price, mtime: now });
+      this.tpsl = this.tpsl.filter((t) => t.positionId !== positionId);
+    }
+    return order;
   }
 
   legOf(symbol: string, side: 'LONG' | 'SHORT') {
@@ -95,7 +135,11 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
           this.detailFailures -= 1;
           throw new BitunixPrivateError('GET get_order_detail: network error', 'NETWORK');
         }
-        const o = params.clientId ? this.orders.get(String(params.clientId)) : [...this.orders.values()].find((x) => x.orderId === params.orderId);
+        if (params.clientId && this.clientLookupLag > 0) {
+          this.clientLookupLag -= 1;
+          throw new BitunixPrivateError('GET get_order_detail: Order not found, please try it later (code 20007)', 'API', 20007);
+        }
+        const o = params.clientId ? this.orders.get(String(params.clientId)) : (this.allOrders.find((x) => x.orderId === params.orderId) ?? [...this.orders.values()].find((x) => x.orderId === params.orderId));
         if (!o) throw new BitunixPrivateError('GET get_order_detail: Order not found, please try it later (code 20007)', 'API', 20007);
         const { tradeSide: _t, positionId: _p, ...rest } = o;
         if (this.detailPending > 0) {
@@ -152,7 +196,7 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
     if (n.timeout === 'BEFORE_ACCEPT') throw new BitunixPrivateError('POST place_order: timed out', 'TIMEOUT');
     if (n.rejectCode) throw new BitunixPrivateError(`POST place_order: rejected (code ${n.rejectCode})`, 'API', n.rejectCode);
     const clientId = String(body.clientId);
-    if (this.orders.has(clientId)) throw new BitunixPrivateError('POST place_order: Client ID duplicate (code 30042)', 'API', 30042);
+    if (this.orders.has(clientId) && !this.acceptsDuplicateClientIds) throw new BitunixPrivateError('POST place_order: Client ID duplicate (code 30042)', 'API', 30042);
     const symbol = String(body.symbol);
     const side = body.side as 'BUY' | 'SELL';
     const tradeSide = body.tradeSide as 'OPEN' | 'CLOSE';
@@ -176,9 +220,10 @@ export class MockBitunixExchange extends MockBitunix implements BitunixOrderRequ
       order.slPrice = String(body.slPrice);
       order.slStopType = String(body.slStopType);
     }
-    this.orders.set(clientId, order);
+    if (!this.orders.has(clientId)) this.orders.set(clientId, order);
+    this.allOrders.push(order);
     if (filled.gt(0)) {
-      let pos = tradeSide === 'OPEN' ? this.legOf(symbol, legSide) : this.positions.get(order.positionId!);
+      let pos = tradeSide === 'OPEN' ? (this.separateLegs ? undefined : this.legOf(symbol, legSide)) : this.positions.get(order.positionId!);
       if (tradeSide === 'OPEN') {
         if (!pos) {
           pos = { positionId: String(700_000_000_000 + this.seq++), symbol, side: legSide, qty: '0', avgOpenPrice: price, ctime: now, mtime: now };

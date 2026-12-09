@@ -55,6 +55,10 @@ export function ProtectionPill({ h }: { h: Pick<PositionDto, 'status' | 'contrac
   if (h.status !== 'OPEN') return <StatusPill tone="neutral">Closed</StatusPill>;
   if (closedOnMexc(h)) return <StatusPill tone="warn">Closed on {venueName(h)} · fill details pending</StatusPill>;
   if (h.venueSync?.closeState === 'FILLS_PENDING') return <StatusPill tone="warn">{venueName(h)} holds {h.venueSync.contracts} · fill details pending</StatusPill>;
+  // The exchange could not confirm this holding: say so rather than present it as current.
+  if (h.venueSync?.verification === 'NOTHING_MANAGED') return <span data-testid="verification" data-verification="NOTHING_MANAGED"><StatusPill tone="warn">Nothing left open · being reconciled</StatusPill></span>;
+  if (h.venueSync?.verification === 'UNLINKED') return <span data-testid="verification" data-verification="UNLINKED"><StatusPill tone="warn">Not matched to a {venueName(h)} position · unverified</StatusPill></span>;
+  if (h.venueSync?.verification === 'STALE') return <span data-testid="verification" data-verification="STALE"><StatusPill tone="warn">{venueName(h)} not confirmed{h.venueSync.syncedAt ? ` since ${new Date(h.venueSync.syncedAt).toLocaleTimeString()}` : ' yet'} · unverified</StatusPill></span>;
   const covered = h.stop.protection === 'PROTECTED' && h.stop.contracts !== null && new Decimal(h.stop.contracts).eq(h.contracts);
   if (covered) return <StatusPill tone="gain">Protected</StatusPill>;
   if (h.stop.protection === 'PENDING') return <StatusPill tone="warn">Verifying stop</StatusPill>;

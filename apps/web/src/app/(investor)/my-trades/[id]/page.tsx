@@ -67,7 +67,7 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
       )}
       {t.status !== 'CLOSED' && !fillsPending && (
         <div>
-          <ClosePositionButton positionId={t.id} symbol={t.symbol} side={t.side} contracts={t.contracts} />
+          <ClosePositionButton positionId={t.id} symbol={t.symbol} side={t.side} contracts={t.contracts} mode={t.mode} exchange={t.exchange} />
         </div>
       )}
       <div className="grid gap-4 lg:grid-cols-2">

@@ -4,6 +4,7 @@ import { assertLiveTransportAllowed, exchangeLabel } from '@trendpilot/domain';
 import type { Db, Executor } from './client';
 import { exchangeConnections, jobs, marketQuotes, serviceHeartbeats, users } from './schema';
 import { getLiveControl } from './live/liveMode';
+import { assessLiveReconciliation, reconciliationIssueText } from './live/reconciliationHealth';
 import { listFeedEvents, listFeedHealth, type FeedEventDto, type FeedHealthDto } from './market/health';
 
 /**
@@ -207,5 +208,12 @@ export async function getOperationsStatus(db: Db, now: Date = new Date(), env: R
   if (jobsDto.dead > 0) alerts.push({ level: 'ERROR', message: `${jobsDto.dead} job(s) failed permanently (DEAD). See recent failures.` });
   if (jobsDto.oldestDueSeconds !== null && jobsDto.oldestDueSeconds > 60) alerts.push({ level: 'WARN', message: `Job backlog: oldest due job waiting ${jobsDto.oldestDueSeconds} s.` });
 
+  // Live reconciliation monitor: freshness, stream health, quantity agreement and stuck records.
+  try {
+    const rec = await assessLiveReconciliation(db, now);
+    for (const i of rec.issues) alerts.push({ level: i.level, message: `Reconciliation ${reconciliationIssueText(i)}` });
+  } catch (e) {
+    alerts.push({ level: 'WARN', message: `Reconciliation monitor failed: ${(e as Error).message}` });
+  }
   return { checkedAt: now.toISOString(), mode: live.platformEnabled && liveOrderTransport === 'enabled' ? 'PAPER_AND_LIVE' : 'PAPER', liveOrderTransport, live, database, services, serviceSummary, jobs: jobsDto, feed: { contracts, events }, alerts };
 }

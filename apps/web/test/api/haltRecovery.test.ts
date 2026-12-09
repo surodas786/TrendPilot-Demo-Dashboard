@@ -191,16 +191,21 @@ describe('automatic recovery of a temporary halt', () => {
     expect(r).toMatchObject({ connectionId: c0.id, outcome: 'WAITING', note: expect.stringContaining(intent!.clientOrderId) });
     expect((await connOf(idA)).haltRecoveryNote).toContain('SUBMITTING');
 
-    // A signal during the halt is skipped (LIVE_ACCOUNT_HALTED) — the other investor is unaffected.
+    // A signal during the halt is skipped — the other investor is unaffected. The in-doubt order is
+    // still unresolved on this contract (it is never resent, only settled from Bitunix's records), so
+    // the skip names that first.
     const during = await signal('SHORT', [idA, idB]);
-    expect(during.out[idA]).toMatchObject({ status: 'SKIPPED', reason: 'LIVE_NOT_ELIGIBLE' });
+    expect(during.out[idA]).toMatchObject({ status: 'SKIPPED', reason: 'ORDER_UNCERTAIN' });
     expect(during.out[idB]).toMatchObject({ status: 'ENTRY_APPROVED' });
     await drain(clock.now);
     await closeAll(idB);
 
-    // Bitunix never received it: after the grace period the intent is rejected, its reservation released once.
-    await settle(60);
-    expect((await intents(idA)).find((i) => i.id === intent!.id)).toMatchObject({ state: 'REJECTED' });
+    // Bitunix never received it. An entry is never resent on Bitunix (it accepts repeated client IDs,
+    // 7 Dec 2026): the job waits (bounded), hands over, and the private sync settles it from Bitunix's
+    // records as not at the venue, releasing its reservation once.
+    for (let m = 0; m < 17; m++) await settle(60);
+    await sync(idA);
+    expect((await intents(idA)).find((i) => i.id === intent!.id)).toMatchObject({ state: 'EXPIRED' });
     // Still halted until a sync after the halt confirms the account.
     const synced = (await connOf(idA)).lastSyncOkAt!;
     expect(synced.getTime()).toBeGreaterThan(0);

@@ -29,7 +29,8 @@ import {
   type Weekday
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
-import { enqueueJob, completeJob, type JobRow } from '../jobs';
+import { enqueueJob, completeJob, deferJob, type JobRow } from '../jobs';
+import { ACK_RECHECK_MS, ACK_WAIT_MS, acceptanceEvidence } from '../live/orderEvidence';
 import { entryExecutions, fills, instruments, marketFeedStatus, marketQuotes, orderBlocks, orderIntents, positions, positionTargets, signalDecisions, signalEvents, strategyVersions } from '../schema';
 import { accountExchangeFor, availableOf, book, lockPaperAccount, type PaperAccountRow } from './accounts';
 import { latestQuote, loadClosedCandles } from './market';
@@ -861,18 +862,54 @@ export async function noteAttempt(db: Executor, intentId: string, e: unknown, no
     .where(eq(orderIntents.id, intentId));
 }
 
+/**
+ * An entry that must not be sent again and is not readable yet. Within ACK_WAIT_MS the job re-checks
+ * every ACK_RECHECK_MS without spending attempts. After that: on a venue with an exchange
+ * reconciliation (Bitunix: reconcileBitunixIntents in every private sync) the job hands the intent
+ * over and completes; otherwise the normal retry policy applies (never a resend).
+ */
+async function awaitExchange(db: Db, job: JobRow, intent: IntentRow, venue: ExecutionVenue, now: Date, waitedMs: number, evidence: string | null): Promise<SubmitSummary> {
+  const why = evidence ?? 'the venue does not reject a repeated client ID, so an entry is never resent';
+  if (waitedMs < ACK_WAIT_MS) {
+    const note = `${now.toISOString()} AWAITING_EXCHANGE: ${intent.clientOrderId} not readable yet after ${Math.round(waitedMs / 1000)} s; never resent (${why})`;
+    await db.transaction(async (tx) => {
+      await tx.update(orderIntents).set({ lastReconcileAt: now, lastReconcileNote: note.slice(0, 500), updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+      await deferJob(tx, job, new Date(now.getTime() + ACK_RECHECK_MS), note);
+    });
+    return { intentId: intent.id, state: 'SUBMITTING', reason: 'AWAITING_EXCHANGE', reconciled: false };
+  }
+  if (venue.resubmitsUncertainOpen === false) {
+    const note = `${now.toISOString()} HANDED_TO_EXCHANGE_RECONCILIATION after ${Math.round(waitedMs / 1000)} s: settled from exchange evidence by the private sync (${why})`;
+    await db.transaction(async (tx) => {
+      await tx.update(orderIntents).set({ lastReconcileAt: now, lastReconcileNote: note.slice(0, 500), updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+      await completeJob(tx, job);
+    });
+    return { intentId: intent.id, state: 'SUBMITTING', reason: 'HANDED_TO_EXCHANGE_RECONCILIATION', reconciled: false };
+  }
+  throw new AwaitingReconciliation(intent.clientOrderId, waitedMs);
+}
+
 async function submitOrReconcile(db: Db, job: JobRow, step: { kind: 'submit' | 'reconcile'; intent: IntentRow; quote?: Awaited<ReturnType<typeof latestQuote>> }, venue: ExecutionVenue, now: Date, hooks: SubmitHooks): Promise<SubmitSummary> {
   const intent = step.intent;
   let sim: SimResult | null = null;
   let reconciled = false;
   if (step.kind === 'reconcile') {
-    // ARC-02: an earlier attempt may have reached the venue. Look it up before sending anything.
-    sim = await venue.lookupOrder(intent.clientOrderId, intent.instrumentId);
+    // ARC-02: an earlier attempt may have reached the venue. Look it up before sending anything
+    // (by client ID, and by the exchange order ID when TrendPilot already learned it).
+    const [fresh] = await db.select().from(orderIntents).where(eq(orderIntents.id, intent.id));
+    const cur = fresh ?? intent;
+    sim = await venue.lookupOrder(intent.clientOrderId, intent.instrumentId, { exchangeOrderId: cur.exchangeOrderId });
     reconciled = sim !== null;
-    // A live venue may not show an accepted order at once: absence counts only after its grace period.
-    const grace = (venue as { reconcileGraceMs?: number }).reconcileGraceMs ?? 0;
-    const waited = now.getTime() - (intent.submittedAt?.getTime() ?? 0);
-    if (!sim && grace > 0 && waited < grace) throw new AwaitingReconciliation(intent.clientOrderId, waited);
+    if (!sim) {
+      const grace = (venue as { reconcileGraceMs?: number }).reconcileGraceMs ?? 0;
+      const waited = now.getTime() - (intent.submittedAt?.getTime() ?? 0);
+      // Never resend an order the exchange already acknowledged, nor any entry on a venue that does
+      // not reject a repeated client ID (7 Dec 2026: three Bitunix fills for one intent).
+      const evidence = await acceptanceEvidence(db, cur);
+      if (evidence || venue.resubmitsUncertainOpen === false) return awaitExchange(db, job, cur, venue, now, waited, evidence);
+      // A live venue may not show an accepted order at once: absence counts only after its grace period.
+      if (grace > 0 && waited < grace) throw new AwaitingReconciliation(intent.clientOrderId, waited);
+    }
   }
   if (!sim) {
     const [inst] = await db.select().from(instruments).where(eq(instruments.id, intent.instrumentId));
