@@ -26,6 +26,7 @@ import {
   isTradableExchange,
   PAPER_POLICY,
   type EntryReason,
+  type AdxGateResult,
   type Weekday
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
@@ -46,6 +47,8 @@ import { makerSupportForAccount } from '../live/makerAvailability';
 import { startMakerEntry } from '../live/makerEntry';
 import { scheduleTakeProfitSync } from '../live/takeProfitLimits';
 import { adxGateFor, adxGateForIntent } from '../market/adx';
+import { dmiGateFor } from '../market/dmiFilter';
+import { observeCandidate } from '../market/adxObservation';
 import { adxSettingsOfVersion } from '../repos/catalog';
 
 /**
@@ -137,6 +140,8 @@ export interface EntryAssessment {
   live: LiveEligibility | null;
   /** Balance the sizing was checked against (Live: capped by MEXC's synced available-to-open). */
   availableUsdt: string;
+  /** The trend strength and direction filter outcome (always evaluated when the version reached it). */
+  adx?: AdxGateResult | null;
 }
 
 /**
@@ -199,25 +204,39 @@ export async function assessEntry(
   // candle from another exchange's feed is dropped, so a gap blocks the filtered entry.
   const emaCandles = version.emaFilter === 'EMA200' ? (await loadClosedCandles(tx, block.instrumentId, event.interval, event.barOpenAt)).filter((c) => !isForeignPublicSource(inst!.exchange, c.source ?? '')) : [];
   const ema = version.emaFilter === 'EMA200' ? emaAtSignalBar(emaCandles, event.barOpenAt, Number(event.interval) * 60_000) : null;
-  // Optional ADX strength filter: read-only from the persisted per-context state (refreshed once per
-  // closed candle by the worker and right before dispatch). Off = no ADX read at all. The decision
-  // must include the signal bar's own closed candle; never an unfinished or later-only candle.
-  const adx = version.adxEnabled
-    ? await adxGateFor(tx, {
-        version,
-        instrument: { id: inst!.id, exchange: inst!.exchange, exchangeSymbol: inst!.exchangeSymbol },
-        now,
-        requiredOpen: event.barOpenAt,
-        context: {
-          signalEventId: event.id ?? null,
-          signalSource: event.sourceExchange && event.sourceSymbol ? `${event.sourceExchange}:${event.sourceSymbol}` : null,
-          signalDirection: side,
-          signalBarOpen: event.barOpenAt.toISOString(),
-          signalBarClose: (event.barCloseAt ?? new Date(event.barOpenAt.getTime() + Number(event.interval) * 60_000)).toISOString(),
-          accountRef: account.id
-        }
-      })
-    : null;
+  // Trend strength and direction filter. ONE validated settings snapshot of the pinned version is used
+  // for the whole decision. OFF: no candle read (recorded as FILTER_DISABLED). FIXED / CONDITIONAL:
+  // evaluated on the signal bar's own completed candle and the completed candles before it.
+  // LEGACY_HYSTERESIS (ADX on before migration 0044): read-only from the persisted per-context state,
+  // which must include the signal bar's own closed candle. Never an unfinished or later-only candle.
+  const adxSettings = adxSettingsOfVersion(version);
+  const signalSource = event.sourceExchange && event.sourceSymbol ? `${event.sourceExchange}:${event.sourceSymbol}` : null;
+  const adx =
+    adxSettings.mode === 'LEGACY_HYSTERESIS'
+      ? await adxGateFor(tx, {
+          version,
+          instrument: { id: inst!.id, exchange: inst!.exchange, exchangeSymbol: inst!.exchangeSymbol },
+          now,
+          requiredOpen: event.barOpenAt,
+          context: {
+            mode: 'LEGACY_HYSTERESIS',
+            signalEventId: event.id ?? null,
+            signalSource,
+            signalDirection: side,
+            signalBarOpen: event.barOpenAt.toISOString(),
+            signalBarClose: (event.barCloseAt ?? new Date(event.barOpenAt.getTime() + Number(event.interval) * 60_000)).toISOString(),
+            accountRef: account.id
+          }
+        })
+      : await dmiGateFor(tx, {
+          settings: adxSettings,
+          instrument: { id: inst!.id, exchange: inst!.exchange, exchangeSymbol: inst!.exchangeSymbol },
+          interval: event.interval,
+          side,
+          signalBarOpen: event.barOpenAt,
+          now,
+          context: { signalEventId: event.id ?? null, signalSource, strategyVersionId: version.id, strategyVersion: version.version, orderBlockId: block.id }
+        });
   // Currency of the TradingView reference: that of the route's own (primary) contract, which the
   // source chart is configured for. Without the route's contract (preflight), the block's own.
   let referenceCurrency: string | null = inst!.quote;
@@ -318,14 +337,26 @@ export async function assessEntry(
     result.ok && block.mode === 'LIVE'
       ? await liveEntryEligibility(tx, { ownerId: block.ownerId, instrumentId: block.instrumentId, contracts: result.sizing.contracts, price: result.sizing.entryPrice, leverage: block.leverage, openContracts: '0' })
       : null;
-  return { result, live, availableUsdt };
+  return { result, live, availableUsdt, adx };
 }
 
-/** Phase 1. Called only for blocks that passed the routing screen; runs in the dispatch transaction. */
-export async function evaluateAndReserveEntry(
-  tx: Executor,
-  input: { event: EventRow; block: BlockRow; version: VersionRow; side: 'LONG' | 'SHORT'; now: Date; extraDetail?: Record<string, unknown> }
-): Promise<EntryOutcome> {
+type EntryInputRow = { event: EventRow; block: BlockRow; version: VersionRow; side: 'LONG' | 'SHORT'; now: Date; extraDetail?: Record<string, unknown> };
+
+/**
+ * Phase 1. Called only for blocks that passed the routing screen; runs in the dispatch transaction.
+ * Afterwards, when the version has an enabled observation candidate, the candidate's hypothetical
+ * filter outcome is recorded apart (never an order; a failure there never affects this entry).
+ */
+export async function evaluateAndReserveEntry(tx: Executor, input: EntryInputRow): Promise<EntryOutcome> {
+  let assessed: EntryAssessment | null = null;
+  const outcome = await reserveEntry(tx, input, (a) => {
+    assessed = a;
+  });
+  if (assessed) await observeCandidate(tx, { event: input.event, block: input.block, version: input.version, side: input.side, now: input.now, active: (assessed as EntryAssessment).adx ?? null, outcome });
+  return outcome;
+}
+
+async function reserveEntry(tx: Executor, input: EntryInputRow, onAssessed: (a: EntryAssessment) => void): Promise<EntryOutcome> {
   const { event, block, version, side, now } = input;
   const extra = input.extraDetail ?? {};
   const [existing] = await tx
@@ -354,7 +385,9 @@ export async function evaluateAndReserveEntry(
     return { status: 'SKIPPED', reason: 'EXCHANGE_NOT_ENABLED' };
   }
   const account = await lockPaperAccount(tx, block.ownerId, block.mode, accountExchangeFor(block.mode, instEx?.exchange, { lighterLive }), { lighterLiveLedger: lighterLive });
-  const { result, live } = await assessEntry(tx, { event, block, version, side, now, account });
+  const assessment = await assessEntry(tx, { event, block, version, side, now, account });
+  onAssessed(assessment);
+  const { result, live } = assessment;
 
   const base = { eventId: event.id, ownerId: block.ownerId, orderBlockId: block.id, strategyVersionId: block.strategyVersionId, step: ENTRY_STEP, evaluatedAt: now, correlationId: event.correlationId };
   if (!result.ok) {

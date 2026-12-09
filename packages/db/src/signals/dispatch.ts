@@ -12,6 +12,7 @@ import { signalCandlePending } from '../paper/market';
 import { MAKER_ENTRY_JOB, processMakerEntry, supersedeMakerEntries, type MakerEntryStep } from '../live/makerEntry';
 import { processTakeProfitLimits, TP_LIMIT_JOB, type TakeProfitSyncSummary } from '../live/takeProfitLimits';
 import { refreshAdxContexts } from '../market/adx';
+import { adxModeOfVersion } from '../repos/catalog';
 
 /**
  * Signal routing worker step (SIG-04/05, ARC-01). For one accepted event, every matching Paper
@@ -204,13 +205,13 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
 
       // STR-01/02: a bullish flip can open a Long, a bearish flip a Short, from a confirmed flat scope.
       if (screenStatus === 'READY_FOR_EVALUATION' && result.side && !reversing.has(c.block.id)) {
-        // EMA 200 and ADX need the signal bar's own closed candle, which the exchange's kline API and
+        // EMA 200 and the ADX/DI filter (any mode but OFF) need the signal bar's own closed candle, which the exchange's kline API and
         // the candle sync deliver a few seconds after the bar closes, i.e. often after the alert. While
         // the bounded wait allows, leave this entry for the next run instead of recording
         // EMA_UNAVAILABLE / ADX_DATA_UNAVAILABLE (an entry already decided in an earlier run is not
         // affected: it is returned as is). Exits above never wait.
         if (
-          (c.version.emaFilter === 'EMA200' || c.version.adxEnabled) &&
+          (c.version.emaFilter === 'EMA200' || adxModeOfVersion(c.version) !== 'OFF') &&
           emaCandleWaitAllowed({ barCloseAt: event.barCloseAt, now, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds }) &&
           (await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt)) &&
           !(await entryDecided(tx, event.id, c.block.id))
@@ -402,6 +403,21 @@ export interface SignalOutcomeDto {
       analysis: string;
       signalSource: string | null;
       params: { diLength: number; adxSmoothing: number; activationThreshold: number; blockingThreshold: number; confirmationBars: number } | null;
+      /** LEGACY_HYSTERESIS, FIXED or CONDITIONAL (absent on decisions recorded before migration 0044 = legacy). */
+      mode?: string;
+      /** FIXED / CONDITIONAL: the readable explanation, every failed condition and the DI values (full precision). */
+      readable?: string | null;
+      failed?: string[];
+      filterPassed?: boolean;
+      plusDi?: number | null;
+      minusDi?: number | null;
+      adxHistory?: { candleOpen: string; adx: number }[];
+      range?: string | null;
+      risingRequired?: boolean;
+      risingPassed?: boolean | null;
+      diRequired?: boolean;
+      diPassed?: boolean | null;
+      settings?: Record<string, unknown> | null;
     } | null;
     /**
      * Prices behind this entry decision, kept apart: the TradingView reference (source chart), the
@@ -525,9 +541,39 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
     // an ADX skip keeps the EMA result under emaCheck.
     const emaSrc = detail.checks?.ema ?? (detail.emaFilter ? detail : (detail.emaCheck ?? null));
     const ax = (detail.checks?.adx ?? detail.adx ?? null) as (Record<string, unknown> & { adxFilter?: string }) | null;
+    const perSignal = ax && (ax.mode === 'FIXED' || ax.mode === 'CONDITIONAL');
     const adx: NonNullable<SignalOutcomeDto['entry']>['adx'] =
-      ax && ax.adxFilter === 'ON'
+      ax && ax.adxFilter === 'ON' && perSignal
         ? {
+            mode: String(ax.mode),
+            reason: String(ax.filterReason ?? ''),
+            cause: (ax.cause as string | null) ?? null,
+            adx: ax.adx === null || ax.adx === undefined ? null : String(ax.adx),
+            confirmation: '',
+            permission: '',
+            readiness: '',
+            candleOpen: (ax.adxCandleOpen as string | null) ?? null,
+            candleClose: (ax.adxCandleClose as string | null) ?? null,
+            decisionAt: (ax.decisionAt as string | null) ?? null,
+            analysis: `${String(ax.analysisExchange ?? '')}:${String(ax.analysisSymbol ?? '')} ${String(ax.timeframe ?? '')} (${String(ax.candleSource ?? ax.analysisSource ?? '')})`,
+            signalSource: (ax.signalSource as string | null) ?? null,
+            params: null,
+            readable: (ax.readable as string | null) ?? null,
+            failed: (ax.failedConditions as string[] | undefined) ?? [],
+            filterPassed: ax.filterPassed === true,
+            plusDi: (ax.plusDi as number | null | undefined) ?? null,
+            minusDi: (ax.minusDi as number | null | undefined) ?? null,
+            adxHistory: (ax.adxHistory as { candleOpen: string; adx: number }[] | undefined) ?? [],
+            range: (ax.range as string | null | undefined) ?? null,
+            risingRequired: ax.risingRequired === true,
+            risingPassed: (ax.risingPassed as boolean | null | undefined) ?? null,
+            diRequired: ax.diRequired === true,
+            diPassed: (ax.diPassed as boolean | null | undefined) ?? null,
+            settings: (ax.settings as Record<string, unknown> | undefined) ?? null
+          }
+        : ax && ax.adxFilter === 'ON'
+        ? {
+            mode: 'LEGACY_HYSTERESIS',
             reason: String(ax.adxReason ?? ''),
             cause: (ax.cause as string | null) ?? null,
             adx: (ax.adx as string | null) ?? null,

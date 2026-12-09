@@ -21,3 +21,4 @@ export * from './weekdays';
 export * from './tradingWindow';
 export * from './makerExecution';
 export * from './adx';
+export * from './dmiFilter';

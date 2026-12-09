@@ -5,8 +5,11 @@ import {
   FIXTURE_LABEL,
   getDb,
   getInstrument,
+  getObservationConfig,
   getVersion,
   leverageChoicesFor,
+  observationSummary,
+  setObservationConfig,
   MexcPublicClient,
   MEXC_PUBLIC_DEFAULT_BASE_URL,
   pairContractSource,
@@ -17,12 +20,15 @@ import {
   updateInstrument,
   type ContractInfoSource,
   type InstrumentDto,
+  type ObservationConfigDto,
+  type ObservationSummaryDto,
   type PairContract,
   type PairContractSource,
   type PublicUser,
   type StrategyVersionDto
 } from '@trendpilot/db';
 import {
+  adxObservationBodySchema,
   DomainError,
   ErrorCode,
   instrumentCreateSchema,
@@ -206,4 +212,28 @@ export async function publishVersion(admin: PublicUser, id: string, revision: nu
     await recordAudit(tx, { actorUserId: admin.id, action: 'ADMIN_STRATEGY_PUBLISH', targetType: 'strategy_version', targetId: id, result: 'SUCCESS', after: versionSummary(r.after), metadata: { packageId: r.after.packageId }, correlationId });
     return r.after;
   });
+}
+
+/* ───────────── trend filter observation (candidate beside the active configuration) ───────────── */
+
+/** Admin: the observation settings of a version and its decision comparison (never a trade or P&L comparison). */
+export async function getAdxObservation(id: string): Promise<{ config: ObservationConfigDto; summary: ObservationSummaryDto }> {
+  const db = getDb();
+  if (!(await getVersion(db, id))) throw notFound();
+  return { config: await getObservationConfig(db, id), summary: await observationSummary(db, id) };
+}
+
+/** Admin: turn observation on/off or change the candidate. Never affects orders; allowed on published versions. */
+export async function setAdxObservation(admin: PublicUser, id: string, raw: unknown, revision: number | null, correlationId: string): Promise<{ config: ObservationConfigDto; summary: ObservationSummaryDto }> {
+  const r = parseWith(adxObservationBodySchema, raw);
+  if (!r.ok) throw validationError(r.issues);
+  const db = getDb();
+  if (!(await getVersion(db, id))) throw notFound();
+  const config = await db.transaction(async (tx) => {
+    const before = await getObservationConfig(tx, id);
+    const after = await setObservationConfig(tx, { strategyVersionId: id, enabled: r.value.enabled, candidate: r.value.candidate, updatedBy: admin.id, expectedRevision: revision, now: new Date() });
+    await recordAudit(tx, { actorUserId: admin.id, action: 'ADMIN_ADX_OBSERVATION_SET', targetType: 'strategy_version', targetId: id, result: 'SUCCESS', before, after, metadata: { note: 'Observation only: never affects orders.' }, correlationId });
+    return after;
+  });
+  return { config, summary: await observationSummary(db, id) };
 }

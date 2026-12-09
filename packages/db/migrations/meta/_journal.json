@@ -309,6 +309,13 @@
       "when": 1796342400000,
       "tag": "0043_m33_adx_entry_filter",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796428800000,
+      "tag": "0044_m34_adx_di_modes",
+      "breakpoints": true
     }
   ]
 }

@@ -206,7 +206,9 @@ describe('freshness by timeframe', () => {
 
 /* ───────────────────────── settings ───────────────────────── */
 
-const valid: AdxSettings = { enabled: true, diLength: 14, adxSmoothing: 14, activationThreshold: 25, blockingThreshold: 20, confirmationBars: 2, timeframeMode: 'STRATEGY' };
+/** What an older (pre-0044) client sends: enabled only, no mode → LEGACY_HYSTERESIS. */
+const validInput = { enabled: true, diLength: 14, adxSmoothing: 14, activationThreshold: 25, blockingThreshold: 20, confirmationBars: 2, timeframeMode: 'STRATEGY' } as const;
+const valid: AdxSettings = adxSettingsSchema.parse(validInput);
 
 describe('ADX settings validation', () => {
   it('defaults are off with 14/14/25/20/2 and the strategy timeframe', () => {
@@ -220,7 +222,7 @@ describe('ADX settings validation', () => {
   });
 
   it('rejects contradictory thresholds, non-finite numbers, wrong types and out-of-range values', () => {
-    const bad = (patch: Record<string, unknown>) => adxSettingsSchema.safeParse({ ...valid, ...patch }).success;
+    const bad = (patch: Record<string, unknown>) => adxSettingsSchema.safeParse({ ...validInput, ...patch }).success;
     expect(bad({})).toBe(true);
     expect(bad({ blockingThreshold: 25 })).toBe(false); // must be strictly below
     expect(bad({ blockingThreshold: 30 })).toBe(false);
@@ -239,8 +241,8 @@ describe('ADX settings validation', () => {
   });
 
   it('invalid values are rejected also while disabled (never silently replaced by defaults)', () => {
-    expect(adxSettingsSchema.safeParse({ ...valid, enabled: false, blockingThreshold: 40 }).success).toBe(false);
-    expect(adxSettingsSchema.safeParse({ ...valid, enabled: false, activationThreshold: 30, blockingThreshold: 18 }).success).toBe(true);
+    expect(adxSettingsSchema.safeParse({ ...validInput, enabled: false, blockingThreshold: 40 }).success).toBe(false);
+    expect(adxSettingsSchema.safeParse({ ...validInput, enabled: false, activationThreshold: 30, blockingThreshold: 18 }).success).toBe(true);
   });
 
   it('unreadable stored configuration behaves as disabled', () => {

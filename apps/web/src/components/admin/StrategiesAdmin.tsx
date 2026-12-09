@@ -6,11 +6,7 @@ import { ArchiveIcon, ArchiveRestoreIcon, CopyPlusIcon, LockIcon, PencilIcon, Pl
 import { toast } from 'sonner';
 import type { InstrumentDto, PackageDto, StrategyVersionDto } from '@trendpilot/db';
 import {
-  ADX_DEFAULTS,
-  ADX_HELP_TEXT,
-  adxSettingsSchema,
   adxSummary,
-  adxWarmupBars,
   DIRECTIONS,
   EMA_FILTERS,
   EMA_LABELS,
@@ -40,8 +36,9 @@ import { ChipCheckboxGroup } from '../ui/ChipCheckboxGroup';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { StatusPill } from '../ui/StatusPill';
-import { Switch } from '../ui/Switch';
 import { TextField } from '../ui/TextField';
+import { adxBodyOf, adxClientErrors, adxFormFrom, AdxFields, type AdxFormValues } from './AdxFields';
+import { AdxObservationPanel } from './AdxObservationPanel';
 
 const DIRECTION_LABELS: Record<Direction, string> = { LONG_ONLY: 'Long only', SHORT_ONLY: 'Short only', BOTH: 'Long and Short' };
 
@@ -57,13 +54,8 @@ interface Form {
   hullLengthMultiplier: string;
   permittedDirections: Direction;
   emaFilter: EmaFilter;
-  /** ADX entry filter: independent of the EMA trend filter. Text fields keep what the admin typed. */
-  adxEnabled: boolean;
-  adxDiLength: string;
-  adxSmoothing: string;
-  adxActivationThreshold: string;
-  adxBlockingThreshold: string;
-  adxConfirmationBars: string;
+  /** Trend strength and direction filter: independent of the EMA trend filter. Text fields keep what the admin typed. */
+  adx: AdxFormValues;
   oppositePolicy: OppositePolicy;
   signalMaxAgeSeconds: string;
   maxPriceDeviationPct: string;
@@ -81,12 +73,7 @@ const formFrom = (generator: SignalGenerator, v?: StrategyVersionDto, fallbackPa
   hullLengthMultiplier: v?.hull?.lengthMultiplier ?? HULL_DEFAULTS.hullLengthMultiplier,
   permittedDirections: v?.permittedDirections ?? PAPER_TEMPLATE.permittedDirections,
   emaFilter: v?.emaFilter ?? PAPER_TEMPLATE.emaFilter,
-  adxEnabled: v?.adxFilter.enabled ?? ADX_DEFAULTS.enabled,
-  adxDiLength: String(v?.adxFilter.diLength ?? ADX_DEFAULTS.diLength),
-  adxSmoothing: String(v?.adxFilter.adxSmoothing ?? ADX_DEFAULTS.adxSmoothing),
-  adxActivationThreshold: String(v?.adxFilter.activationThreshold ?? ADX_DEFAULTS.activationThreshold),
-  adxBlockingThreshold: String(v?.adxFilter.blockingThreshold ?? ADX_DEFAULTS.blockingThreshold),
-  adxConfirmationBars: String(v?.adxFilter.confirmationBars ?? ADX_DEFAULTS.confirmationBars),
+  adx: adxFormFrom(v?.adxFilter),
   oppositePolicy: v?.oppositePolicy ?? PAPER_TEMPLATE.oppositePolicy,
   signalMaxAgeSeconds: String(v?.signalMaxAgeSeconds ?? PAPER_TEMPLATE.signalMaxAgeSeconds),
   maxPriceDeviationPct: v?.maxPriceDeviationPct ?? PAPER_TEMPLATE.maxPriceDeviationPct,
@@ -100,61 +87,29 @@ const body = (f: Form) => ({
     : { atrLength: Number(f.atrLength), atrFactor: f.atrFactor.trim() }),
   permittedDirections: f.permittedDirections,
   emaFilter: f.emaFilter,
-  adxFilter: adxBody(f),
+  adxFilter: adxBodyOf(f.adx),
   oppositePolicy: f.oppositePolicy,
   signalMaxAgeSeconds: Number(f.signalMaxAgeSeconds),
   maxPriceDeviationPct: f.maxPriceDeviationPct.trim(),
   instrumentIds: f.instrumentIds
 });
 
-/** Blank text stays NaN (rejected), never silently 0 or a default. */
-const num = (s: string) => (s.trim() === '' ? Number.NaN : Number(s.trim()));
-const adxBody = (f: Form) => ({
-  enabled: f.adxEnabled,
-  diLength: num(f.adxDiLength),
-  adxSmoothing: num(f.adxSmoothing),
-  activationThreshold: num(f.adxActivationThreshold),
-  blockingThreshold: num(f.adxBlockingThreshold),
-  confirmationBars: num(f.adxConfirmationBars),
-  timeframeMode: 'STRATEGY' as const
-});
-
-/** Client-side check with the same schema the server uses; errors keyed like the server's issue paths. */
-function adxClientErrors(f: Form): Record<string, string> {
-  const r = adxSettingsSchema.safeParse(adxBody(f));
-  if (r.success) return {};
-  const out: Record<string, string> = {};
-  for (const i of r.error.issues) out[`adxFilter.${i.path.join('.')}`] ??= i.message;
-  return out;
-}
-
-/** ADX entry filter section (beside the EMA trend filter; independent of it). */
+/** Trend strength and direction filter section (beside the EMA trend filter; independent of it). */
 function AdxSection({ form, set, errors, pairs }: { form: Form; set: (p: Partial<Form>) => void; errors: Record<string, string>; pairs: InstrumentDto[] }) {
-  const off = !form.adxEnabled;
-  const warmup = adxWarmupBars(Number(form.adxDiLength) || 0, Number(form.adxSmoothing) || 0);
   const sources = pairs.filter((p) => form.instrumentIds.includes(p.id));
   return (
-    <div className="space-y-3 rounded-lg border border-line bg-inset/50 p-3" data-testid="adx-settings">
-      <Switch label="ADX entry filter" description={ADX_HELP_TEXT} checked={form.adxEnabled} onChange={(v) => set({ adxEnabled: v })} />
-      <div className={off ? 'pointer-events-none opacity-50' : ''} aria-disabled={off}>
-        <div className="grid gap-3 sm:grid-cols-5 sm:items-start">
-          <TextField label="DI length" inputMode="numeric" value={form.adxDiLength} readOnly={off} onChange={(v) => set({ adxDiLength: v })} error={errors['adxFilter.diLength']} />
-          <TextField label="ADX smoothing" inputMode="numeric" value={form.adxSmoothing} readOnly={off} onChange={(v) => set({ adxSmoothing: v })} error={errors['adxFilter.adxSmoothing']} />
-          <TextField label="Activation threshold" inputMode="decimal" value={form.adxActivationThreshold} readOnly={off} onChange={(v) => set({ adxActivationThreshold: v })} error={errors['adxFilter.activationThreshold']} />
-          <TextField label="Blocking threshold" inputMode="decimal" value={form.adxBlockingThreshold} readOnly={off} onChange={(v) => set({ adxBlockingThreshold: v })} error={errors['adxFilter.blockingThreshold']} />
-          <TextField label="Confirmation bars" inputMode="numeric" value={form.adxConfirmationBars} readOnly={off} onChange={(v) => set({ adxConfirmationBars: v })} error={errors['adxFilter.confirmationBars']} />
-        </div>
-        <p className="mt-2 text-xs text-muted">
-          Entries open after ADX ≥ activation on {form.adxConfirmationBars || '?'} consecutive closed candles (counted only after this version is published); they stop when ADX falls below the blocking threshold. Exits are never
-          affected. Timeframe: <span className="font-medium text-ink">follows the strategy ({form.timeframe})</span>. Warm-up: {warmup} consecutive closed candles.
-        </p>
-        <p className="mt-1 text-xs text-muted" data-testid="adx-sources">
+    <AdxFields
+      value={form.adx}
+      onChange={(adx) => set({ adx })}
+      errors={errors}
+      timeframe={form.timeframe}
+      sourcesText={
+        <>
           Analysis candles (each approved pair&apos;s own exchange, never another exchange&apos;s feed):{' '}
           {sources.length ? sources.map((p) => `${exchangeLabel(p.exchange)} ${p.exchangeSymbol} ${form.timeframe}`).join(', ') : 'no pairs approved yet'}
-        </p>
-      </div>
-      {errors.adxFilter && <p className="text-xs text-loss">{errors.adxFilter}</p>}
-    </div>
+        </>
+      }
+    />
   );
 }
 
@@ -247,6 +202,7 @@ function VersionRow({ v, pairs, hasDraft, archived, onEdit, onDelete, onDeriveFr
           )}
         </span>
       )}
+      {v.status === 'PUBLISHED' && !archived && <AdxObservationPanel versionId={v.id} timeframe={v.timeframe} />}
     </li>
   );
 }
@@ -286,10 +242,10 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
   /** Saves the form as the package's draft (creating it when needed). Returns the saved draft. */
   const persist = async (): Promise<StrategyVersionDto | null> => {
     if (!form) return null;
-    const local = adxClientErrors(form);
+    const local = adxClientErrors(form.adx);
     if (Object.keys(local).length) {
       setErrors(local);
-      toast.error('Check the ADX entry filter settings.', { duration: 10_000 });
+      toast.error('Check the trend strength and direction filter settings.', { duration: 10_000 });
       return null;
     }
     const r = draft

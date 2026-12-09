@@ -39,6 +39,7 @@
     "ops:bitunix-order-trace": "npm run bitunix-order-trace -w @trendpilot/db --",
     "ops:execution-trace": "npm run execution-trace -w @trendpilot/db --",
     "ops:ema-trace": "npm run ema-trace -w @trendpilot/db --",
+    "ops:adx-trace": "npm run adx-trace -w @trendpilot/db --",
     "ops:bitunix-pilot": "npm run bitunix-pilot -w @trendpilot/db --",
     "ops:lighter-testnet-check": "npm run lighter-testnet-check -w @trendpilot/db --",
     "ops:live-preflight": "npm run live-preflight -w @trendpilot/db --",
