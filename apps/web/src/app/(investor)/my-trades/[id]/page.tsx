@@ -65,7 +65,7 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
           {t.exitHalt.text} <span className="text-subtle">({t.exitHalt.reason}, {fmt(t.exitHalt.at)})</span>
         </p>
       )}
-      {t.status !== 'CLOSED' && !fillsPending && (
+      {t.status !== 'CLOSED' && !fillsPending && t.venueSync?.exposure !== 'FLAT_CONFIRMED' && (
         <div>
           <ClosePositionButton positionId={t.id} symbol={t.symbol} side={t.side} contracts={t.contracts} mode={t.mode} exchange={t.exchange} />
         </div>
@@ -80,8 +80,19 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
             <Row label="Quantity" value={t.quantity} />
             <Row label="Average entry" value={t.avgEntryPrice} />
             <Row label="Leverage · margin mode" value={`${t.leverage}× · ${t.marginMode}`} />
-            <Row label="Margin" value={`${t.marginUsdt} USDT`} />
-            <Row label="Liquidation (estimate, isolated)" value={t.liquidationEstimate} />
+            {t.status === 'OPEN' && t.venueSync?.exposure !== 'FLAT_CONFIRMED' ? (
+              <>
+                <Row label="Margin" value={`${t.marginUsdt} USDT`} />
+                <Row label="Liquidation (estimate, isolated)" value={t.liquidationEstimate} />
+              </>
+            ) : (
+              <>
+                {/* No exposure left: these are historical values from entry, not current risk. */}
+                <Row label="Margin (current)" value={`${t.marginUsdt} USDT · released`} />
+                <Row label="Liquidation estimate at entry (historical)" value={`${t.liquidationEstimate} · no open exposure`} />
+              </>
+            )}
+            {t.venueSync?.exposure === 'FLAT_CONFIRMED' && <Row label="Exchange" value="Flat (confirmed by the exchange) · accounting pending" testId="exposure-flat" />}
             <Row label="Realized P&L (gross)" value={fillsPending && t.status === 'CLOSED' ? 'Pending' : signedUsdt(t.realizedPnlUsdt)} testId="realized-pnl" />
             <Row label={fillsPending ? 'Recorded fees so far' : 'Fees (open + close)'} value={`${t.feesUsdt} USDT`} testId="fees" />
             <Row label="Net realized (after fees)" value={fillsPending && t.status === 'CLOSED' ? 'Pending' : signedUsdt(t.netRealizedUsdt)} testId="net-pnl" />

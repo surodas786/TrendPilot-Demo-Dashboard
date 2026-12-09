@@ -240,12 +240,12 @@ export default async function MyTradesPage({ searchParams }: { searchParams: Pro
                       </span>
                     )}
                   </td>
-                  <td className="px-4 py-2.5 text-xs text-muted tabular-nums">{p.liquidationEstimate}</td>
+                  <td className="px-4 py-2.5 text-xs text-muted tabular-nums">{p.venueSync?.exposure === 'FLAT_CONFIRMED' ? <span title="Flat at the exchange: no liquidation risk">—</span> : p.liquidationEstimate}</td>
                   <td className="space-y-1 px-4 py-2.5">
                     <Link href={`/my-trades/${p.id}`} className="block text-sm font-semibold text-accent hover:underline">
                       Details
                     </Link>
-                    {p.venueSync?.closeState !== 'FILLS_PENDING' && <ClosePositionButton positionId={p.id} symbol={p.symbol} side={p.side} contracts={p.contracts} mode={p.mode} exchange={p.exchange} />}
+                    {p.venueSync?.closeState !== 'FILLS_PENDING' && p.venueSync?.exposure !== 'FLAT_CONFIRMED' && <ClosePositionButton positionId={p.id} symbol={p.symbol} side={p.side} contracts={p.contracts} mode={p.mode} exchange={p.exchange} />}
                   </td>
                 </tr>
               ))}

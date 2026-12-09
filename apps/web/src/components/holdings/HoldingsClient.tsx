@@ -54,9 +54,16 @@ export const closedOnMexc = (h: Pick<PositionDto, 'venueSync'>) => h.venueSync?.
 export function ProtectionPill({ h }: { h: Pick<PositionDto, 'status' | 'contracts' | 'stop' | 'venueSync'> & { exchange?: string } }) {
   if (h.status !== 'OPEN') return <StatusPill tone="neutral">Closed</StatusPill>;
   if (closedOnMexc(h)) return <StatusPill tone="warn">Closed on {venueName(h)} · fill details pending</StatusPill>;
+  // Exchange-confirmed flat, close still being booked: no exposure; accounting pending, never estimated.
+  if (h.venueSync?.exposure === 'FLAT_CONFIRMED')
+    return (
+      <span data-testid="verification" data-verification="FLAT_CONFIRMED">
+        <StatusPill tone="warn">Flat on {venueName(h)} · accounting pending</StatusPill>
+      </span>
+    );
   if (h.venueSync?.closeState === 'FILLS_PENDING') return <StatusPill tone="warn">{venueName(h)} holds {h.venueSync.contracts} · fill details pending</StatusPill>;
   // The exchange could not confirm this holding: say so rather than present it as current.
-  if (h.venueSync?.verification === 'NOTHING_MANAGED') return <span data-testid="verification" data-verification="NOTHING_MANAGED"><StatusPill tone="warn">Nothing left open · being reconciled</StatusPill></span>;
+  if (h.venueSync?.verification === 'NOTHING_MANAGED') return <span data-testid="verification" data-verification="NOTHING_MANAGED"><StatusPill tone="warn">0 managed · {venueName(h)} has not confirmed flat</StatusPill></span>;
   if (h.venueSync?.verification === 'UNLINKED') return <span data-testid="verification" data-verification="UNLINKED"><StatusPill tone="warn">Not matched to a {venueName(h)} position · unverified</StatusPill></span>;
   if (h.venueSync?.verification === 'STALE') return <span data-testid="verification" data-verification="STALE"><StatusPill tone="warn">{venueName(h)} not confirmed{h.venueSync.syncedAt ? ` since ${new Date(h.venueSync.syncedAt).toLocaleTimeString()}` : ' yet'} · unverified</StatusPill></span>;
   const covered = h.stop.protection === 'PROTECTED' && h.stop.contracts !== null && new Decimal(h.stop.contracts).eq(h.contracts);
@@ -149,7 +156,7 @@ export function HoldingsClient({
       open.map((h) => {
         const price = livePriceFor(h.instrumentId, items, h.price, nowMs);
         // Closed on the exchange (fills pending): no exposure left, so no unrealized P&L.
-        const gone = closedOnMexc(h);
+        const gone = closedOnMexc(h) || h.countsAsOpen === false;
         return { h, price, gone, unrealized: gone ? null : unrealizedAt(h, price.mark) };
       }),
     [open, items, nowMs]
@@ -209,7 +216,7 @@ export function HoldingsClient({
       <div role="tablist" aria-label="Holdings" className="flex gap-1 border-b border-line">
         {(
           [
-            ['open', `Open positions (${open.length})`],
+            ['open', `Open positions (${counted.length})${open.length > counted.length ? ` · ${open.length - counted.length} flat, accounting pending` : ''}`],
             ['closed', `Closed positions (${closed.length})`]
           ] as const
         ).map(([id, label]) => (
@@ -277,11 +284,16 @@ export function HoldingsClient({
                     </td>
                     <td className="px-3 py-2.5 text-right text-ink">
                       {priceOrUnavailable(h.avgEntryPrice)}
-                      {h.venueLeg && (
-                        <span className="block text-[11px] text-subtle" data-testid="holding-venue-leg">
-                          {venueName(h)}: {h.venueLeg.qty} @ {h.venueLeg.avgOpenPrice ?? '—'} · margin {h.venueLeg.marginUsdt ?? '—'} {currency} · liq. {h.venueLeg.liqPrice ?? 'none'}
-                        </span>
-                      )}
+                      {h.venueLeg &&
+                        (h.venueLeg.status === 'OPEN' ? (
+                          <span className="block text-[11px] text-subtle" data-testid="holding-venue-leg">
+                            {venueName(h)}: {h.venueLeg.qty} @ {h.venueLeg.avgOpenPrice ?? '—'} · margin {h.venueLeg.marginUsdt ?? '—'} {currency} · liq. {h.venueLeg.liqPrice ?? 'none'}
+                          </span>
+                        ) : (
+                          <span className="block text-[11px] text-subtle" data-testid="holding-venue-leg" data-leg-status={h.venueLeg.status}>
+                            {venueName(h)}: position closed{h.venueLeg.closedAt ? ` ${fmtTime(h.venueLeg.closedAt, timezone)}` : ''} · no exposure
+                          </span>
+                        ))}
                     </td>
                     <td className="px-3 py-2.5">
                       <PriceCell price={price} timezone={timezone} />

@@ -1,11 +1,10 @@
 import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { Decimal, type ExitReason } from '@trendpilot/domain';
 import type { Db } from '../client';
-import { book } from '../paper/accounts';
 import { recordAudit } from '../repos/audit';
 import { exchangeAccountEvents, exchangeConnections, exchangePositions, fills, instruments, orderIntents, paperAccounts, positionExits, positions, positionTargets, users } from '../schema';
 import { isTrendPilotClientId, readHistoryPositions, readHistoryTrades, readPendingOrders, readPendingPositions, readPendingTpsl } from './bitunixAccount';
-import { attributeOpeningLeg, groupByOrder, linkBitunixPositions, type BitunixPositionLink } from './bitunixPositionSync';
+import { attributeOpeningLeg, finalizeFlatZeroQuantity, groupByOrder, linkBitunixPositions, type BitunixPositionLink } from './bitunixPositionSync';
 import type { BitunixRequester } from './bitunixPrivate';
 
 /**
@@ -114,6 +113,14 @@ export async function planBitunixRecovery(db: Db, r: BitunixRequester, scope: { 
       const last = exits[exits.length - 1];
       plan.evidence.push(`${exits.length} exit fill(s) booked for ${closedQty.toFixed()} of ${p.initialContracts}: ${exits.map((e) => `${e.exchangeFillId} ${e.contracts} @${e.price} fee ${e.fee} (${e.reason}, remaining ${e.remainingContracts})`).join('; ')}`);
       if (!last || !D(last.remainingContracts).isZero() || !closedQty.eq(p.initialContracts)) plan.blockers.push(`booked exits (${closedQty.toFixed()}) do not account for the whole position (${p.initialContracts}) ending at 0`);
+      // A local zero is not enough: Bitunix must confirm the leg closed (mirror from position history, or the history itself).
+      if (!p.exchangePositionRef) plan.blockers.push('no Bitunix positionId: exchange flatness of its leg cannot be confirmed');
+      else {
+        const [m] = await db.select({ status: exchangePositions.status, qty: exchangePositions.qty }).from(exchangePositions).where(and(eq(exchangePositions.connectionId, conn.id), eq(exchangePositions.exchangePositionId, p.exchangePositionRef)));
+        const inHistory = m?.status === 'CLOSED' || !!(await readHistoryPositions(r, { positionId: p.exchangePositionRef, symbol: symbol ?? undefined }, { maxPages: 5 })).items.find((x) => x.positionId === p.exchangePositionRef);
+        if (inHistory) plan.evidence.push(`Bitunix confirms leg ${p.exchangePositionRef} closed (position history)`);
+        else plan.blockers.push(`Bitunix does not confirm leg ${p.exchangePositionRef} closed (${m ? `${m.status} ${m.qty}` : 'not listed'}): not finalized on a local zero alone`);
+      }
       plan.actions.push({
         kind: 'FINALIZE_ZERO_QUANTITY',
         detail: `Mark Closed (${last?.reason ?? '?'}, at ${last?.filledAt.toISOString() ?? '?'}): its whole quantity was closed by the confirmed fills above. No ledger change except releasing margin still reserved (${p.marginUsdt}); ${targets.length} pending exit target(s) cancelled. No exchange order is involved.`
@@ -258,21 +265,10 @@ export async function applyBitunixRecovery(db: Db, r: BitunixRequester, scope: {
     }
     const fin = pp.actions.find((a) => a.kind === 'FINALIZE_ZERO_QUANTITY');
     if (fin) {
-      const done = await db.transaction(async (tx) => {
-        const [p] = await tx.select().from(positions).where(and(eq(positions.id, pp.positionId), eq(positions.paperAccountId, plan.paperAccountId))).for('update');
-        if (!p || p.status !== 'OPEN' || !D(p.contracts).isZero()) return false;
-        const [last] = await tx.select().from(positionExits).where(eq(positionExits.positionId, p.id)).orderBy(sql`${positionExits.filledAt} desc`).limit(1);
-        if (D(p.marginUsdt).gt(0))
-          await book(tx, { id: p.paperAccountId, ownerId: p.ownerId }, [{ kind: 'POSITION_MARGIN_RELEASE', bucket: 'POSITION_MARGIN', amount: D(p.marginUsdt).neg().toFixed(), refType: 'position', refId: `recovery:${p.id}`, memo: 'Margin released: position recovery (quantity already closed by confirmed fills)' }]);
-        await tx
-          .update(positions)
-          .set({ status: 'CLOSED', closeReason: last!.reason, closedAt: last!.filledAt, marginUsdt: '0', stopContracts: '0', protectionStatus: 'PENDING', protectionVerifiedAt: now, exitHaltedAt: null, exitHaltReason: null, exitHaltIntentId: null, updatedAt: sql`now()` })
-          .where(eq(positions.id, p.id));
-        await tx.update(positionTargets).set({ status: 'CANCELLED', updatedAt: sql`now()` }).where(and(eq(positionTargets.positionId, p.id), ne(positionTargets.status, 'DONE')));
-        await recordAudit(tx, { actorUserId: actor.userId, action: 'POSITION_RECOVERY', targetType: 'position', targetId: p.id, result: 'SUCCESS', before: pp.before, after: pp.after, metadata: { action: 'FINALIZE_ZERO_QUANTITY', evidence: pp.evidence, ownerId: p.ownerId, paperAccountId: p.paperAccountId }, correlationId: actor.correlationId });
-        return true;
-      });
-      results.push({ positionId: pp.positionId, outcome: done ? 'APPLIED' : 'ALREADY_DONE', note: fin.detail });
+      // Same finalization as the scheduled sync (one code path); audited there.
+      const f = await finalizeFlatZeroQuantity(db, pp.positionId, now, { actor: actor.userId, correlationId: actor.correlationId, evidence: `operator recovery; ${pp.evidence.join('; ')}` });
+      if (f.finalized) await recordAudit(db, { actorUserId: actor.userId, action: 'POSITION_RECOVERY', targetType: 'position', targetId: pp.positionId, result: 'SUCCESS', before: pp.before, after: pp.after, metadata: { action: 'FINALIZE_ZERO_QUANTITY', evidence: pp.evidence, ownerId: plan.ownerId, paperAccountId: plan.paperAccountId }, correlationId: actor.correlationId });
+      results.push({ positionId: pp.positionId, outcome: f.finalized ? 'APPLIED' : 'ALREADY_DONE', note: f.note });
       continue;
     }
     const link = pp.actions.find((a) => a.kind === 'LINK_LEG');

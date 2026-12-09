@@ -111,6 +111,15 @@ export interface PositionDto {
      * seen; support recovers it), NOTHING_MANAGED (0 contracts left: support finalizes it).
      */
     verification: 'VERIFIED' | 'STALE' | 'UNLINKED' | 'NOTHING_MANAGED' | null;
+    /**
+     * Exposure, from the exchange: OPEN (it holds this position), FLAT_CONFIRMED (the exchange's own
+     * records confirm it holds none: no exposure, never counted as open, whatever TrendPilot's
+     * accounting status), UNCONFIRMED (open locally but not currently confirmed by the exchange:
+     * shown as unverified, never as closed), CLOSED (closed position, no exposure).
+     */
+    exposure: 'OPEN' | 'FLAT_CONFIRMED' | 'UNCONFIRMED' | 'CLOSED';
+    /** Accounting: COMPLETE, or PENDING while exit price, fee or realized P&L are not booked from exchange fills yet. */
+    accounting: 'COMPLETE' | 'PENDING';
   } | null;
   /** Live: automatic exits are paused for this position after the exchange rejected a close. */
   exitHalt: { at: string; reason: string; text: string } | null;
@@ -248,6 +257,29 @@ function positionVerification(p: typeof positions.$inferSelect, exchange: string
   return 'VERIFIED';
 }
 
+/**
+ * The exchange confirms the position holds nothing: the close-state FILLS_PENDING with 0 held (set
+ * from exchange records by every Live sync), or exchangeFlatAt with 0 held (set by the Bitunix sync
+ * only when Bitunix's position history confirms the leg closed). A local zero alone is not enough.
+ */
+export function exchangeConfirmsFlat(p: Pick<typeof positions.$inferSelect, 'exchangeContracts' | 'exchangeFlatAt' | 'exchangeCloseState'>): boolean {
+  if (p.exchangeContracts === null || !new Decimal(p.exchangeContracts).isZero()) return false;
+  return p.exchangeCloseState === 'FILLS_PENDING' || p.exchangeFlatAt !== null;
+}
+
+function positionExposure(p: typeof positions.$inferSelect, exchange: string): 'OPEN' | 'FLAT_CONFIRMED' | 'UNCONFIRMED' | 'CLOSED' {
+  if (p.status !== 'OPEN') return 'CLOSED';
+  if (exchangeConfirmsFlat(p)) return 'FLAT_CONFIRMED';
+  const v = positionVerification(p, exchange);
+  return v === 'VERIFIED' ? 'OPEN' : 'UNCONFIRMED';
+}
+
+function positionAccounting(p: typeof positions.$inferSelect, exchange: string): 'COMPLETE' | 'PENDING' {
+  if (p.exchangeCloseState === 'FILLS_PENDING') return 'PENDING';
+  // Flat at the exchange but the position is not finalized yet: its close is still being booked.
+  return p.status === 'OPEN' && positionExposure(p, exchange) === 'FLAT_CONFIRMED' ? 'PENDING' : 'COMPLETE';
+}
+
 function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$inferSelect; symbol: string; inst: InstRef; ev: typeof signalEvents.$inferSelect | null; strat?: StratRef }): PositionDto {
   return {
     id: p.id,
@@ -296,7 +328,9 @@ function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$infer
             flatAt: p.exchangeFlatAt?.toISOString() ?? null,
             pendingContracts: n(p.exchangePendingContracts),
             pendingReason: p.exchangePendingReason,
-            verification: positionVerification(p, inst.exchange)
+            verification: positionVerification(p, inst.exchange),
+            exposure: positionExposure(p, inst.exchange),
+            accounting: positionAccounting(p, inst.exchange)
           }
         : null,
     exitHalt: p.exitHaltedAt ? { at: p.exitHaltedAt.toISOString(), reason: p.exitHaltReason ?? 'EXIT_HALTED', text: exitHaltText(p.exitHaltReason ?? 'EXIT_HALTED') } : null,
