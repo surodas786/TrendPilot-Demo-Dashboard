@@ -96,6 +96,20 @@ export async function failJob(db: Executor, job: JobRow, error: unknown, now: Da
 }
 
 /**
+ * Fenced deferral: the job runs again at `runAfter` WITHOUT spending an attempt. Only for waits on
+ * an exchange that already acknowledged the order (bounded by the caller's own deadline), so an
+ * order that is merely slow to appear never exhausts its attempts and goes DEAD.
+ */
+export async function deferJob(tx: Executor, job: Pick<JobRow, 'id' | 'claimToken'>, runAfter: Date, note: string): Promise<void> {
+  const rows = await tx
+    .update(jobs)
+    .set({ status: 'PENDING', runAfter, attempts: sql`greatest(${jobs.attempts} - 1, 0)`, lastError: note.slice(0, 500), claimToken: null, claimExpiresAt: null, updatedAt: sql`now()` })
+    .where(and(eq(jobs.id, job.id), eq(jobs.claimToken, job.claimToken!), eq(jobs.status, 'RUNNING')))
+    .returning({ id: jobs.id });
+  if (rows.length === 0) throw new FenceLostError(job.id);
+}
+
+/**
  * One pending job per (kind, entity): moves an already pending job earlier, otherwise queues a new
  * one (unique dedupe key per run). Used by the polling state machines (maker entry, take-profit
  * limits); a private order push calls it to run the next check at once.

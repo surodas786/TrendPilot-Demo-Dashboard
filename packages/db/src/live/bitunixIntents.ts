@@ -143,7 +143,7 @@ export async function reconcileBitunixIntents(db: Db, conn: ConnectionRow, r: Bi
     let readError: string | null = null;
     for (let a = 0; a < lookup.attempts; a++) {
       try {
-        sim = await venue.lookupOrder(intent.clientOrderId, intent.instrumentId);
+        sim = await venue.lookupOrder(intent.clientOrderId, intent.instrumentId, { exchangeOrderId: intent.exchangeOrderId });
         uncertain = null;
         readError = null;
       } catch (e) {

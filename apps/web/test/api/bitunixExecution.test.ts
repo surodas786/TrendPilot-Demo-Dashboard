@@ -225,7 +225,7 @@ describe('protection, partial fills and uncertain outcomes', () => {
     await direct.db.update(schema.exchangeConnections).set({ entriesHalted: false, haltReason: null }).where(eq(schema.exchangeConnections.id, (await bxConn(idA)).id));
   });
 
-  it('a timeout before Bitunix accepted keeps the order pending with its reservation; once absence is confirmed it is never resent blind', async () => {
+  it('a timeout before Bitunix accepted keeps the order pending with its reservation; it is never resent, and the exchange reconciliation settles it', async () => {
     const x = exOf(idA);
     expect(await enter('LONG')).toMatchObject({ status: 'ENTRY_APPROVED' });
     const [intent] = await intents(idA);
@@ -243,13 +243,30 @@ describe('protection, partial fills and uncertain outcomes', () => {
     expect(x.posts.filter((p) => p.clientId === intent!.clientOrderId)).toHaveLength(1);
     expect((await intents(idA)).find((i) => i.id === intent!.id)).toMatchObject({ state: 'SUBMITTING' });
     expect(x.calls.filter((c) => c.path.endsWith('get_order_detail') && c.params.clientId === intent!.clientOrderId).length).toBeGreaterThan(1);
-    // After it Bitunix still has no such order: the halted account refuses a new send, the intent is
-    // rejected and only now — the outcome being "never accepted" — the reservation is released.
+    // After the grace period Bitunix still shows no such order. Bitunix does not refuse a repeated
+    // clientId (7 Dec 2026: one entry filled three times), so an entry is NEVER sent again: the job
+    // waits (bounded, no attempts spent) and then hands the intent to the exchange reconciliation.
     clock.now = plus(clock.now, 40);
     await bitunixQuote();
     await drain(clock.now);
     expect(x.posts.filter((p) => p.clientId === intent!.clientOrderId)).toHaveLength(1);
-    expect((await intents(idA)).find((i) => i.id === intent!.id)).toMatchObject({ state: 'REJECTED', stateReason: 'LIVE_REFUSED:LIVE_ACCOUNT_HALTED' });
+    const waiting = (await intents(idA)).find((i) => i.id === intent!.id)!;
+    expect(waiting).toMatchObject({ state: 'SUBMITTING' });
+    expect(waiting.lastReconcileNote).toMatch(/AWAITING_EXCHANGE/);
+    expect(D((await bxAccount(idA)).orderReserve).gt(0)).toBe(true); // never released on a mere absence
+    // Past the bounded wait: the job completes without sending; the private sync confirms the order
+    // is absent from every Bitunix record and only then releases the reservation.
+    for (let m = 0; m < 17; m++) {
+      clock.now = plus(clock.now, 60);
+      await bitunixQuote();
+      await drain(clock.now);
+    }
+    expect(x.posts.filter((p) => p.clientId === intent!.clientOrderId)).toHaveLength(1);
+    const [job] = await direct.db.select().from(schema.jobs).where(eq(schema.jobs.dedupeKey, `paper.submit:${intent!.id}`));
+    expect(job).toMatchObject({ status: 'DONE' });
+    expect((await syncBitunixConnection(direct.db, (await bxConn(idA)).id, exOf(idA), { now: () => clock.now, intents: { lookup: { attempts: 1, delayMs: 0 }, confirm: { attempts: 2, delayMs: 0 } } })).ok).toBe(true);
+    const settled = (await intents(idA)).find((i) => i.id === intent!.id)!;
+    expect(settled.state).toBe('EXPIRED'); // NOT_AT_VENUE: absent from every Bitunix record
     expect(D((await bxAccount(idA)).orderReserve).isZero()).toBe(true);
     expect(await livePositions(idA).then((ps) => ps.filter((p) => p.status === 'OPEN'))).toHaveLength(0);
     await direct.db.update(schema.exchangeConnections).set({ entriesHalted: false, haltReason: null }).where(eq(schema.exchangeConnections.id, (await bxConn(idA)).id));

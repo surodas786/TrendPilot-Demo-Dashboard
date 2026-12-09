@@ -39,6 +39,10 @@ export const POST = route<{ id: string }>(async (req, { correlationId, params })
       .for('update');
     if (!pos) throw notFound();
     if (pos.status !== 'OPEN') throw new DomainError(409, ErrorCode.POSITION_NOT_OPEN, 'This position is already closed.');
+    // OPEN with nothing left to manage (e.g. its quantity was closed but the record awaits
+    // reconciliation): there is nothing TrendPilot could send. Say so instead of "already closed".
+    if (Number(pos.contracts) === 0)
+      throw new DomainError(409, ErrorCode.POSITION_NOT_OPEN, 'TrendPilot manages no remaining quantity of this position; it is being reconciled with the exchange records. No order was sent.');
     const r = await requestExit(tx, { position: pos, reason: 'MANUAL_CLOSE', now: now(), idempotencyKey: key, requestedBy: user.id });
     if (r.status === 'IN_PROGRESS') throw new DomainError(409, ErrorCode.EXIT_IN_PROGRESS, 'Another exit for this position is already in progress.');
     if (r.status === 'NOT_OPEN') throw new DomainError(409, ErrorCode.POSITION_NOT_OPEN, 'This position is already closed.');
@@ -50,7 +54,8 @@ export const POST = route<{ id: string }>(async (req, { correlationId, params })
       targetType: 'position',
       targetId: pos.id,
       result: 'SUCCESS',
-      metadata: { commandId: r.intentId, contracts: pos.contracts, mode: pos.mode },
+      // Recorded at request time: the outcome (sent / filled / rejected / uncertain) is the command's, see GET /v1/me/commands/{id}.
+      metadata: { commandId: r.intentId, contracts: pos.contracts, mode: pos.mode, phase: 'QUEUED', exchangePositionRef: pos.exchangePositionRef },
       correlationId
     });
     return { commandId: r.intentId, state: 'INTENT', replayed: false };

@@ -1,6 +1,6 @@
 import { Decimal, MAKER_POLICY, summarizeFills, type OrderBook } from '@trendpilot/domain';
 import type { CloseResult, OpeningRequest, SimResult, VenueDiagnostics } from '../paper/simulator';
-import type { CloseRequest, ExecutionVenue, LegProtection, LimitOrderRequest, LimitPlacement, MakerVenueOps, ProtectionState, VenueOrderState, VenueTrade } from '../venue/types';
+import type { CloseRequest, ExecutionVenue, LegProtection, LimitOrderRequest, LimitPlacement, MakerVenueOps, OrderLookupHint, ProtectionState, VenueOrderState, VenueTrade } from '../venue/types';
 import { BitunixPublicClient } from '../market/bitunixPublic';
 import { normalizeBitunixOrder, readHistoryTrades, readPendingPositions, readPendingTpsl, type BitunixOrder, type BitunixPosition, type BitunixTpsl } from './bitunixAccount';
 import {
@@ -296,21 +296,40 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
   const verified = (c: BitunixCapabilityId) => livePilotVerified(c, o.capabilities);
   const r = o.requester;
 
-  const getOrder = async (clientId: string): Promise<BitunixOrder | null> => {
+  const detailOf = async (params: { clientId: string } | { orderId: string }): Promise<{ order: BitunixOrder; raw: Record<string, unknown> } | null> => {
     try {
-      const d = await r.get<unknown>('/api/v1/futures/trade/get_order_detail', { clientId });
+      const d = await r.get<unknown>('/api/v1/futures/trade/get_order_detail', params);
       if (d === null || d === undefined || (typeof d === 'object' && !Array.isArray(d) && Object.keys(d as object).length === 0)) return null;
-      return normalizeBitunixOrder(d as Record<string, unknown>);
+      return { order: normalizeBitunixOrder(d as Record<string, unknown>), raw: d as Record<string, unknown> };
     } catch (e) {
       if (e instanceof BitunixPrivateError && e.kind === 'API' && e.code === 20007) return null; // order not found
       throw e;
     }
   };
+  const getOrder = async (clientId: string): Promise<BitunixOrder | null> => (await detailOf({ clientId }))?.order ?? null;
+
+  /**
+   * By client ID first; when that read is empty and TrendPilot already learned the Bitunix order ID
+   * (private push, earlier response), by order ID. Production 7 Dec 2026: get_order_detail by
+   * clientId stayed empty for ~2 minutes after Bitunix had accepted, filled and PUSHED the order.
+   * An order found by ID counts only when it is this order: same clientId (or none reported) and
+   * the same symbol.
+   */
+  const findOrder = async (clientId: string, symbol: string, hint?: OrderLookupHint): Promise<{ order: BitunixOrder; raw: Record<string, unknown> } | null> => {
+    const byClient = await detailOf({ clientId });
+    if (byClient || !hint?.exchangeOrderId) return byClient;
+    const byId = await detailOf({ orderId: hint.exchangeOrderId });
+    if (!byId) return null;
+    if (byId.order.clientId !== null && byId.order.clientId !== clientId) return null;
+    if (byId.order.symbol && symbol && byId.order.symbol.toUpperCase() !== symbol.toUpperCase()) return null;
+    return byId;
+  };
 
   /** Polls until the order is final. Null = still not final (the caller keeps it pending). */
-  const untilFinal = async (clientId: string): Promise<BitunixOrder | null> => {
+  /** Polls the order until final; by client ID, and by the order ID Bitunix returned when the by-client read lags. */
+  const untilFinal = async (clientId: string, known?: { symbol: string; orderId: string | null }): Promise<BitunixOrder | null> => {
     for (let i = 0; i < confirm.attempts; i++) {
-      const ord = await getOrder(clientId);
+      const ord = known?.orderId ? ((await findOrder(clientId, known.symbol, { exchangeOrderId: known.orderId }))?.order ?? null) : await getOrder(clientId);
       if (ord && FINAL.has(ord.status)) return ord;
       if (i < confirm.attempts - 1) await sleep(confirm.delayMs);
     }
@@ -346,6 +365,34 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
   };
 
   const legs = async (symbol: string): Promise<BitunixPosition[]> => (await readPendingPositions(r, { symbol })).items.filter((p) => p.symbol === symbol && D(p.qty).gt(0));
+
+  /** Does Bitunix's trade history for this leg list the order? null = no trades listed for the leg yet. */
+  const legHoldsOrder = async (positionId: string, orderId: string, sinceMs: number): Promise<boolean | null> => {
+    const t = (await readHistoryTrades(r, { positionId, startTime: sinceMs }, { maxPages: 5 })).items;
+    if (!t.length) return null;
+    return t.some((x) => x.orderId === orderId);
+  };
+
+  /**
+   * The leg an OPENING order went into, proven by that order's own trades (trade history filtered
+   * by positionId). Hedge mode usually merges a side into one leg, but an account can hold several
+   * legs on one side (7 Dec 2026: three SHORT XAGUSDT legs, one per duplicated order); "the only
+   * leg on that side" is then no evidence. A single candidate is accepted unless its trades are
+   * listed and do NOT include the order (a contradiction); with several, only a proven one counts.
+   */
+  const legOfOrder = async (symbol: string, side: 'LONG' | 'SHORT', orderId: string, sinceMs: number): Promise<BitunixPosition | undefined> => {
+    for (let i = 0; i < confirm.attempts; i++) {
+      const candidates = (await legs(symbol)).filter((p) => p.side === side);
+      if (candidates.length === 1) {
+        const proof = await legHoldsOrder(candidates[0]!.positionId, orderId, sinceMs).catch(() => null);
+        if (proof !== false) return candidates[0];
+      } else if (candidates.length > 1) {
+        for (const c of candidates) if ((await legHoldsOrder(c.positionId, orderId, sinceMs).catch(() => null)) === true) return c;
+      }
+      if (i < confirm.attempts - 1) await sleep(confirm.delayMs);
+    }
+    return undefined;
+  };
 
   /** Polls until `pick` finds the leg: the position list can lag a fill or a TP/SL by seconds. */
   const legWhen = async (symbol: string, pick: (ps: BitunixPosition[]) => BitunixPosition | undefined): Promise<BitunixPosition | undefined> => {
@@ -401,12 +448,10 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
   const openResult = async (symbol: string, ord: BitunixOrder, clientId: string, side: 'LONG' | 'SHORT', stop: { price: string; basis: string }): Promise<SimResult> => {
     if (!ord.tradeQty || D(ord.tradeQty).isZero()) return { status: 'REJECTED', orderId: ord.orderId, clientOrderId: clientId, reason: `BITUNIX_ORDER_${ord.status}` };
     const fill = await fillOf(ord);
-    // Hedge mode holds one leg per side: wait for it to be listed rather than recording no positionRef
-    // (without it the protection check cannot tie the stop to the leg — 26 Nov 2026 PROTECTION_FAILURE).
-    const pos = await legWhen(symbol, (ps) => {
-      const leg = ps.filter((p) => p.side === side);
-      return leg.length === 1 ? leg[0] : undefined;
-    });
+    // The leg this order opened, proven by its trades; waited for rather than recording no positionRef
+    // (without it the protection check cannot tie the stop to the leg — 26 Nov 2026 PROTECTION_FAILURE,
+    // and the position is invisible to the exchange-close reconciliation — 7 Dec 2026).
+    const pos = await legOfOrder(symbol, side, ord.orderId, (ord.ctimeMs ?? fill.filledAt.getTime()) - 60_000);
     return { status: 'FILLED', orderId: ord.orderId, clientOrderId: clientId, fill, positionRef: pos?.positionId ?? null, stop: await attachedStop(symbol, pos?.positionId ?? null, side, stop, pos?.qty ?? null) };
   };
 
@@ -634,6 +679,8 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
   return {
     kind: 'BITUNIX_PRIVATE',
     reconcileGraceMs: 30_000,
+    // Bitunix accepted the same clientId three times on 7 Dec 2026 (no 30042): never resend an entry.
+    resubmitsUncertainOpen: false,
     maker,
 
     async placeOpeningOrderWithStop(req: OpeningRequest): Promise<SimResult> {
@@ -646,6 +693,7 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       const c = await o.contractFor(req.instrumentId);
       let stopPrice = req.stop.price;
       let diagnostics: VenueDiagnostics | undefined;
+      let sentOrderId: string | null = null;
       // Reads before the order request: a failure here means nothing was transmitted.
       const notSent = <T>(p: Promise<T>): Promise<T> =>
         p.catch((e) => {
@@ -673,8 +721,9 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
         const sent = await submit(req.clientOrderId, buildBitunixOpenOrder({ symbol: c.symbol, side: req.side, qty, clientId: req.clientOrderId, stopPrice, stopType }), { settings, available: available.toFixed(), requiredMargin: required.toDecimalPlaces(8).toFixed() });
         diagnostics = sent.diagnostics;
         if ('rejected' in sent) return { ...reject(sent.rejected), diagnostics };
+        sentOrderId = sent.orderId ?? null;
       }
-      const ord = await untilFinal(req.clientOrderId);
+      const ord = await untilFinal(req.clientOrderId, { symbol: c.symbol, orderId: sentOrderId });
       if (!ord) {
         const u = new UncertainSubmissionError(req.clientOrderId, 'order not final after confirmation polling');
         // Bitunix accepted this order (or already held it): its outcome is pending, not its
@@ -687,10 +736,11 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       return diagnostics ? { ...res, diagnostics } : res;
     },
 
-    async lookupOrder(clientOrderId, instrumentId) {
+    async lookupOrder(clientOrderId, instrumentId, hint) {
       const c = await o.contractFor(instrumentId);
-      const ord = await getOrder(clientOrderId);
-      if (!ord) return null;
+      const found = await findOrder(clientOrderId, c.symbol, hint);
+      if (!found) return null;
+      const ord = found.order;
       if (!FINAL.has(ord.status)) throw new UncertainSubmissionError(clientOrderId, `order still ${ord.status}`);
       // Only an OPENING order maps its trade direction to a leg (Hedge: BUY+OPEN = Long, SELL+OPEN =
       // Short). A reduce-only order with this clientId closes a leg instead: never booked as an entry.
@@ -698,7 +748,7 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       const dir = ord.side?.toUpperCase();
       if (dir !== 'BUY' && dir !== 'SELL') throw new UncertainSubmissionError(clientOrderId, `order ${ord.orderId} has no BUY/SELL side (${JSON.stringify(ord.side)})`);
       const side = dir === 'SELL' ? 'SHORT' : 'LONG';
-      const detail = await r.get<Record<string, unknown>>('/api/v1/futures/trade/get_order_detail', { clientId: clientOrderId });
+      const detail = found.raw;
       const sl = detail && typeof detail === 'object' ? { price: String(detail.slPrice ?? '0'), basis: basisOf(detail.slStopType as string) } : { price: '0', basis: 'LAST' };
       return openResult(c.symbol, ord, clientOrderId, side, sl);
     },
@@ -723,6 +773,7 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       const existing = await getOrder(req.clientOrderId);
       let requested = req.contracts;
       let diagnostics: VenueDiagnostics | undefined;
+      let sentOrderId: string | null = null;
       if (!existing) {
         const mode = await hedgeOrRefusal();
         if (mode) return notSent(mode, 'Bitunix closes are built for Hedge mode only; the account reports another mode');
@@ -747,10 +798,11 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
         const sent = await submit(req.clientOrderId, body, { position: { positionId: pos.positionId, side: pos.side, qty: pos.qty }, requestedContracts: D(req.contracts).toFixed() });
         diagnostics = sent.diagnostics;
         if ('rejected' in sent) return reject(sent.rejected, sent.diagnostics);
+        sentOrderId = sent.orderId ?? null;
       } else {
         requested = existing.qty ?? req.contracts;
       }
-      const ord = await untilFinal(req.clientOrderId);
+      const ord = await untilFinal(req.clientOrderId, { symbol: c.symbol, orderId: sentOrderId });
       if (!ord) throw new UncertainSubmissionError(req.clientOrderId, 'close not final after confirmation polling');
       const res = closeResult(ord, req.clientOrderId, requested, ord.tradeQty && D(ord.tradeQty).gt(0) ? await fillOf(ord) : null);
       if (!diagnostics) return res;
@@ -760,8 +812,9 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       return { ...res, diagnostics: { ...diagnostics, response: { code: diagnostics.response?.code ?? null, message: diagnostics.response?.message ?? null, positionAfter: after } } };
     },
 
-    async lookupCloseOrder(clientOrderId) {
-      const ord = await getOrder(clientOrderId);
+    async lookupCloseOrder(clientOrderId, instrumentId, hint) {
+      const c = await o.contractFor(instrumentId);
+      const ord = (await findOrder(clientOrderId, c.symbol, hint))?.order ?? null;
       if (!ord) return null;
       if (!FINAL.has(ord.status)) throw new UncertainSubmissionError(clientOrderId, `close still ${ord.status}`);
       return closeResult(ord, clientOrderId, ord.qty ?? '0', ord.tradeQty && D(ord.tradeQty).gt(0) ? await fillOf(ord) : null);
@@ -804,9 +857,14 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
       // this release does not make. The flow re-inspects protection afterwards.
     },
 
-    async position(_account, instrumentId, _tx, side) {
+    async position(_account, instrumentId, _tx, side, positionRef) {
       const c = await o.contractFor(instrumentId);
       const open = await legs(c.symbol);
+      // One leg by its Bitunix positionId: another leg on the same side (or a newer one) never counts.
+      if (side && positionRef) {
+        const leg = open.find((p) => p.positionId === positionRef && p.side === side);
+        return { side: leg ? side : null, contracts: leg ? leg.qty : '0' };
+      }
       if (side) {
         const q = open.filter((p) => p.side === side).reduce((t, p) => t.plus(p.qty), D(0));
         return { side: q.gt(0) ? side : null, contracts: q.toFixed() };

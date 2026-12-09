@@ -51,7 +51,9 @@
     "ops:route-readiness": "npm run route-readiness -w @trendpilot/db --",
     "ops:close-incident-trace": "npm run close-incident-trace -w @trendpilot/db --",
     "ops:exit-halt": "npm run exit-halt -w @trendpilot/db --",
-    "ops:halt-incidents": "npm run halt-incidents -w @trendpilot/db --"
+    "ops:halt-incidents": "npm run halt-incidents -w @trendpilot/db --",
+    "ops:reconciliation-health": "npm run reconciliation-health -w @trendpilot/db --",
+    "ops:position-recovery": "npm run position-recovery -w @trendpilot/db --"
   },
   "devDependencies": {
     "@eslint/js": "^9.36.0",

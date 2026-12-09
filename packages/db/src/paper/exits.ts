@@ -22,7 +22,8 @@ import {
 } from '@trendpilot/domain';
 import type { QuoteChannel } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
-import { completeJob, enqueueJob, type JobRow } from '../jobs';
+import { completeJob, deferJob, enqueueJob, type JobRow } from '../jobs';
+import { ACK_RECHECK_MS, ACK_WAIT_MS, acceptanceEvidence } from '../live/orderEvidence';
 import { fills, instruments, marketQuotes, orderIntents, positionExits, positions, positionTargets } from '../schema';
 import { book } from './accounts';
 import { latestQuote } from './market';
@@ -304,9 +305,35 @@ export async function recordExitFill(
   const stopId = p.stopOrderRef ? await venue.stopOrderIdFor(p.stopOrderRef, tx) : null;
   let newStopRef: string | null = null;
   if (remaining.isZero()) {
-    // Confirm zero at the venue before clearing the stop and closing the position.
-    const held = input.venueConfirmedFlat ? { contracts: '0' } : await venue.position(p.paperAccountId, p.instrumentId, tx, p.side as 'LONG' | 'SHORT');
-    if (D(held.contracts).isZero()) {
+    // Confirm zero at the venue before clearing the stop and closing the position: THIS position's
+    // leg (by exchange position ID when known), less what other open TrendPilot positions hold on it.
+    const held = input.venueConfirmedFlat ? { contracts: '0' } : await venue.position(p.paperAccountId, p.instrumentId, tx, p.side as 'LONG' | 'SHORT', p.exchangePositionRef);
+    const [others] = D(held.contracts).isZero()
+      ? [{ sum: '0' }]
+      : await tx
+          .select({ sum: sql<string>`coalesce(sum(${positions.contracts}), 0)::text` })
+          .from(positions)
+          .where(
+            and(
+              eq(positions.paperAccountId, p.paperAccountId),
+              eq(positions.instrumentId, p.instrumentId),
+              eq(positions.side, p.side),
+              eq(positions.status, 'OPEN'),
+              ne(positions.id, p.id),
+              ...(p.exchangePositionRef ? [eq(positions.exchangePositionRef, p.exchangePositionRef)] : [])
+            )
+          );
+    const residual = D(held.contracts).minus(others?.sum ?? '0');
+    if (residual.gt(0)) {
+      // 7 Dec 2026: this position's whole quantity was closed by confirmed fills, but the leg still
+      // held 4.366 opened by duplicated entry orders that no TrendPilot position manages. Waiting for
+      // the leg to reach zero left the position OPEN with 0 contracts forever. The confirmed fills
+      // decide this position; the rest of the leg is reported (and detected as a quantity mismatch
+      // by the reconciliation monitor), never adopted, closed or estimated here.
+      closed = true;
+      protection = { status: 'PENDING', stopContracts: '0' };
+      stopNotice = `Closed by confirmed fills. The exchange still listed ${residual.toFixed()} on this ${p.side} leg${p.exchangePositionRef ? ` (position ${p.exchangePositionRef})` : ''} that no TrendPilot position manages; it is not TrendPilot's to close. Check the exchange account.`;
+    } else {
       // Best effort: a stop the venue already executed (or removed) may refuse a cancel. The
       // inspection below decides; a cancel error must not undo the recorded exit.
       if (stopId) await venue.cancelOrder(stopId, p.instrumentId).catch(() => undefined);
@@ -498,11 +525,29 @@ export async function processPaperClose(db: Db, job: JobRow, now: Date, hooks: C
   let result: CloseResult | null = null;
   let reconciled = false;
   if (step.kind === 'reconcile') {
-    result = await venue.lookupCloseOrder(intent.clientOrderId, pos.instrumentId);
+    const [fresh] = await db.select().from(orderIntents).where(eq(orderIntents.id, intent.id));
+    const cur = fresh ?? intent;
+    result = await venue.lookupCloseOrder(intent.clientOrderId, pos.instrumentId, { exchangeOrderId: cur.exchangeOrderId });
     reconciled = result !== null;
     const grace = (venue as { reconcileGraceMs?: number }).reconcileGraceMs ?? 0;
     const waited = now.getTime() - (intent.submittedAt?.getTime() ?? 0);
-    if (!result && grace > 0 && waited < grace) throw new Error(`Close ${intent.clientOrderId} not visible at the venue yet (${Math.round(waited / 1000)} s); reconciling before any resubmission.`);
+    if (!result) {
+      // A close the exchange already acknowledged is never sent again: wait (bounded, no attempt
+      // spent) for it to become readable; its fills are booked by this job or the exchange sync.
+      const evidence = await acceptanceEvidence(db, cur);
+      if (evidence) {
+        const note = `${now.toISOString()} AWAITING_EXCHANGE: close ${intent.clientOrderId} not readable yet after ${Math.round(waited / 1000)} s; never resent (${evidence})`;
+        if (waited < ACK_WAIT_MS) {
+          await db.transaction(async (tx) => {
+            await tx.update(orderIntents).set({ lastReconcileAt: now, lastReconcileNote: note.slice(0, 500), updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+            await deferJob(tx, job, new Date(now.getTime() + ACK_RECHECK_MS), note);
+          });
+          return { intentId, exitReason: intent.exitReason ?? undefined, targetLevelId: intent.targetLevelId, positionId: pos.id, state: 'SUBMITTING', reason: 'AWAITING_EXCHANGE', reconciled: false };
+        }
+        throw new Error(`Close ${intent.clientOrderId} acknowledged by the exchange but still not readable after ${Math.round(waited / 1000)} s; never resent (${evidence}).`);
+      }
+      if (grace > 0 && waited < grace) throw new Error(`Close ${intent.clientOrderId} not visible at the venue yet (${Math.round(waited / 1000)} s); reconciling before any resubmission.`);
+    }
   }
   if (!result && pos.mode === 'LIVE' && venue.maker && D(intent.contracts).gte(pos.contracts) && (await activeTakeProfitOrders(db, pos.id)).length) {
     // Maker take profit: an urgent close of the whole remainder first cancels the position's resting
@@ -579,7 +624,7 @@ export async function processPaperClose(db: Db, job: JobRow, now: Date, hooks: C
     const full = result!.status === 'FILLED';
     await tx
       .update(orderIntents)
-      .set({ state: full ? 'FILLED' : 'EXPIRED', stateReason: full ? null : 'PARTIAL_FILL_REMAINDER_EXPIRED', filledContracts: f.contracts, resolvedAt: now, updatedAt: sql`now()` })
+      .set({ state: full ? 'FILLED' : 'EXPIRED', stateReason: full ? null : 'PARTIAL_FILL_REMAINDER_EXPIRED', filledContracts: f.contracts, resolvedAt: now, ...(result!.orderId && !cur!.exchangeOrderId ? { exchangeOrderId: result!.orderId } : {}), updatedAt: sql`now()` })
       .where(eq(orderIntents.id, cur!.id));
     const reversalQueued = await scheduleReversal(tx, cur!, now);
     // After a full fill the scope is free again: act on the latest price right away (e.g. the

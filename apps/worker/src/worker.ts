@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { sql } from 'drizzle-orm';
-import { BitunixAccountSupervisor, refreshAdxContexts, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
+import { assessLiveReconciliation, reconciliationIssueText, BitunixAccountSupervisor, refreshAdxContexts, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
 import { assertLiveTransportAllowed } from '@trendpilot/domain';
 
 /**
@@ -183,6 +183,23 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       log(`halt recovery failed: ${(e as Error).message}`);
     }
   };
+  // Reconciliation monitor (read-only): logs each issue when it appears and when it clears, so a
+  // stale sync, a quantity mismatch or a stuck intent is visible in the worker log within a minute.
+  const reconSeen = new Map<string, string>();
+  const reconCheck = async () => {
+    if (stopping) return;
+    try {
+      const r = await assessLiveReconciliation(handle.db, new Date());
+      const now = new Map<string, string>(r.issues.map((i) => [`${i.code}|${i.connectionId ?? ''}|${i.positionId ?? ''}|${i.intentId ?? ''}|${i.symbol ?? ''}`, `[${i.level}] ${reconciliationIssueText(i)}`]));
+      for (const [k, line] of now) if (!reconSeen.has(k)) log(`reconciliation: ${line}`);
+      for (const [k, line] of reconSeen) if (!now.has(k)) log(`reconciliation cleared: ${line}`);
+      reconSeen.clear();
+      for (const [k, v] of now) reconSeen.set(k, v);
+    } catch (e) {
+      log(`reconciliation monitor failed: ${(e as Error).message}`);
+    }
+  };
+  const reconTimer = opts.processJobs === false ? null : setInterval(() => void reconCheck(), Number(env.RECONCILIATION_CHECK_MS ?? 60_000));
   // Bitunix (read-only): one authenticated private WebSocket per verified Bitunix connection plus
   // REST reconciliation into the exchange account mirror. Queries only; no order path exists.
   const bitunixMode = bitunixPrivateSyncMode(env);
@@ -253,6 +270,7 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       if (bitunixTimer) clearInterval(bitunixTimer);
       if (lighterTimer) clearInterval(lighterTimer);
       if (adxTimer) clearInterval(adxTimer);
+      if (reconTimer) clearInterval(reconTimer);
       clearInterval(beatTimer);
       if (pruneStart) clearTimeout(pruneStart);
       if (pruneTimer) clearInterval(pruneTimer);

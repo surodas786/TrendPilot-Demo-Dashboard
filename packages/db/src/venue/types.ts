@@ -35,16 +35,32 @@ export interface CloseRequest {
   marginMode?: 'ISOLATED' | 'CROSS';
 }
 
+/** What TrendPilot already knows about an order it sent (never a reason to send it again). */
+export interface OrderLookupHint {
+  exchangeOrderId?: string | null;
+}
+
 export interface ExecutionVenue {
   readonly kind: 'PAPER_SIMULATOR' | 'MEXC_PRIVATE' | 'BITUNIX_PRIVATE' | 'LIGHTER_PRIVATE';
   /** EXE-02: opening market order with its stop loss in the same request. */
   placeOpeningOrderWithStop(r: OpeningRequest): Promise<SimResult>;
-  /** EXE-04: what the venue knows about this client order ID (null = no such order). */
-  lookupOrder(clientOrderId: string, instrumentId: string): Promise<SimResult | null>;
+  /**
+   * EXE-04: what the venue knows about this client order ID (null = no such order). `hint`: the
+   * exchange order ID TrendPilot already learned for it (private push, earlier response), used when
+   * a by-client-ID read lags.
+   */
+  lookupOrder(clientOrderId: string, instrumentId: string, hint?: OrderLookupHint): Promise<SimResult | null>;
   inspectProtection(stopOrderId: string, instrumentId: string): Promise<ProtectionState | null>;
   /** Reduce-only market close; never opens exposure in the opposite direction. */
   placeReduceOnlyClose(r: CloseRequest): Promise<CloseResult>;
-  lookupCloseOrder(clientOrderId: string, instrumentId: string): Promise<CloseResult | null>;
+  lookupCloseOrder(clientOrderId: string, instrumentId: string, hint?: OrderLookupHint): Promise<CloseResult | null>;
+  /**
+   * false: an OPENING order whose outcome is uncertain is never sent again under its client ID. The
+   * venue does not reject a repeated client ID (Bitunix accepted the same clientId three times on
+   * 7 Dec 2026), so a resend can only duplicate the entry; the exchange reconciliation settles it.
+   * Absent/true: the existing grace-then-resubmit rule applies (the venue refuses duplicates).
+   */
+  readonly resubmitsUncertainOpen?: boolean;
   /**
    * Resizes the resting stop to `contracts` and returns the stop order ID that now covers the
    * position (a venue may replace the order). Never widens the trigger.
@@ -55,7 +71,7 @@ export interface ExecutionVenue {
    * Venue position for the account and contract. With `side`, only that leg (Hedge keeps a Long and
    * a Short separately; One-way reports zero for the other side). Without it, the net position.
    */
-  position(paperAccountId: string, instrumentId: string, tx?: Executor, side?: 'LONG' | 'SHORT'): Promise<{ side: string | null; contracts: string }>;
+  position(paperAccountId: string, instrumentId: string, tx?: Executor, side?: 'LONG' | 'SHORT', positionRef?: string | null): Promise<{ side: string | null; contracts: string }>;
   /** Venue stop order ID for a position's stored stop reference. */
   stopOrderIdFor(stopRef: string, tx?: Executor): Promise<string | null>;
   /** Maker execution operations; absent on venues that do not implement them (MEXC, Lighter, Paper). */

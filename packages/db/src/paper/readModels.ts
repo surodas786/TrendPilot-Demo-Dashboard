@@ -104,6 +104,13 @@ export interface PositionDto {
     pendingContracts: string | null;
     /** Why the fills are still pending (null when not pending or not checked yet). */
     pendingReason: string | null;
+    /**
+     * Open Live positions: can the shown state be relied on? VERIFIED (the exchange confirmed it within
+     * POSITION_VERIFY_STALE_MS), STALE (no confirmation since: shown as unverified, never as closed),
+     * UNLINKED (TrendPilot cannot match it to an exchange position: closes on the exchange are not
+     * seen; support recovers it), NOTHING_MANAGED (0 contracts left: support finalizes it).
+     */
+    verification: 'VERIFIED' | 'STALE' | 'UNLINKED' | 'NOTHING_MANAGED' | null;
   } | null;
   /** Live: automatic exits are paused for this position after the exchange rejected a close. */
   exitHalt: { at: string; reason: string; text: string } | null;
@@ -230,6 +237,17 @@ type InstRef = { exchange: string; exchangeSymbol: string; base: string; quote: 
 
 type StratRef = { packageId: string | null; version: number | null; signalGenerator: SignalGenerator | null; name: string | null } | null;
 
+/** An open Live position not confirmed by an exchange sync for this long is shown as unverified. */
+export const POSITION_VERIFY_STALE_MS = 180_000;
+
+function positionVerification(p: typeof positions.$inferSelect, exchange: string, now: Date = new Date()): 'VERIFIED' | 'STALE' | 'UNLINKED' | 'NOTHING_MANAGED' | null {
+  if (p.status !== 'OPEN') return null;
+  if (new Decimal(p.contracts).isZero()) return 'NOTHING_MANAGED';
+  if (exchange === 'BITUNIX' && !p.exchangePositionRef && now.getTime() - p.openedAt.getTime() > 300_000) return 'UNLINKED';
+  if (!p.exchangeSyncedAt || now.getTime() - p.exchangeSyncedAt.getTime() > POSITION_VERIFY_STALE_MS) return 'STALE';
+  return 'VERIFIED';
+}
+
 function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$inferSelect; symbol: string; inst: InstRef; ev: typeof signalEvents.$inferSelect | null; strat?: StratRef }): PositionDto {
   return {
     id: p.id,
@@ -277,7 +295,8 @@ function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$infer
             closeState: p.exchangeCloseState,
             flatAt: p.exchangeFlatAt?.toISOString() ?? null,
             pendingContracts: n(p.exchangePendingContracts),
-            pendingReason: p.exchangePendingReason
+            pendingReason: p.exchangePendingReason,
+            verification: positionVerification(p, inst.exchange)
           }
         : null,
     exitHalt: p.exitHaltedAt ? { at: p.exitHaltedAt.toISOString(), reason: p.exitHaltReason ?? 'EXIT_HALTED', text: exitHaltText(p.exitHaltReason ?? 'EXIT_HALTED') } : null,
@@ -605,8 +624,70 @@ export async function getMyTrade(db: Executor, ownerId: string, positionId: stri
 }
 
 /** GET /v1/me/commands/{id}: status of a close command the investor submitted (owner-scoped). */
-export async function getMyCommand(db: Executor, ownerId: string, id: string) {
+/**
+ * What happened to a close request, in the investor's terms. Derived only from recorded evidence:
+ * QUEUED (nothing sent yet), SENT (sent, awaiting the exchange), PARTIAL, UNCERTAIN (no answer we can
+ * rely on yet: never treated as flat, never resent blindly), REJECTED (nothing executed), FILLED (this
+ * order executed; the position still holds the rest) and CONFIRMED_FLAT (closed by confirmed fills).
+ */
+export type CloseOutcomePhase = 'QUEUED' | 'SENT' | 'PARTIAL' | 'UNCERTAIN' | 'REJECTED' | 'FILLED' | 'CONFIRMED_FLAT';
+
+/** Seconds after sending before an unconfirmed close is shown as uncertain. */
+export const CLOSE_UNCERTAIN_AFTER_MS = 120_000;
+
+/** Rejections decided by TrendPilot's own pre-send checks: no order reached the exchange. */
+const REFUSED_BEFORE_SEND = /^(CLOSE_POSITION_MISMATCH|REDUCE_ONLY_NO_POSITION|POSITION_MODE_MISMATCH|CAPABILITY_UNVERIFIED|CLOSE_QTY_RESERVED|CLIENT_ORDER_ID_TOO_LONG|LIVE_|NOT_SENT)/;
+
+export function closeOutcome(
+  o: Pick<OrderDto, 'state' | 'stateReason' | 'contracts' | 'filledContracts' | 'submittedAt' | 'exchangeOrderId' | 'clientOrderId' | 'job'>,
+  position: { status: string; exchangeCloseState: string | null } | null,
+  now: Date = new Date()
+): { phase: CloseOutcomePhase; message: string; sentToExchange: boolean | null; retryAllowed: boolean } {
+  const filled = Number(o.filledContracts || '0');
+  const sentAgo = o.submittedAt ? now.getTime() - new Date(o.submittedAt).getTime() : 0;
+  const ref = `Reference ${o.clientOrderId}${o.exchangeOrderId ? `, exchange order ${o.exchangeOrderId}` : ''}.`;
+  if (o.state === 'FILLED') {
+    if (position && position.status !== 'OPEN')
+      return { phase: 'CONFIRMED_FLAT', sentToExchange: true, retryAllowed: false, message: position.exchangeCloseState === 'FILLS_PENDING' ? `Closed. The exchange confirmed the position is flat; final price and fees are added when the exchange lists the fills. ${ref}` : `Closed: the exchange confirmed the fill. ${ref}` };
+    return { phase: 'FILLED', sentToExchange: true, retryAllowed: true, message: `The close order filled ${o.filledContracts}; the position still holds the rest. ${ref}` };
+  }
+  if (o.state === 'REJECTED' || o.state === 'CANCELLED' || o.state === 'EXPIRED') {
+    const before = REFUSED_BEFORE_SEND.test(o.stateReason ?? '') && !o.exchangeOrderId;
+    const why = o.stateReason ?? o.state;
+    const hint = /^CLOSE_POSITION_MISMATCH:AMBIGUOUS/.test(why)
+      ? ' The exchange holds more than one position on this side, so TrendPilot cannot tell which one is this trade. Nothing was closed. Contact support; do not repeat the request.'
+      : /^REDUCE_ONLY_NO_POSITION/.test(why)
+        ? ' The exchange shows no open position for this trade (it may already be closed on the exchange). TrendPilot updates it from the exchange records.'
+        : before
+          ? ' Nothing was sent to the exchange.'
+          : ' The exchange did not execute it.';
+    return { phase: filled > 0 ? 'PARTIAL' : 'REJECTED', sentToExchange: before ? false : o.exchangeOrderId ? true : null, retryAllowed: !/^CLOSE_POSITION_MISMATCH|^REDUCE_ONLY_NO_POSITION/.test(why), message: `Close not completed: ${why}.${hint} ${ref}` };
+  }
+  if (o.state === 'INTENT') return { phase: 'QUEUED', sentToExchange: false, retryAllowed: false, message: `Close queued; it is sent to the exchange within seconds. ${ref}` };
+  if (o.state === 'PARTIALLY_FILLED' || filled > 0) return { phase: 'PARTIAL', sentToExchange: true, retryAllowed: false, message: `Partly filled: ${o.filledContracts} of ${o.contracts}. Waiting for the rest. ${ref}` };
+  if (o.state === 'UNKNOWN' || o.job?.status === 'DEAD' || sentAgo > CLOSE_UNCERTAIN_AFTER_MS)
+    return { phase: 'UNCERTAIN', sentToExchange: null, retryAllowed: false, message: `Not confirmed yet: TrendPilot has no reliable answer from the exchange and is checking its records. It is not treated as closed and not sent again. ${ref}` };
+  return { phase: 'SENT', sentToExchange: true, retryAllowed: false, message: `Sent to the exchange; waiting for confirmation. ${ref}` };
+}
+
+export async function getMyCommand(db: Executor, ownerId: string, id: string, now: Date = new Date()) {
   const o = await getMyOrder(db, ownerId, id);
   if (!o || o.kind !== 'CLOSE') return undefined;
-  return { id: o.id, kind: 'POSITION_CLOSE', state: o.state, stateReason: o.stateReason, positionId: o.positionId, exitReason: o.exitReason, requestedContracts: o.contracts, filledContracts: o.filledContracts, fills: o.fills, createdAt: o.createdAt, resolvedAt: o.resolvedAt };
+  const [pos] = o.positionId ? await db.select({ status: positions.status, exchangeCloseState: positions.exchangeCloseState }).from(positions).where(and(eq(positions.id, o.positionId), eq(positions.ownerId, ownerId))) : [];
+  return {
+    id: o.id,
+    kind: 'POSITION_CLOSE',
+    state: o.state,
+    stateReason: o.stateReason,
+    positionId: o.positionId,
+    exitReason: o.exitReason,
+    requestedContracts: o.contracts,
+    filledContracts: o.filledContracts,
+    fills: o.fills,
+    createdAt: o.createdAt,
+    resolvedAt: o.resolvedAt,
+    reference: o.clientOrderId,
+    exchangeOrderId: o.exchangeOrderId,
+    outcome: closeOutcome(o, pos ?? null, now)
+  };
 }
