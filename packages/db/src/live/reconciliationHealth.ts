@@ -23,7 +23,10 @@ import { exchangeAccountEvents, exchangeConnections, exchangePositions, instrume
  *  - FILLS_PENDING_STALE: a flat-confirmed close whose fills are still not listed after 30 min;
  *  - QUANTITY_MISMATCH: exchange leg quantity ≠ TrendPilot open quantity per symbol and side,
  *    only judged on a fresh sync (< 180 s) and with no order in flight on that contract;
- *  - DUPLICATE_CLIENT_ORDER: one TrendPilot client ID on two or more exchange orders (7 days).
+ *  - DUPLICATE_CLIENT_ORDER: one TrendPilot client ID on two or more exchange orders (7 days);
+ *  - FINALIZATION_PENDING: the exchange confirms the position flat but it is still OPEN after 5 min
+ *    (finalization runs in the next sync, 60 s; it is blocked only by incomplete fills or an
+ *    unresolved order, both named in the detail).
  */
 export const RECONCILIATION_THRESHOLDS = {
   syncWarnMs: 180_000,
@@ -35,7 +38,8 @@ export const RECONCILIATION_THRESHOLDS = {
   closeRejectCount: 2,
   fillsPendingMs: 1_800_000,
   duplicateLookbackMs: 7 * 86_400_000,
-  deadJobLookbackMs: 86_400_000
+  deadJobLookbackMs: 86_400_000,
+  finalizationPendingMs: 300_000
 } as const;
 
 export type ReconciliationCode =
@@ -51,7 +55,8 @@ export type ReconciliationCode =
   | 'REPEATED_CLOSE_FAILURE'
   | 'EXITS_HALTED'
   | 'FILLS_PENDING_STALE'
-  | 'DEAD_LIVE_JOB';
+  | 'DEAD_LIVE_JOB'
+  | 'FINALIZATION_PENDING';
 
 export interface ReconciliationIssue {
   level: 'ERROR' | 'WARN';
@@ -171,6 +176,8 @@ export async function assessLiveReconciliation(db: Executor, now: Date = new Dat
   for (const { p, exchange, symbol, email } of openLive) {
     const c = connOf(p.ownerId, exchange);
     const base = { exchange, connectionId: c?.id ?? null, ownerEmail: email, positionId: p.id, symbol: symbol ?? undefined };
+    if (p.exchangeFlatAt && p.exchangeContracts !== null && D(p.exchangeContracts).isZero() && age(now, p.exchangeFlatAt)! > T.finalizationPendingMs)
+      issues.push({ ...base, level: 'ERROR', code: 'FINALIZATION_PENDING', detail: `exchange confirmed flat at ${p.exchangeFlatAt.toISOString()} but the position is still OPEN (${p.contracts} managed); shown as flat, accounting pending — see the sync log / ops:position-recovery` });
     if (D(p.contracts).isZero()) issues.push({ ...base, level: 'ERROR', code: 'ZERO_CONTRACTS_OPEN', detail: `OPEN with 0 contracts since ${p.updatedAt.toISOString()}; needs ops:position-recovery` });
     else if (exchange === 'BITUNIX' && !p.exchangePositionRef && age(now, p.openedAt)! > T.unlinkedGraceMs)
       issues.push({ ...base, level: 'ERROR', code: 'UNLINKED_POSITION', detail: `no Bitunix positionId stored ${Math.round(age(now, p.openedAt)! / 60_000)} min after opening; exchange-side closes cannot be matched; needs ops:position-recovery` });

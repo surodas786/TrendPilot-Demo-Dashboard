@@ -17,6 +17,7 @@ import {
   BitunixQuoteWriter,
   closeOutcome,
   evaluateAndReserveEntry,
+  getMyDashboard,
   ExchangePriceCache,
   installBitunixTestSeam,
   installLiveTestSeam,
@@ -35,6 +36,7 @@ import * as conn from '@/app/v1/me/exchange-connection/route';
 import * as activate from '@/app/v1/me/live/activate/route';
 import * as closePos from '@/app/v1/me/positions/[id]/close/route';
 import * as command from '@/app/v1/me/commands/[id]/route';
+import * as trades from '@/app/v1/me/trades/[id]/route';
 import * as bitunixInstrument from '@/app/v1/admin/instruments/bitunix/route';
 import * as approve from '@/app/v1/admin/live/connections/[id]/approve/route';
 import * as capabilities from '@/app/v1/admin/live/capabilities/route';
@@ -94,6 +96,8 @@ async function bitunixQuote(mark = '64000') {
 
 /** A new alert bar, a fresh quote, then the real entry evaluation (reservation + paper.submit job) for A. */
 async function enter(side: 'LONG' | 'SHORT'): Promise<string> {
+  // Time only moves forward (tests advance the clock): the next bar starts after the current time.
+  while (bar.getTime() + M15 <= clock.now.getTime()) bar = new Date(bar.getTime() + M15);
   bar = new Date(bar.getTime() + M15);
   clock.now = plus(new Date(bar.getTime() + M15), 3);
   setTestClock(() => clock.now);
@@ -339,8 +343,14 @@ describe('closed on Bitunix by the investor', () => {
   });
 });
 
-describe('legacy incident rows: reported, refused clearly, and recovered by the operator tool', () => {
-  it('unlinked position among several legs (Shaheen): close refused as ambiguous, nothing sent; dry run changes nothing; apply links and books the real exchange close once', async () => {
+describe('legacy incident rows: settled from exchange evidence by the scheduled sync; the operator dry run predicts it', () => {
+  // Trading entries (fills, fees, margin, P&L). The Live wallet also follows Bitunix's balance through
+  // EXCHANGE_BALANCE_SYNC: after a booking the next sync adds one re-alignment, then none.
+  const ledgerCount = async () => (await direct.db.select().from(schema.ledgerEntries).where(eq(schema.ledgerEntries.ownerId, idA))).filter((l) => l.kind !== 'EXCHANGE_BALANCE_SYNC').length;
+  const balanceSyncs = async () => (await direct.db.select().from(schema.ledgerEntries).where(eq(schema.ledgerEntries.ownerId, idA))).filter((l) => l.kind === 'EXCHANGE_BALANCE_SYNC').length;
+  const dashboard = () => getMyDashboard(direct.db, { id: idA, timezone: 'UTC' }, { now: clock.now, mode: 'LIVE', exchange: 'BITUNIX' });
+
+  it('unlinked among several legs (Shaheen): close refused as ambiguous; while the leg is open nothing is guessed; once Bitunix confirms it closed, the sync links it and books the real close exactly as the dry run previewed, once', async () => {
     const x = exOf(idA);
     x.separateLegs = true;
     const dupA = { positionId: '733333333331', symbol: 'BTCUSDT', side: 'SHORT' as const, qty: '0.0031', avgOpenPrice: '64000', ctime: clock.now.getTime(), mtime: clock.now.getTime() };
@@ -349,7 +359,7 @@ describe('legacy incident rows: reported, refused clearly, and recovered by the 
     await drain(clock.now);
     const [p] = (await openPositions()).filter((q) => q.openIntentId === id);
     const leg = p!.exchangePositionRef!;
-    // As left by the previous release: no positionId stored, opened hours ago (no automatic late link).
+    // As left by the earlier release: no positionId stored, opened hours ago.
     await direct.db.update(schema.positions).set({ exchangePositionRef: null, openedAt: plus(clock.now, -3 * 3600) }).where(eq(schema.positions.id, p!.id));
     const sent = x.posts.length;
     const r = await call(closePos.POST, { method: 'POST', path: '/x', cookie: cookies.a, params: { id: p!.id }, headers: { 'idempotency-key': 'close-ambiguous-1' } });
@@ -359,51 +369,57 @@ describe('legacy incident rows: reported, refused clearly, and recovered by the 
     const c = await call(command.GET, { method: 'GET', path: '/x', cookie: cookies.a, params: { id: r.body.commandId } });
     expect(c.body.outcome).toMatchObject({ phase: 'REJECTED', sentToExchange: false, retryAllowed: false });
     expect(c.body.outcome.message).toMatch(/more than one position on this side/);
-    // The investor closes it on Bitunix. The sync cannot match it: reported, not guessed.
+
+    // Leg still open on Bitunix: proven, but an old position is not linked to live exposure automatically.
+    const s0 = await sync();
+    expect(s0.links?.find((l) => l.positionId === p!.id)).toMatchObject({ result: 'ANOMALY', reason: expect.stringMatching(/still OPEN on Bitunix; not linked automatically/) });
+    expect(await position(p!.id)).toMatchObject({ status: 'OPEN', exchangePositionRef: null });
+    expect((await assessLiveReconciliation(direct.db, clock.now, { ownerId: idA })).issues.map((i) => i.code)).toContain('UNLINKED_POSITION');
+    const h0 = (await listMyHoldings(direct.db, idA, clock.now)).find((h) => h.id === p!.id)!;
+    expect(h0).toMatchObject({ countsAsOpen: true, venueSync: { verification: 'UNLINKED', exposure: 'UNCONFIRMED' } });
+
+    // The investor closes it on Bitunix. Dry run first: concrete preview, nothing written, nothing sent.
     const manual = x.closeLegManually(leg, { price: '63900', fee: '0' });
     await tick(5);
-    const s = await sync();
-    expect(s.ok).toBe(true);
-    expect(await position(p!.id)).toMatchObject({ status: 'OPEN' });
-    const health = await assessLiveReconciliation(direct.db, clock.now, { ownerId: idA });
-    expect(health.issues.map((i) => i.code)).toContain('UNLINKED_POSITION');
-    const holdings = await listMyHoldings(direct.db, idA, clock.now);
-    expect(holdings.find((h) => h.id === p!.id)?.venueSync?.verification).toBe('UNLINKED');
-
-    // Dry run: concrete preview, nothing written, nothing sent.
     const before = await position(p!.id);
-    const ledgerBefore = (await direct.db.select().from(schema.ledgerEntries).where(eq(schema.ledgerEntries.ownerId, idA))).length;
+    const l0 = await ledgerCount();
     const plan = await planBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId }, clock.now);
     const pp = plan.positions.find((q) => q.positionId === p!.id)!;
-    expect(pp.problem).toBe('UNLINKED');
-    expect(pp.blockers).toEqual([]);
+    expect(pp).toMatchObject({ problem: 'UNLINKED', blockers: [] });
     expect(pp.actions.map((a) => a.kind)).toEqual(['LINK_LEG', 'BOOK_EXCHANGE_CLOSE']);
     expect(pp.actions[1]!.fill).toMatchObject({ exchangeFillId: `bitunix:${manual.orderId}`, reason: 'EXTERNAL_CLOSE', fee: '0' });
-    expect(D(pp.actions[1]!.fill!.price).eq('63900')).toBe(true);
     expect(pp.after).toMatchObject({ status: 'CLOSED', exchangePositionRef: leg, closeReason: 'EXTERNAL_CLOSE' });
     expect(plan.exchange.unattributedExposure.map((l) => l.positionId)).toContain(dupA.positionId);
     expect(await position(p!.id)).toEqual(before);
-    expect((await direct.db.select().from(schema.ledgerEntries).where(eq(schema.ledgerEntries.ownerId, idA))).length).toBe(ledgerBefore);
+    expect(await ledgerCount()).toBe(l0);
     expect(x.posts.length).toBe(sent);
 
-    // Apply: linked, the real fill booked, margin released, audited. Applying again changes nothing.
-    const applied = await applyBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId }, { userId: null, correlationId: 'test-recovery' }, clock.now);
-    expect(applied.results.find((q) => q.positionId === p!.id)).toMatchObject({ outcome: 'APPLIED' });
+    // The scheduled sync (no operator action): linked to the proven, closed leg; the real fill booked.
+    const s1 = await sync();
+    expect(s1.ok).toBe(true);
     const after = await position(p!.id);
-    expect(after).toMatchObject({ status: 'CLOSED', exchangePositionRef: leg, marginUsdt: '0.00000000' });
+    expect(after).toMatchObject({ status: 'CLOSED', exchangePositionRef: leg, marginUsdt: '0.00000000', closeReason: 'EXTERNAL_CLOSE' });
     const ex = await exitsOf(p!.id);
     expect(ex).toHaveLength(1);
-    expect(ex[0]).toMatchObject({ exchangeFillId: `bitunix:${manual.orderId}`, reason: 'EXTERNAL_CLOSE' });
+    expect(ex[0]).toMatchObject({ exchangeFillId: pp.actions[1]!.fill!.exchangeFillId, reason: 'EXTERNAL_CLOSE' });
+    expect(D(ex[0]!.price).eq(pp.actions[1]!.fill!.price)).toBe(true);
+    expect(D(ex[0]!.fee).eq('0')).toBe(true);
+    const l1 = await ledgerCount();
+    // Repeated reconciliation (REST again, operator apply): no duplicate fills, ledger entries or releases.
+    expect((await sync()).ok).toBe(true);
+    const b1 = await balanceSyncs();
+    for (let i = 0; i < 3; i++) expect((await sync()).ok).toBe(true);
+    expect(await balanceSyncs()).toBe(b1); // wallet re-aligned once, then stable
     const again = await applyBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId }, { userId: null, correlationId: 'test-recovery-2' }, clock.now);
-    expect(again.results.find((q) => q.positionId === p!.id)).toBeUndefined(); // no longer open: out of scope
+    expect(again.results.find((q) => q.positionId === p!.id)).toBeUndefined();
     expect(await exitsOf(p!.id)).toHaveLength(1);
+    expect(await ledgerCount()).toBe(l1);
     expect(x.posts.length).toBe(sent);
-    const audits = await direct.db.select().from(schema.auditEvents).where(and(eq(schema.auditEvents.action, 'POSITION_RECOVERY'), eq(schema.auditEvents.targetId, p!.id)));
-    expect(audits).toHaveLength(1);
+    expect((await listMyHoldings(direct.db, idA, clock.now)).find((h) => h.id === p!.id)).toBeUndefined();
     await flatten();
   });
 
-  it('OPEN with 0 contracts (Surodas): sync reports it, close API explains it, recovery finalizes it without ledger change, idempotently', async () => {
+  it('OPEN with 0 contracts (Surodas): the sync after a restart finalizes it from the booked fills once Bitunix confirms the leg closed; repeats change nothing', async () => {
     const x = exOf(idA);
     const id = await enter('SHORT');
     await drain(clock.now);
@@ -412,29 +428,114 @@ describe('legacy incident rows: reported, refused clearly, and recovered by the 
     await drain(clock.now);
     const closed = await position(p!.id);
     expect(closed.status).toBe('CLOSED');
-    // As left by the previous release: the whole quantity closed by a confirmed fill, the row still OPEN.
-    await direct.db.update(schema.positions).set({ status: 'OPEN', closedAt: null, closeReason: null }).where(eq(schema.positions.id, p!.id));
-    const s = await sync();
-    expect(s.ok).toBe(true);
-    const health = await assessLiveReconciliation(direct.db, clock.now, { ownerId: idA });
-    expect(health.issues.map((i) => i.code)).toContain('ZERO_CONTRACTS_OPEN');
+    // As left by the earlier release: whole quantity closed by a confirmed fill, the row still OPEN.
+    await direct.db.update(schema.positions).set({ status: 'OPEN', closedAt: null, closeReason: null, exchangeFlatAt: null, exchangeContracts: null }).where(eq(schema.positions.id, p!.id));
     const r = await call(closePos.POST, { method: 'POST', path: '/x', cookie: cookies.a, params: { id: p!.id }, headers: { 'idempotency-key': 'close-zero-qty-1' } });
     expect(r.status).toBe(409);
     expect(r.body.message).toMatch(/no remaining quantity/);
-
-    const ledger = async () => (await direct.db.select().from(schema.ledgerEntries).where(eq(schema.ledgerEntries.ownerId, idA))).length;
-    const l0 = await ledger();
     const plan = await planBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId, positionId: p!.id }, clock.now);
     expect(plan.positions[0]).toMatchObject({ problem: 'ZERO_CONTRACTS_OPEN', blockers: [], after: { status: 'CLOSED', closeReason: 'PROTECTION_FAILURE' } });
-    expect(plan.positions[0]!.actions[0]!.kind).toBe('FINALIZE_ZERO_QUANTITY');
+    const l0 = await ledgerCount();
     const sent = x.posts.length;
-    const res = await applyBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId, positionId: p!.id }, { userId: null, correlationId: 'test-finalize' }, clock.now);
-    expect(res.results[0]).toMatchObject({ outcome: 'APPLIED' });
-    expect(await position(p!.id)).toMatchObject({ status: 'CLOSED', closeReason: 'PROTECTION_FAILURE', closedAt: closed.closedAt });
-    expect(await ledger()).toBe(l0); // margin was already released by the booked exit
+    // "Restart": nothing is held in memory; the next scheduled sync alone finalizes it.
+    const s = await sync();
+    expect(s.links?.find((l) => l.positionId === p!.id)).toMatchObject({ result: 'FINALIZED' });
+    expect(await position(p!.id)).toMatchObject({ status: 'CLOSED', closeReason: 'PROTECTION_FAILURE', closedAt: closed.closedAt, contracts: '0.000000000000' });
+    for (let i = 0; i < 3; i++) expect((await sync()).ok).toBe(true);
+    expect(await ledgerCount()).toBe(l0); // margin already released by the booked exit: no ledger change
+    expect(await exitsOf(p!.id)).toHaveLength(1);
     expect(x.posts.length).toBe(sent);
+    const audits = await direct.db.select().from(schema.auditEvents).where(and(eq(schema.auditEvents.action, 'POSITION_FINALIZE_EXCHANGE_FLAT'), eq(schema.auditEvents.targetId, p!.id)));
+    expect(audits).toHaveLength(1);
     const again = await applyBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId, positionId: p!.id }, { userId: null, correlationId: 'test-finalize-2' }, clock.now);
     expect(again.results).toHaveLength(0);
+    await flatten();
+  });
+
+  it('zero local quantity WITHOUT confirmed exchange flatness stays open and unverified; a failed read is never flatness; once flat but not finalizable it leaves the open counts and exposure', async () => {
+    const x = exOf(idA);
+    const id = await enter('SHORT');
+    await drain(clock.now);
+    expect((await sync()).ok).toBe(true);
+    const [p] = (await openPositions()).filter((q) => q.openIntentId === id);
+    // Local quantity reads 0 (inconsistent record, no booked exit), the leg is still open on Bitunix.
+    await direct.db.update(schema.positions).set({ contracts: '0', marginUsdt: '0' }).where(eq(schema.positions.id, p!.id));
+    const s = await sync();
+    expect(s.links?.find((l) => l.positionId === p!.id)).toMatchObject({ result: 'ANOMALY', reason: expect.stringMatching(/not closed on a local zero alone/) });
+    expect(await position(p!.id)).toMatchObject({ status: 'OPEN' });
+    const h = (await listMyHoldings(direct.db, idA, clock.now)).find((q) => q.id === p!.id)!;
+    expect(h).toMatchObject({ countsAsOpen: true, venueSync: { exposure: 'UNCONFIRMED', verification: 'NOTHING_MANAGED' } });
+    expect((await planBitunixRecovery(direct.db, x, { paperAccountId: p!.paperAccountId, positionId: p!.id }, clock.now)).positions[0]!.blockers.join(' ')).toMatch(/does not confirm leg .* closed/);
+
+    // Bitunix closes the leg, but the reads fail: nothing changes (an API failure is not flatness).
+    x.closeLegManually(p!.exchangePositionRef!, { price: '64000' });
+    x.failOn('/api/v1/futures/position/get_pending_positions');
+    const failed = await sync();
+    expect(failed.ok).toBe(false);
+    expect(await position(p!.id)).toMatchObject({ status: 'OPEN', exchangeFlatAt: null });
+    x.failures.clear();
+
+    // Reads succeed: Bitunix confirms flat. No booked fill covers the position, so it is NOT finalized
+    // and nothing is estimated, but it no longer counts as open exposure.
+    await tick(5);
+    const ok = await sync();
+    expect(ok.ok).toBe(true);
+    expect(ok.links?.find((l) => l.positionId === p!.id)).toMatchObject({ result: 'ANOMALY', reason: expect.stringMatching(/booked exits cover 0/) });
+    const flat = await position(p!.id);
+    expect(flat.status).toBe('OPEN');
+    expect(flat.exchangeFlatAt).not.toBeNull();
+    const hs = await listMyHoldings(direct.db, idA, clock.now);
+    const hf = hs.find((q) => q.id === p!.id)!;
+    expect(hf).toMatchObject({ countsAsOpen: false, unrealizedPnlUsdt: null, notionalUsdt: null, liquidation: null, venueSync: { exposure: 'FLAT_CONFIRMED', accounting: 'PENDING' } });
+    const d = await dashboard();
+    expect(d.positions).toMatchObject({ open: hs.filter((q) => q.countsAsOpen).length, flatAccountingPending: 1 });
+    clock.now = plus(clock.now, 360);
+    expect((await assessLiveReconciliation(direct.db, clock.now, { ownerId: idA })).issues.map((i) => i.code)).toContain('FINALIZATION_PENDING');
+    await flatten();
+  });
+
+  it('confirmed flat with delayed fill history: Closed and out of every open count at once, accounting visibly pending; fills booked once after a restart; repeats add nothing', async () => {
+    const x = exOf(idA);
+    const id = await enter('LONG');
+    await drain(clock.now);
+    expect((await sync()).ok).toBe(true);
+    const [p] = (await openPositions()).filter((q) => q.openIntentId === id);
+    expect((await dashboard()).positions.open).toBeGreaterThanOrEqual(1);
+    const openBefore = (await dashboard()).positions.open;
+    const manual = x.closeLegManually(p!.exchangePositionRef!, { price: '64100', fee: '0.12', listTrades: false });
+    await tick(5);
+    expect((await sync()).ok).toBe(true);
+    const pend = await position(p!.id);
+    expect(pend).toMatchObject({ status: 'CLOSED', exchangeCloseState: 'FILLS_PENDING' });
+    expect((await listMyHoldings(direct.db, idA, clock.now)).find((h) => h.id === p!.id)).toBeUndefined();
+    expect((await dashboard()).positions.open).toBe(openBefore - 1);
+    const trade = await call(trades.GET, { method: 'GET', path: '/x', cookie: cookies.a, params: { id: p!.id } });
+    expect(trade.body.venueSync).toMatchObject({ exposure: 'CLOSED', accounting: 'PENDING' });
+    const l1 = await ledgerCount();
+    // Bounded, specific diagnostics while pending; repeated syncs book nothing twice.
+    for (let i = 0; i < 3; i++) expect((await sync()).ok).toBe(true);
+    expect((await position(p!.id)).exchangePendingReason).toMatch(/checked leg .*: Bitunix lists \d+ trade\(s\), 0 unbooked closing order\(s\)/);
+    expect(await ledgerCount()).toBe(l1);
+    expect(await exitsOf(p!.id)).toHaveLength(0);
+    // After 30 min checks slow to every 10 min (alerted as FILLS_PENDING_STALE).
+    clock.now = plus(clock.now, 31 * 60);
+    expect((await sync()).ok).toBe(true);
+    const checkedAt = (await position(p!.id)).exchangeSyncedAt!;
+    clock.now = plus(clock.now, 60);
+    expect((await sync()).ok).toBe(true);
+    expect((await position(p!.id)).exchangeSyncedAt).toEqual(checkedAt);
+    expect((await assessLiveReconciliation(direct.db, clock.now, { ownerId: idA })).issues.map((i) => i.code)).toContain('FILLS_PENDING_STALE');
+    // Bitunix lists the trade; after a restart the next due sync books it once.
+    x.trades.push({ tradeId: '888000000002', orderId: manual.orderId, positionId: p!.exchangePositionRef!, symbol: 'BTCUSDT', side: 'SELL', qty: p!.contracts.replace(/0+$/, ''), price: '64100', fee: '0.12', realizedPNL: '0.31', reduceOnly: true, clientId: manual.clientId, ctime: clock.now.getTime() });
+    clock.now = plus(clock.now, 11 * 60);
+    expect((await sync()).ok).toBe(true);
+    for (let i = 0; i < 2; i++) expect((await sync()).ok).toBe(true);
+    const ex = await exitsOf(p!.id);
+    expect(ex).toHaveLength(1);
+    expect(D(ex[0]!.price).eq('64100')).toBe(true);
+    expect(await ledgerCount()).toBe(l1 + 2); // realized P&L + fee, once
+    const done = await call(trades.GET, { method: 'GET', path: '/x', cookie: cookies.a, params: { id: p!.id } });
+    expect(done.body.venueSync).toMatchObject({ exposure: 'CLOSED', accounting: 'COMPLETE' });
     await flatten();
   });
 });

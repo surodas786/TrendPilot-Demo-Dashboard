@@ -58,7 +58,9 @@ export interface HoldingDto extends PositionDto {
    * LIVE Bitunix: the exchange leg this position manages, as Bitunix last reported it (the position
    * mirror, by exchange positionId). Null when unlinked or not a Bitunix Live position.
    */
-  venueLeg: { positionId: string; qty: string; avgOpenPrice: string | null; marginUsdt: string | null; liqPrice: string | null; leverage: number | null; marginMode: string | null; origin: string; reportedAt: string | null } | null;
+  venueLeg: { positionId: string; qty: string; avgOpenPrice: string | null; marginUsdt: string | null; liqPrice: string | null; leverage: number | null; marginMode: string | null; origin: string; reportedAt: string | null; status: string; closedAt: string | null } | null;
+  /** false when the exchange confirms no exposure (flat): excluded from open counts, notional and unrealized P&L. */
+  countsAsOpen: boolean;
 }
 
 async function priceFor(db: Executor, instrumentId: string, now: Date): Promise<HoldingPrice | null> {
@@ -112,14 +114,18 @@ export async function listMyHoldings(db: Executor, ownerId: string, now: Date, m
     if (!prices.has(m.instrumentId)) prices.set(m.instrumentId, await priceFor(db, m.instrumentId, now));
     const price = prices.get(m.instrumentId)!;
     const f = funding.find((x) => x.positionId === p.id);
+    // Flat at the exchange: no exposure, so no unrealized P&L, notional or liquidation price.
+    const flat = p.venueSync?.exposure === 'FLAT_CONFIRMED';
     out.push({
       ...p,
       price,
-      unrealizedPnlUsdt: price ? unrealizedPnl(p.side as 'LONG' | 'SHORT', p.avgEntryPrice, price.mark, p.contracts, m.multiplier) : null,
+      countsAsOpen: !flat,
+      unrealizedPnlUsdt: flat ? null : price ? unrealizedPnl(p.side as 'LONG' | 'SHORT', p.avgEntryPrice, price.mark, p.contracts, m.multiplier) : null,
       unrealizedBasis: 'MARK',
-      notionalUsdt: price ? s(D(p.contracts).times(m.multiplier).times(price.mark)) : null,
-      liquidation:
-        p.mode === 'LIVE'
+      notionalUsdt: flat ? null : price ? s(D(p.contracts).times(m.multiplier).times(price.mark)) : null,
+      liquidation: flat
+        ? null
+        : p.mode === 'LIVE'
           ? p.venueSync?.liquidationPrice
             ? { price: p.venueSync.liquidationPrice, label: `${exchangeLabel(p.exchange)} liquidation price (as reported, last sync)` }
             : null
@@ -131,7 +137,20 @@ export async function listMyHoldings(db: Executor, ownerId: string, now: Date, m
       venueLeg: (() => {
         const l = p.mode === 'LIVE' && p.exchange === 'BITUNIX' ? legs.find((x) => x.exchangePositionId === p.venueSync?.positionRef && x.status !== 'DETACHED') : undefined;
         return l
-          ? { positionId: l.exchangePositionId, qty: D(l.qty).toFixed(), avgOpenPrice: l.avgOpenPrice === null ? null : D(l.avgOpenPrice).toFixed(), marginUsdt: l.margin === null ? null : D(l.margin).toFixed(), liqPrice: l.liqPrice === null ? null : D(l.liqPrice).toFixed(), leverage: l.leverage, marginMode: l.marginMode, origin: l.origin, reportedAt: l.exchangeUpdatedAt?.toISOString() ?? null }
+          ? {
+              positionId: l.exchangePositionId,
+              qty: D(l.qty).toFixed(),
+              avgOpenPrice: l.avgOpenPrice === null ? null : D(l.avgOpenPrice).toFixed(),
+              // A closed leg keeps Bitunix's last reported margin / liquidation in the mirror: history, not exposure.
+              marginUsdt: l.status !== 'OPEN' || l.margin === null ? null : D(l.margin).toFixed(),
+              liqPrice: l.status !== 'OPEN' || l.liqPrice === null ? null : D(l.liqPrice).toFixed(),
+              leverage: l.leverage,
+              marginMode: l.marginMode,
+              origin: l.origin,
+              reportedAt: l.exchangeUpdatedAt?.toISOString() ?? null,
+              status: l.status,
+              closedAt: l.closedAt?.toISOString() ?? null
+            }
           : null;
       })()
     });
@@ -170,7 +189,8 @@ export interface DashboardDto {
     positionsClosed: number;
   };
   unrealized: { amountUsdt: string | null; status: 'NONE' | 'OK' | 'STALE' | 'UNAVAILABLE'; positionsPriced: number; positionsUnpriced: number };
-  positions: { open: number };
+  /** open = positions with exposure; flatAccountingPending = exchange-confirmed flat, close still being booked. */
+  positions: { open: number; flatAccountingPending: number };
   freshness: { lastPriceUpdate: string | null; stale: boolean; contracts: { symbol: string; asOf: string | null; source: string | null; sourceLabel: string | null; freshness: PriceFreshness | 'UNAVAILABLE' }[] };
   reconciliation: Reconciliation;
 }
@@ -293,14 +313,16 @@ export async function getMyDashboard(db: Executor, user: { id: string; timezone:
   const status = fundingStatus(f.due, f.booked);
   const fees = D(ex!.fee).plus(en!.fee);
 
-  const priced = holdings.filter((h) => h.unrealizedPnlUsdt !== null);
-  const unpriced = holdings.length - priced.length;
+  // Exposure only: a position the exchange confirms flat is not open, whatever its accounting state.
+  const exposed = holdings.filter((h) => h.countsAsOpen);
+  const priced = exposed.filter((h) => h.unrealizedPnlUsdt !== null);
+  const unpriced = exposed.length - priced.length;
   const anyStale = priced.some((h) => h.price!.freshness === 'STALE');
   const unrealizedTotal = priced.reduce((t, h) => t.plus(h.unrealizedPnlUsdt!), D(0));
-  const unrealizedStatus = holdings.length === 0 ? 'NONE' : unpriced > 0 ? 'UNAVAILABLE' : anyStale ? 'STALE' : 'OK';
+  const unrealizedStatus = exposed.length === 0 ? 'NONE' : unpriced > 0 ? 'UNAVAILABLE' : anyStale ? 'STALE' : 'OK';
 
   // Freshness for every contract the investor holds.
-  const contracts = holdings
+  const contracts = exposed
     .filter((h, i, arr) => arr.findIndex((x) => x.symbol === h.symbol) === i)
     .map((h) => ({ symbol: h.symbol, asOf: h.price?.asOf ?? null, source: h.price?.source ?? null, sourceLabel: h.price?.sourceLabel ?? null, freshness: h.price ? h.price.freshness : ('UNAVAILABLE' as const) }));
   const newest = contracts.map((c) => c.asOf).filter((x): x is string => !!x).sort().at(-1) ?? null;
@@ -353,7 +375,7 @@ export async function getMyDashboard(db: Executor, user: { id: string; timezone:
       positionsClosed: closed!.n
     },
     unrealized: { amountUsdt: unrealizedStatus === 'UNAVAILABLE' ? null : s(unrealizedTotal), status: unrealizedStatus, positionsPriced: priced.length, positionsUnpriced: unpriced },
-    positions: { open: holdings.length },
+    positions: { open: exposed.length, flatAccountingPending: holdings.length - exposed.length },
     freshness: { lastPriceUpdate: newest, stale: contracts.some((c) => c.freshness !== 'FRESH'), contracts },
     reconciliation: reconciliation ?? { ok: true, walletUsdt: '0', ledgerWalletUsdt: '0', lifetime: { openingBalanceUsdt: '0', realizedUsdt: '0', feesUsdt: '0', fundingUsdt: '0', otherWalletUsdt: '0' }, checks: [] }
   };

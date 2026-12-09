@@ -30,7 +30,7 @@ export default async function HoldingDetailPage({ params }: { params: Promise<{ 
         <Link href="/my-holdings" className="text-sm text-accent hover:underline">
           ← My Holdings
         </Link>
-        {t.status === 'OPEN' && <ClosePositionButton positionId={t.id} symbol={t.symbol} side={t.side} contracts={t.contracts} mode={t.mode} exchange={t.exchange} />}
+        {t.status === 'OPEN' && t.venueSync?.exposure !== 'FLAT_CONFIRMED' && <ClosePositionButton positionId={t.id} symbol={t.symbol} side={t.side} contracts={t.contracts} mode={t.mode} exchange={t.exchange} />}
       </div>
       <HoldingDetailClient t={t} holdingPrice={price} quotes={quotes} timezone={user.timezone} />
     </PageContainer>

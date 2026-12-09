@@ -99,3 +99,48 @@ Expected plan (from production evidence read on 9 Dec 2026):
 | Shaheen | 2129891252014809088 @45.79, 2129891436794843136 @45.80, 2129891575135600640 @45.78 (clientId 69f4287a…) | 144345986351418487, 4610144889090463600, 1331375781756511467 |
 
 There are no leftover XAG orders: no pending orders, and all XAG TP/SL are SYSTEM_CANCELED on both accounts.
+
+## Follow-up 9 Dec 2026: "0 of 2.183 · Nothing left open · being reconciled"
+
+After `79c40f9` was deployed, Surodas's position `4a4e74c3` showed 0 of 2.183, still counted as open,
+with margin and liquidation figures from Bitunix's closed leg.
+
+**Blocker.** It was not a missing fill, a dead job, a pending order or allocation. Bitunix flatness was
+confirmed by successful read-only responses: no XAG leg in `get_pending_positions`, leg
+`5020267834009205040` CLOSED in position history, no pending orders, no TP/SL. The whole 2.183 is
+accounted for by the real booked fill `bitunix:2129891818304569344`. The release deliberately left an OPEN
+zero-quantity row for the operator tool and did not finalize it. Holdings also showed the closed mirror
+leg's last margin and liquidation figures as if they were current. Shaheen's `cc264e2c` was blocked the
+same way: unlinked, older than 1 h and exit-halted, so it too was left for the operator.
+
+**Fix.**
+- **Exposure is separate from accounting.** `venueSync.exposure` is OPEN, FLAT_CONFIRMED, UNCONFIRMED
+  or CLOSED; `venueSync.accounting` is COMPLETE or PENDING.
+- **What counts as confirmed flat.** FLAT_CONFIRMED needs the exchange's own confirmation: FILLS_PENDING
+  with 0 held, or `exchange_flat_at` with 0 held. `exchange_flat_at` is set by the Bitunix sync only when
+  position history confirms the leg closed. A local zero alone is never enough, and neither is a failed read.
+- **What a flat row shows.** Such a row is not counted as open, has no notional, unrealized P&L or
+  liquidation, and shows "Flat on Bitunix · accounting pending" with no Close button.
+- **Closed legs.** A closed Bitunix leg is shown as "position closed <time> · no exposure". Its last
+  reported margin and liquidation are not shown as current. Closed positions label their entry-time
+  figures as historical.
+- **Automatic finalization of a 0-quantity row.** `finalizeFlatZeroQuantity` runs in the scheduled sync
+  only when Bitunix confirms the leg closed and the booked exits cover the whole position. It requires no
+  unresolved order. It releases any margin still reserved once (ledger key `finalize:<id>`) and is
+  audited as `POSITION_FINALIZE_EXCHANGE_FLAT`.
+- **Old or halted unlinked positions.** These are now linked automatically, but only to a leg proven by
+  trades and confirmed CLOSED by Bitunix. The leg's real closing fill is then booked. A proven leg that
+  is still open stays an operator case.
+- **Fills-pending checks.** Every sync for 30 min after flat, then every 10 min. Each check records its
+  diagnostics in `exchange_pending_reason`; a failed read is never taken as evidence. New alert
+  FINALIZATION_PENDING (flat but still OPEN after 5 min), alongside FILLS_PENDING_STALE (30 min).
+- **Idempotency.** Exits are keyed per Bitunix order and ledger entries per (account, kind, reference).
+  The Live wallet's EXCHANGE_BALANCE_SYNC re-aligns once after a booking.
+
+**Expected effect of the first sync after deploying this revision** (it matches the dry run taken on prod
+9 Dec 08:29Z):
+- Surodas `4a4e74c3`: FINALIZED. Closed as PROTECTION_FAILURE at 2026-12-07 10:52:35Z. Realized
+  −0.02183, fees 0.04998524, no ledger entry.
+- Shaheen `cc264e2c`: LINKED to `144345986351418487`. Bitunix order `2129940444909219840` is booked: 2.183
+  @ 45.09, fee 0, realized 1.5281, EXTERNAL_CLOSE. Margin 4.99797850 is released and the position closes,
+  accounting complete.

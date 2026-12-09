@@ -3,6 +3,7 @@ import { Decimal, realizedPnl, type ExitReason } from '@trendpilot/domain';
 import type { Db } from '../client';
 import { book } from '../paper/accounts';
 import { recordExitFill } from '../paper/exits';
+import { recordAudit } from '../repos/audit';
 import { exchangeAccountEvents, exchangePositions, fills, instruments, orderIntents, paperAccounts, positionExits, positions, positionTargets, venueOrders } from '../schema';
 import { bookTakeProfitTrades } from './takeProfitLimits';
 import { isTrendPilotClientId, readHistoryPositions, readHistoryTrades, readPendingPositions, type BitunixHistoryPosition, type BitunixTrade } from './bitunixAccount';
@@ -39,7 +40,7 @@ export interface BitunixPositionLink {
    * ANOMALY: a state the sync does not repair on its own (unlinked older position, OPEN with zero
    * contracts); reported for the operator (ops:position-recovery), nothing changed.
    */
-  result: 'IN_SYNC' | 'PARTIAL' | 'FULL' | 'FILLS_PENDING' | 'FULL_FILLS_PENDING' | 'FILLS_BACKFILLED' | 'LINKED' | 'ANOMALY' | 'SKIPPED';
+  result: 'IN_SYNC' | 'PARTIAL' | 'FULL' | 'FILLS_PENDING' | 'FULL_FILLS_PENDING' | 'FILLS_BACKFILLED' | 'LINKED' | 'FINALIZED' | 'ANOMALY' | 'SKIPPED';
   booked: { fillId: string; contracts: string; reason: ExitReason }[];
   pendingContracts?: string;
   protection?: { kind: 'WHOLE_LEG' | 'FIXED_QTY' | 'NONE'; status: string; stopContracts: string | null; note?: string };
@@ -200,7 +201,11 @@ async function closeFlatFillsPending(db: Db, p: typeof positions.$inferSelect, r
  * Positions closed with fills pending: Bitunix's closing fills for the leg, once listed, are booked
  * (price, exchange fee, Bitunix's realized P&L) without changing quantity or margin again.
  */
-async function backfillPendingFills(db: Db, conn: ConnectionRow, r: BitunixRequester, out: BitunixPositionLink[]): Promise<void> {
+/** Fills-pending checks: every sync for the first 30 min after the exchange confirmed flat, then every 10 min (alerted as FILLS_PENDING_STALE). */
+export const FILLS_PENDING_FAST_MS = 30 * 60_000;
+export const FILLS_PENDING_SLOW_EVERY_MS = 10 * 60_000;
+
+async function backfillPendingFills(db: Db, conn: ConnectionRow, r: BitunixRequester, out: BitunixPositionLink[], now: Date): Promise<void> {
   const rows = await db
     .select({ p: positions, symbol: instruments.exchangeSymbol })
     .from(positions)
@@ -209,11 +214,15 @@ async function backfillPendingFills(db: Db, conn: ConnectionRow, r: BitunixReque
     .where(and(eq(positions.ownerId, conn.ownerId), eq(positions.mode, 'LIVE'), eq(positions.status, 'CLOSED'), eq(paperAccounts.exchange, 'BITUNIX'), eq(positions.exchangeCloseState, 'FILLS_PENDING'), isNotNull(positions.exchangePositionRef)));
   for (const { p, symbol } of rows) {
     const ref = p.exchangePositionRef!;
+    // Bounded pacing: state lives in the row (exchangeFlatAt, exchangeSyncedAt), so it survives restarts.
+    const flatFor = now.getTime() - (p.exchangeFlatAt ?? p.closedAt ?? now).getTime();
+    if (flatFor > FILLS_PENDING_FAST_MS && p.exchangeSyncedAt && now.getTime() - p.exchangeSyncedAt.getTime() < FILLS_PENDING_SLOW_EVERY_MS) continue;
     let trades: BitunixTrade[];
     try {
       trades = (await readHistoryTrades(r, { positionId: ref, startTime: p.openedAt.getTime() - 60_000 }, { maxPages: 10 })).items;
     } catch (e) {
-      await db.update(positions).set({ exchangePendingReason: `Bitunix trade history unavailable: ${(e as Error).message}`.slice(0, 300), updatedAt: sql`now()` }).where(eq(positions.id, p.id));
+      // A failed read is never evidence of anything: the position stays fills-pending, retried later.
+      await db.update(positions).set({ exchangePendingReason: `${now.toISOString()} Bitunix trade history read failed: ${(e as Error).message}`.slice(0, 300), exchangeSyncedAt: now, updatedAt: sql`now()` }).where(eq(positions.id, p.id));
       continue;
     }
     const opening = new Set((await db.select({ id: fills.exchangeFillId }).from(fills).where(eq(fills.paperAccountId, p.paperAccountId))).map((f) => f.id));
@@ -259,13 +268,52 @@ async function backfillPendingFills(db: Db, conn: ConnectionRow, r: BitunixReque
       if (ok) booked += 1;
     }
     if (booked) out.push({ positionId: p.id, exchangePositionId: ref, symbol: symbol ?? '', side: p.side, result: 'FILLS_BACKFILLED', booked: [] });
+    else {
+      const unbooked = groups.filter((g) => !g.feeKnown).length;
+      await db
+        .update(positions)
+        .set({ exchangePendingReason: `${now.toISOString()} checked leg ${ref}: Bitunix lists ${trades.length} trade(s), ${groups.length} unbooked closing order(s)${unbooked ? `, ${unbooked} without a reported fee yet` : ''}; ${p.exchangePendingContracts ?? '?'} still awaiting fills`.slice(0, 300), exchangeSyncedAt: now, updatedAt: sql`now()` })
+        .where(and(eq(positions.id, p.id), eq(positions.exchangeCloseState, 'FILLS_PENDING')));
+    }
   }
+}
+
+/**
+ * Closes an OPEN position whose whole quantity was already closed by booked, exchange-confirmed fills
+ * (contracts 0), once the caller has authoritative confirmation that the exchange leg is flat.
+ * Accounting is taken from the booked exits as they are; nothing is estimated. Margin still reserved
+ * (none in the 7 Dec case) is released once (ledger key `finalize:<id>`). Idempotent: a second call
+ * finds the position closed and changes nothing.
+ */
+export async function finalizeFlatZeroQuantity(db: Db, positionId: string, now: Date, o: { actor: string | null; correlationId: string; evidence: string }): Promise<{ finalized: boolean; note: string }> {
+  return db.transaction(async (tx) => {
+    const [p] = await tx.select().from(positions).where(eq(positions.id, positionId)).for('update');
+    if (!p || p.status !== 'OPEN') return { finalized: false, note: 'already closed' };
+    if (!D(p.contracts).isZero()) return { finalized: false, note: `still manages ${p.contracts}` };
+    const exits = await tx.select().from(positionExits).where(eq(positionExits.positionId, p.id)).orderBy(sql`${positionExits.filledAt} asc`);
+    const closed = exits.reduce((t, e) => t.plus(e.contracts), D(0));
+    const last = exits[exits.length - 1];
+    if (!last || !D(last.remainingContracts).isZero() || !closed.eq(p.initialContracts))
+      return { finalized: false, note: `ZERO_CONTRACTS_OPEN: booked exits cover ${closed.toFixed()} of ${p.initialContracts}; not finalized — operator recovery (ops:position-recovery)` };
+    const busy = await tx.select({ id: orderIntents.id }).from(orderIntents).where(and(eq(orderIntents.positionId, p.id), inArray(orderIntents.state, ['INTENT', 'SUBMITTING', 'ACKNOWLEDGED', 'PARTIALLY_FILLED', 'UNKNOWN'])));
+    if (busy.length) return { finalized: false, note: `ZERO_CONTRACTS_OPEN: order ${busy[0]!.id} still unresolved; finalization waits` };
+    if (D(p.marginUsdt).gt(0))
+      await book(tx, { id: p.paperAccountId, ownerId: p.ownerId }, [{ kind: 'POSITION_MARGIN_RELEASE', bucket: 'POSITION_MARGIN', amount: D(p.marginUsdt).neg().toFixed(), refType: 'position', refId: `finalize:${p.id}`, memo: 'Margin released: position finalized (quantity closed by confirmed fills, exchange flat)' }]);
+    await tx
+      .update(positions)
+      .set({ status: 'CLOSED', closeReason: last.reason, closedAt: last.filledAt, marginUsdt: '0', stopContracts: '0', protectionStatus: 'PENDING', protectionVerifiedAt: now, exchangeContracts: '0', exchangeFlatAt: p.exchangeFlatAt ?? now, exchangeSyncedAt: now, updatedAt: sql`now()` })
+      .where(eq(positions.id, p.id));
+    await tx.update(positionTargets).set({ status: 'CANCELLED', updatedAt: sql`now()` }).where(and(eq(positionTargets.positionId, p.id), ne(positionTargets.status, 'DONE')));
+    const note = `finalized: Closed (${last.reason} at ${last.filledAt.toISOString()}) from ${exits.length} booked exit fill(s) for ${closed.toFixed()}; ${o.evidence}`;
+    await recordAudit(tx, { actorUserId: o.actor, action: 'POSITION_FINALIZE_EXCHANGE_FLAT', targetType: 'position', targetId: p.id, result: 'SUCCESS', before: { status: p.status, contracts: p.contracts, marginUsdt: p.marginUsdt }, after: { status: 'CLOSED', closeReason: last.reason, closedAt: last.filledAt.toISOString() }, metadata: { ownerId: p.ownerId, paperAccountId: p.paperAccountId, exits: exits.map((e) => e.exchangeFillId), evidence: o.evidence }, correlationId: o.correlationId });
+    return { finalized: true, note };
+  });
 }
 
 export async function linkBitunixPositions(db: Db, conn: ConnectionRow, r: BitunixRequester, now: Date): Promise<BitunixPositionLink[]> {
   const out: BitunixPositionLink[] = [];
   await backfillClosedFacts(db, conn, now);
-  await backfillPendingFills(db, conn, r, out);
+  await backfillPendingFills(db, conn, r, out, now);
 
   // Positions without their Bitunix positionId. A fresh one (opened within BITUNIX_LATE_LINK_MS, no
   // exit halt) is linked when its opening order's trades prove the leg; anything else is an anomaly
@@ -279,13 +327,17 @@ export async function linkBitunixPositions(db: Db, conn: ConnectionRow, r: Bitun
   for (const { p, symbol } of unlinked) {
     const base = { positionId: p.id, exchangePositionId: '', symbol: symbol ?? '', side: p.side, booked: [] as BitunixPositionLink['booked'] };
     const fresh = now.getTime() - p.openedAt.getTime() <= BITUNIX_LATE_LINK_MS && !p.exitHaltedAt;
-    if (!fresh) {
-      out.push({ ...base, result: 'ANOMALY', reason: `UNLINKED: no Bitunix positionId stored${p.exitHaltedAt ? ` (exits halted: ${p.exitHaltReason ?? ''})` : ''}; exchange closes cannot be matched — operator recovery (ops:position-recovery)` });
+    const a = await attributeOpeningLeg(db, conn, r, p).catch((e) => ({ exchangePositionId: null, candidates: [], reason: `attribution failed: ${(e as Error).message}` }) as Pick<LegAttribution, 'exchangePositionId' | 'reason' | 'candidates'>);
+    if (!a.exchangePositionId) {
+      out.push({ ...base, result: fresh ? 'SKIPPED' : 'ANOMALY', reason: `${fresh ? 'not linked yet' : 'UNLINKED'}: ${a.reason}${p.exitHaltedAt ? ` (exits halted: ${p.exitHaltReason ?? ''})` : ''}` });
       continue;
     }
-    const a = await attributeOpeningLeg(db, conn, r, p).catch((e) => ({ exchangePositionId: null, reason: `attribution failed: ${(e as Error).message}` }) as Pick<LegAttribution, 'exchangePositionId' | 'reason'>);
-    if (!a.exchangePositionId) {
-      out.push({ ...base, result: 'SKIPPED', reason: `not linked yet: ${a.reason}` });
+    // An older or halted position is linked only to a leg Bitunix confirms CLOSED (position history):
+    // that settles it from the leg's real closing fills and adopts no live exposure. A proven leg that
+    // is still open on an old/halted position stays an anomaly for the operator.
+    const legState = a.candidates.find((c) => c.exchangePositionId === a.exchangePositionId)?.status;
+    if (!fresh && legState !== 'CLOSED') {
+      out.push({ ...base, exchangePositionId: a.exchangePositionId, result: 'ANOMALY', reason: `UNLINKED: leg ${a.exchangePositionId} is proven (${a.reason}) but still ${legState ?? 'unknown'} on Bitunix; not linked automatically — operator recovery (ops:position-recovery)` });
       continue;
     }
     const [taken] = await db.select({ id: positions.id }).from(positions).where(and(eq(positions.paperAccountId, p.paperAccountId), eq(positions.exchangePositionRef, a.exchangePositionId), eq(positions.status, 'OPEN')));
@@ -340,6 +392,9 @@ export async function linkBitunixPositions(db: Db, conn: ConnectionRow, r: Bitun
         exchangeLiquidationPrice: mirror.status === 'OPEN' ? mirror.liqPrice : null,
         exchangeFundingUsdt: mirror.status === 'CLOSED' ? (mirror.settledFunding ?? mirror.reportedFunding) : mirror.reportedFunding,
         exchangeContracts: mirror.status === 'OPEN' ? mirror.qty : '0',
+        // Set only when Bitunix's position history confirms the leg closed (mirror CLOSED): the
+        // exchange-side fact "flat", independent of TrendPilot's accounting for the position.
+        exchangeFlatAt: mirror.status === 'CLOSED' ? (p.exchangeFlatAt ?? mirror.closedAt ?? now) : null,
         exchangeSyncedAt: now,
         updatedAt: sql`now()`
       })
@@ -350,8 +405,15 @@ export async function linkBitunixPositions(db: Db, conn: ConnectionRow, r: Bitun
     const venueQty = mirror.status === 'CLOSED' ? D(0) : D(mirror.qty);
     let platformQty = D(p.contracts);
     if (platformQty.isZero()) {
-      // OPEN with nothing left to manage (7 Dec 2026, left by the previous release): never "in sync".
-      out.push({ ...base, result: 'ANOMALY', reason: `ZERO_CONTRACTS_OPEN: TrendPilot manages 0 of this position but it is still OPEN; Bitunix leg ${mirror.status} ${mirror.qty} — operator recovery (ops:position-recovery)` });
+      // OPEN with nothing left to manage (7 Dec 2026, left by an earlier release). A local zero alone
+      // never closes it: only Bitunix's confirmation that the leg is closed does, and only when the
+      // booked fills account for the whole position (accounting complete, nothing estimated).
+      if (mirror.status !== 'CLOSED') {
+        out.push({ ...base, result: 'ANOMALY', reason: `ZERO_CONTRACTS_OPEN: TrendPilot manages 0 but Bitunix still lists leg ${ref} ${mirror.status} ${mirror.qty}; not closed on a local zero alone` });
+        continue;
+      }
+      const f = await finalizeFlatZeroQuantity(db, p.id, now, { actor: null, correlationId: `bitunix-sync:${conn.id}`, evidence: `Bitunix position history confirms leg ${ref} closed${mirror.closedAt ? ` at ${mirror.closedAt.toISOString()}` : ''}` });
+      out.push({ ...base, result: f.finalized ? 'FINALIZED' : 'ANOMALY', reason: f.note });
       continue;
     }
     if (!venueQty.lt(platformQty)) {
