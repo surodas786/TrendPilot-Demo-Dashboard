@@ -21,7 +21,16 @@ const REASON_LABEL: Record<string, string> = {
   ADX_DATA_STALE: 'ADX data stale',
   ADX_BELOW_ACTIVATION: 'ADX below activation threshold',
   ADX_CONFIRMATION_PENDING: 'ADX confirmation pending',
-  ADX_BELOW_BLOCKING_THRESHOLD: 'ADX below blocking threshold'
+  ADX_BELOW_BLOCKING_THRESHOLD: 'ADX below blocking threshold',
+  ADX_BELOW_FIXED_MINIMUM: 'ADX below fixed minimum',
+  ADX_BELOW_CONDITIONAL_LOWER: 'ADX below conditional lower bound',
+  ADX_NOT_RISING: 'ADX not rising',
+  DI_DIRECTION_MISMATCH: 'DI direction mismatch',
+  DI_EQUAL: '+DI equals −DI',
+  INDICATOR_DATA_UNAVAILABLE: 'Indicator data unavailable',
+  INDICATOR_DATA_INVALID: 'Indicator data invalid',
+  FILTER_PASSED: 'filter passed',
+  FILTER_DISABLED: 'filter off'
 };
 const reasonLabel = (code: string | null | undefined) => (code ? (REASON_LABEL[code] ?? code) : '');
 /** An entry cancelled at submission records "<CODE> at submission (…)" on the order. */
@@ -68,6 +77,21 @@ function EmaLine({ ema, fmt }: { ema: EntryEma; fmt: (iso: string) => string }) 
 type EntryAdx = NonNullable<NonNullable<NonNullable<SignalOutcomeDto['entry']>['adx']>>;
 /** The ADX entry filter as applied to this entry: value, candle, state and progress (a block is not always "sideways"). */
 function AdxLine({ adx, fmt }: { adx: EntryAdx; fmt: (iso: string) => string }) {
+  if (adx.mode === 'FIXED' || adx.mode === 'CONDITIONAL') {
+    // Signal-candle modes: the readable explanation, every failed condition and the exact values used.
+    const passed = adx.filterPassed === true;
+    return (
+      <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-adx" data-adx-reason={adx.reason} data-adx-mode={adx.mode}>
+        Trend filter ({adx.mode === 'FIXED' ? 'fixed' : 'conditional'}): <span className={passed ? 'font-semibold text-gain' : 'font-semibold text-warn'}>{passed ? 'filter passed' : (adx.failed ?? []).map(reasonLabel).join(', ') || reasonLabel(adx.reason)}</span>
+        {adx.readable ? ` · ${adx.readable}` : ''}
+        {adx.plusDi !== null && adx.plusDi !== undefined && adx.minusDi !== null && adx.minusDi !== undefined ? ` · +DI ${adx.plusDi.toFixed(2)} / −DI ${adx.minusDi.toFixed(2)}` : ''}
+        {adx.candleOpen && adx.candleClose ? ` · signal candle ${fmt(adx.candleOpen)}–${fmt(adx.candleClose)}` : ''}
+        {adx.cause ? ` · ${adx.cause}` : ''} · {adx.analysis}
+        {adx.signalSource ? ` · signal ${adx.signalSource}` : ''}
+        {passed ? ' · a passed filter is not an executed trade' : ''}
+      </span>
+    );
+  }
   const allowed = adx.reason === 'ADX_ENTRY_ALLOWED';
   return (
     <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-adx" data-adx-reason={adx.reason}>

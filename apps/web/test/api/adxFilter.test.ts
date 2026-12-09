@@ -123,7 +123,8 @@ describe('ADX configuration (admin API)', () => {
     }
     const ok = await draft({ ...ADX_ON, diLength: 10, adxSmoothing: 20, activationThreshold: 27.5, blockingThreshold: 18, confirmationBars: 3 }, { emaFilter: 'OFF' });
     expect(ok.status, JSON.stringify(ok.body)).toBe(201);
-    expect(ok.body.adxFilter).toEqual({ enabled: true, diLength: 10, adxSmoothing: 20, activationThreshold: 27.5, blockingThreshold: 18, confirmationBars: 3, timeframeMode: 'STRATEGY' });
+    // An older client (enabled only, no mode) keeps the 0043 meaning: the legacy hysteresis filter.
+    expect(ok.body.adxFilter).toMatchObject({ mode: 'LEGACY_HYSTERESIS', enabled: true, diLength: 10, adxSmoothing: 20, activationThreshold: 27.5, blockingThreshold: 18, confirmationBars: 3, diConfirmationScope: 'OFF', timeframeMode: 'STRATEGY' });
     expect(ok.body.emaFilter).toBe('OFF'); // enabling ADX never enables EMA
     const pub = await call(publishApi.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: ok.body.id }, ifMatch: ok.body.revision });
     expect(pub.status).toBe(200);
@@ -152,7 +153,8 @@ describe('ADX off: no ADX dependency', () => {
     await drain();
     const e = await entryOf((await lastEvent()).id, blk.id);
     expect(e?.status).toBe('ENTRY_APPROVED');
-    expect((e!.detail as any).checks.adx).toBeUndefined();
+    // Recorded as FILTER_DISABLED (migration 0044); still no candle read and no state.
+    expect((e!.detail as any).checks.adx).toEqual({ adxFilter: 'OFF', mode: 'OFF', filterReason: 'FILTER_DISABLED' });
     expect(await stateRows()).toHaveLength(0);
     expect((await refreshAdxContexts(direct.db, clock.now)).outcomes).toHaveLength(0);
   });

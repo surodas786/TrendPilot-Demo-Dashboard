@@ -1,4 +1,243 @@
-# Optional ADX entry filter
+# Trend strength and direction filter (ADX / DI)
+
+Status: 9 Dec 2026. Migration `0044_m34_adx_di_modes` (on top of `0043_m33_adx_entry_filter`).
+No existing strategy changed behaviour; nothing was enabled for any investor; no live order was placed
+to test it.
+
+The filter gates **new exposure only**: first entries and the opening leg of a reversal. Stop losses,
+take profits, trailing exits, manual and emergency closes, configured opposite-signal closes and
+position reconciliation never read it. Passing the filter never creates a signal or a trade: every
+other enabled entry check still applies, and "filter passed" is recorded separately from "entry
+approved" and from the fill.
+
+## Modes
+
+| Mode | Rule |
+|---|---|
+| `OFF` | The whole ADX/DI filter is bypassed. No candle is read; hidden DI settings never block. Recorded as `FILTER_DISABLED`. |
+| `FIXED` | ADX ≥ `fixedAdxMinimum`. With `diConfirmationScope = ALL_ENTRIES` DI must also agree. |
+| `CONDITIONAL` | ADX < lower → skip. lower ≤ ADX < upper → optional strictly rising ADX (`adxRiseCount` increases) and, with scope `CONDITIONAL_RANGE_ONLY` or `ALL_ENTRIES`, DI agreement. ADX ≥ upper → strength passes; DI only with `ALL_ENTRIES`. |
+| `LEGACY_HYSTERESIS` | The 4 Dec 2026 stateful filter, unchanged (see "Legacy hysteresis" below). Only for versions that had ADX on before 0044. Not offered for new configurations. |
+
+DI agreement: Long needs +DI > −DI, Short needs −DI > +DI. Equal values fail when DI is required
+(`DI_EQUAL`). Rising: for rise count n, ADX[t] > ADX[t−1] > … > ADX[t−n]; an equal step fails. All
+comparisons use full floating-point precision; the UI rounds to 2 decimals for display only (and
+shows more digits when 2 decimals would hide which side of a threshold a value is on).
+
+## Settings (Admin → Strategies → version draft → "Trend strength and direction filter")
+
+| Setting | Initial value | Allowed |
+|---|---|---|
+| `mode` | OFF | OFF / FIXED / CONDITIONAL |
+| `diLength`, `adxSmoothing` | 14, 14 | whole numbers 2–20 in FIXED/CONDITIONAL (2–30 legacy) |
+| `fixedAdxMinimum` | 25 | 0–100, ≤ 2 decimals |
+| `conditionalAdxLower` / `conditionalAdxUpper` | 20 / 25 | 0–100, ≤ 2 decimals, upper > lower |
+| `requireAdxRising` | true | boolean |
+| `adxRiseCount` | 2 | whole number 1–10 (n rises across n + 1 completed candles) |
+| `diConfirmationScope` | OFF; CONDITIONAL_RANGE_ONLY when conditional is explicitly selected | OFF / CONDITIONAL_RANGE_ONLY / ALL_ENTRIES |
+
+These are editable starting values, not optimized parameters or guaranteed improvements. The browser
+and the server validate with the same schema (`adxSettingsSchema`), and a database CHECK
+(`strategy_versions_adx_modes`) repeats the rules. FIXED with `CONDITIONAL_RANGE_ONLY` is rejected (the
+option is disabled in the UI with the reason), never reinterpreted. Every value is validated whatever
+the mode; nothing invalid is replaced by a default. An older client that sends only `enabled` keeps
+the 0043 meaning (true → legacy hysteresis, false → OFF).
+
+API (`adxFilter` in strategy-version drafts and DTOs), example saved Conditional configuration:
+
+```json
+"adxFilter": { "mode": "CONDITIONAL", "enabled": true, "diLength": 14, "adxSmoothing": 14,
+  "fixedAdxMinimum": 25, "conditionalAdxLower": 20, "conditionalAdxUpper": 25,
+  "requireAdxRising": true, "adxRiseCount": 2, "diConfirmationScope": "CONDITIONAL_RANGE_ONLY",
+  "activationThreshold": 25, "blockingThreshold": 20, "confirmationBars": 2, "timeframeMode": "STRATEGY" }
+```
+
+The editor shows a rule preview generated from the current values, for example:
+
+> Below ADX 20: skip entry. From ADX 20 to below 25: require two consecutive ADX rises and DI
+> agreement. At ADX 25 or above: pass the strength check. Other enabled entry checks still apply.
+
+Settings live on the immutable strategy version (a published version is a configuration revision).
+Investors pick a version for an order block; they cannot edit filter settings (admin-only routes).
+Each decision reads ONE validated snapshot of the block's pinned version (`adxSettingsOfVersion`),
+so a concurrent edit cannot mix thresholds of two versions.
+
+## Candles and timestamps
+
+- Source: the order block's **own execution contract** on its own exchange (`<EXCHANGE>_PUBLIC`), the
+  same rule as EMA 200. Bitunix XAUUSDT 5m uses Bitunix XAUUSDT 5-minute candles. TradingView only sends
+  the signal; its chart (for example `MEXC:XAUUSDT.P`) is recorded beside the analysis contract. A
+  candle from another exchange's feed is dropped (shows as missing data), never substituted.
+- Timestamps: the alert's `bar_open_utc` (TradingView `{{time}}`) is the signal candle's **open** in
+  UTC; its close is open + timeframe. `market_candles.open_time` is the candle open in UTC. Both are
+  logged (`signalBarOpen`, `signalBarClose`, `adxCandleOpen`, `adxCandleClose`).
+- Window: the signal candle and the completed candles before it, `dmiWindowBars` =
+  `diLength + adxSmoothing + 10 × max(diLength, adxSmoothing) + adxRiseCount` (170 for 14/14/2; at most
+  250, inside the feed's 300-candle backfill). Never the newest candle at decision time: a delayed alert
+  is judged on its own candle. A fixed window makes readings reproducible across workers and retries.
+- The signal candle must be stored and closed, and its close must not be after the decision time;
+  an unfinished candle is never used. If it is not stored yet when the alert arrives, the existing
+  bounded wait re-dispatches every 3 s for up to 45 s inside the signal max age; after that the entry
+  is skipped with `INDICATOR_DATA_UNAVAILABLE` / `SIGNAL_CANDLE_NOT_AVAILABLE`.
+- Signal-age limits are unchanged and run first (routing screen): a stale signal is never evaluated,
+  whatever its historical indicator values.
+- Gaps are never filled (`GAP`), short history is reported (`INSUFFICIENT_HISTORY`), misaligned
+  timestamps, a source change inside the window, non-finite or impossible OHLC are
+  `INDICATOR_DATA_INVALID`. A window whose smoothed true range is 0 (all candles flat) makes +DI/−DI
+  0/0: `INDICATOR_DATA_INVALID` / `ZERO_RANGE`. (DX with +DI + −DI = 0 but a non-zero range is 0, as in
+  TradingView's `ta.dmi`.) Missing or invalid data rejects the new entry with a clear reason; it never
+  blocks an exit.
+
+## Calculation and verification
+
+One Wilder DMI (`packages/domain/src/adx.ts`, `wilderAdx`) gives +DI, −DI and ADX together: TR/±DM from
+the second candle, Wilder RMA seeded with the mean of the first full period, ADX = RMA of DX seeded
+with the mean of the first `adxSmoothing` DX values. Unchanged from 0043, so legacy versions are
+unaffected; the reading adds `trRma` only. Calculation version `WILDER_DMI_V1` is recorded with every
+decision and is part of the cache key.
+
+Reference fixture: `packages/domain/test/fixtures/dmi_reference_talib.json`, 600 documented,
+deterministic 5m candles (generator `generate_dmi_reference.py`) and TA-Lib 0.8.4 `PLUS_DI`,
+`MINUS_DI`, `ADX` for periods 14 and 10 (TA-Lib uses one period for DI and ADX). Results
+(`packages/domain/test/dmiFilter.test.ts`):
+
+| Check | Result |
+|---|---|
+| Long history, candles ≥ 200, (14,14) and (10,10) | max difference < 1e-4 (measured ≈ 2e-6) |
+| Signal-candle window (170 / 122 candles) vs TA-Lib with full history, candles 300–599 | max 0.0036 (14) / 0.0039 (10) ADX/DI points; test bound 0.01 |
+| The 0043 warm-up of 6 periods (114 candles) as a fixed window | up to **0.17** ADX points off → not adequate, hence 10 periods |
+
+TA-Lib seeds Wilder's sums slightly differently, so the first ≈ 100 values differ by design (up to
+0.8 points); that is why "14 candles" is not a usable warm-up.
+
+## Cache
+
+`packages/db/src/market/dmiFilter.ts`: an in-process cache of readings keyed by calculation version,
+source, contract, timeframe, DI length, ADX smoothing, rise count and signal candle open. Market data
+only: no investor, account or credential data in keys or values. Only valid readings are cached;
+FIXTURE (test) readings are not.
+
+## Exits and reversals
+
+- Signal entries: `assessEntry` → `evaluatePaperEntry` (Paper and Live, Supertrend and Hull Suite).
+- Close-and-reverse: the closing leg is an `EXIT_V1` decision and is processed by the existing exit
+  rules and reconciliation. Only after the close is confirmed does `paper.reverse` evaluate the opening
+  leg (`ENTRY_V1`, `reversal: true`) on the same signal candle. A rejected opening leg stays flat. The
+  two decisions are logged separately, so a successful close is never shown as a failed one.
+- FIXED / CONDITIONAL decide on the signal candle, which cannot change, so there is no recheck at
+  submission and no cancellation of resting maker entries. Those rechecks remain for legacy versions.
+- Duplicate-signal protection (unique event/block/step) and account/symbol locks are unchanged.
+
+## Decision records and display
+
+`signal_decisions.reason` holds the first failed condition for a skip; `detail.adx` (skip) or
+`detail.checks.adx` (approval) holds the full record:
+
+`mode`, `calcVersion`, `settings` (effective snapshot), `signalEventId`, `strategyVersionId`,
+`orderBlockId`, `signalDirection`, `signalSource`, `analysisExchange`/`analysisSymbol`/`analysisSource`/
+`candleSource`, `timeframe`, signal candle open/close, `decisionAt`, `adx`, `adxHistory` (the values of
+the rising check), `plusDi`, `minusDi`, `range`, `risingRequired`/`risingPassed`, `diRequired`/
+`diPassed`/`diAgreement`, `filterReason`, `failedConditions` (every failed condition), `filterPassed`,
+`dataProblem` (cause and detail), `windowStart`/`windowEnd`, `readable`. No account reference.
+
+Reason codes: `FILTER_DISABLED`, `FILTER_PASSED`, `ADX_BELOW_FIXED_MINIMUM`,
+`ADX_BELOW_CONDITIONAL_LOWER`, `ADX_NOT_RISING`, `DI_DIRECTION_MISMATCH`, `DI_EQUAL`,
+`INDICATOR_DATA_UNAVAILABLE`, `INDICATOR_DATA_INVALID`.
+
+Example (skip; illustrative values, not from a real incident):
+
+```json
+{ "status": "SKIPPED", "reason": "ADX_NOT_RISING",
+  "detail": { "adx": { "mode": "CONDITIONAL", "filterReason": "ADX_NOT_RISING", "failedConditions": ["ADX_NOT_RISING"],
+    "adx": 22.0612, "adxHistory": [{ "candleOpen": "…T05:50:00Z", "adx": 22.51 }, { "candleOpen": "…T05:55:00Z", "adx": 22.3 }, { "candleOpen": "…T06:00:00Z", "adx": 22.0612 }],
+    "plusDi": 32.78, "minusDi": 14.33, "range": "CONDITIONAL_RANGE", "risingRequired": true, "risingPassed": false,
+    "diRequired": true, "diPassed": true, "analysisExchange": "BITUNIX", "analysisSymbol": "XAUUSDT", "timeframe": "5m",
+    "signalBarOpen": "…T06:00:00Z", "signalBarClose": "…T06:05:00Z",
+    "readable": "Long entry skipped: ADX 22.06 is in the conditional range. ADX did not rise for two consecutive candles. +DI 32.78 > -DI 14.33." } } }
+```
+
+The investor's Signals page shows the readable sentence, the failed conditions, ±DI and the candle
+times. Logs are tenant-scoped (an investor sees only their own blocks).
+
+## Observation (candidate configuration)
+
+Admin → Strategies → a published version → "Observe a candidate trend filter". Off by default. The
+candidate (Fixed or Conditional) is evaluated after each active entry decision of that version, on the
+same signal candle, inside a savepoint whose errors are swallowed. Results go to
+`adx_observation_decisions` (never `signal_decisions`, never an order intent, never a venue call). The
+admin view compares decisions only (both pass / only active / only candidate / both reject). There is
+no isolated shadow-position replay in TrendPilot, so **no P&L comparison is produced** and decision
+counts must not be read as profitability.
+
+## Migration 0044 and compatibility
+
+- Additive and safe to re-run (`IF NOT EXISTS`; the CHECK constraint is dropped and re-added).
+- Published versions are immutable (trigger) and are **not rewritten**. `adx_mode` stays NULL on
+  existing rows and is derived on read: `adx_enabled = false` → OFF, `adx_enabled = true` →
+  LEGACY_HYSTERESIS.
+- Why not FIXED for previously enabled versions: the 0043 filter is not `ADX ≥ 25`. It allows entries
+  only after ADX ≥ activation (inclusive, `>=`) on N consecutive on-time candles after publication, and
+  then keeps allowing them until ADX < blocking threshold (strict). Mapping it to FIXED would change
+  live behaviour, so it is preserved as an explicit compatibility mode. To move such a strategy to
+  FIXED or CONDITIONAL, publish a new version (a deliberate change).
+- DI confirmation is OFF on every existing row; conditional filtering is never enabled automatically;
+  EMA 200 settings are untouched.
+
+## Enabling Conditional mode for one strategy (Paper first)
+
+1. Admin → Strategies → the package → "Create draft from this version".
+2. Trend strength and direction filter → Mode: Conditional. Review the values and the rule preview → Save → Publish.
+3. Move ONE Paper order block (or one investor's block) to the new version in Trade Settings. Other
+   blocks stay on the old version.
+4. Optional: on the old version, turn on "Observe a candidate trend filter" with the same values to
+   compare decisions on the other blocks without affecting their orders.
+5. Watch the investor's Signals log and, if needed, run the read-only trace below.
+
+## Read-only trace
+
+```
+npm run ops:adx-trace -- --exchange BITUNIX --symbol XAUUSDT --interval 5 --at 2026-12-09T06:00:00Z
+npm run ops:adx-trace -- --event <signal event uuid>
+```
+
+`--at` is the signal candle **open** (UTC). Prints the window, ADX history, ±DI and the FIXED /
+CONDITIONAL outcome for Long and Short. With `--event`, each entry decision's stored record is shown
+next to a recomputation from the candles stored now. Compare with TradingView's DMI (same exchange
+chart, same timeframe, DI Length / ADX Smoothing).
+
+## Code map
+
+| Concern | Path |
+|---|---|
+| Settings schema, legacy Wilder ADX, legacy state machine | `packages/domain/src/adx.ts` |
+| Signal-candle window, reading, rules, reason codes, readable text | `packages/domain/src/dmiFilter.ts` |
+| Version columns ↔ settings | `packages/db/src/repos/catalog.ts` (`adxSettingsOfVersion`) |
+| Candle loading, cache, gate record | `packages/db/src/market/dmiFilter.ts` |
+| Legacy state refresh and gate | `packages/db/src/market/adx.ts` |
+| Entry integration and observation hook | `packages/db/src/paper/entry.ts` (`assessEntry`, `evaluateAndReserveEntry`) |
+| Bounded wait for the signal candle | `packages/db/src/signals/dispatch.ts`, `packages/db/src/paper/market.ts` (`signalCandlePending`) |
+| Reversal opening leg | `packages/db/src/paper/reversal.ts` |
+| Observation | `packages/db/src/market/adxObservation.ts`, `apps/web/src/app/v1/admin/strategy-versions/[id]/adx-observation/route.ts` |
+| Editor UI | `apps/web/src/components/admin/AdxFields.tsx`, `AdxObservationPanel.tsx`, `StrategiesAdmin.tsx` |
+| Investor display | `apps/web/src/app/(investor)/signals/page.tsx` |
+| Migration | `packages/db/migrations/0044_m34_adx_di_modes.sql` |
+| Tests | `packages/domain/test/dmiFilter.test.ts`, `apps/web/test/api/adxDiFilter.test.ts`, legacy `adx.test.ts` / `adxFilter.test.ts` |
+
+## Limitations
+
+- The timeframe always follows the strategy (no cross-timeframe ADX).
+- A closed candle that the exchange revises after a reading was cached keeps the cached reading for
+  that signal candle in that process (revisions of closed candles are rare; restart clears it).
+- Observation compares decisions only (no P&L).
+- Behaviour against live exchange candles was verified with fixtures and the TA-Lib reference, not
+  against a production incident (no incident timestamp was available).
+
+---
+
+# Legacy hysteresis (0043, `LEGACY_HYSTERESIS`)
+
+The section below documents the 4 Dec 2026 filter. It still applies, unchanged, to versions that had
+ADX on before migration 0044.
 
 Status: 4 Dec 2026. Migration `0043_m33_adx_entry_filter`. Off on every existing and new strategy version
 unless an administrator turns it on. Nothing was enabled for any investor by this change.

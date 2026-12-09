@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import type { HullSource, HullVariation, SignalGenerator } from '@trendpilot/domain';
+import type { AdxMode, DiConfirmationScope, HullSource, HullVariation, SignalGenerator } from '@trendpilot/domain';
 import {
   bigint,
   boolean,
@@ -180,6 +180,18 @@ export const strategyVersions = pgTable(
     adxActivationThreshold: numeric('adx_activation_threshold', { precision: 5, scale: 2 }).notNull().default('25'),
     adxBlockingThreshold: numeric('adx_blocking_threshold', { precision: 5, scale: 2 }).notNull().default('20'),
     adxConfirmationBars: integer('adx_confirmation_bars').notNull().default(2),
+    /**
+     * Trend strength and direction filter (migration 0044). NULL on rows created before 0044 (published
+     * versions are immutable, so they were not rewritten): the mode is then derived from adx_enabled
+     * (true → LEGACY_HYSTERESIS, the 0043 behaviour; false → OFF). New drafts always store the mode.
+     */
+    adxMode: text('adx_mode').$type<AdxMode>(),
+    adxFixedMinimum: numeric('adx_fixed_minimum', { precision: 5, scale: 2 }).notNull().default('25'),
+    adxConditionalLower: numeric('adx_conditional_lower', { precision: 5, scale: 2 }).notNull().default('20'),
+    adxConditionalUpper: numeric('adx_conditional_upper', { precision: 5, scale: 2 }).notNull().default('25'),
+    adxRequireRising: boolean('adx_require_rising').notNull().default(true),
+    adxRiseCount: integer('adx_rise_count').notNull().default(2),
+    adxDiScope: text('adx_di_scope').$type<DiConfirmationScope>().notNull().default('OFF'),
     oppositePolicy: oppositePolicy('opposite_policy').notNull().default('KEEP_OPEN'),
     signalMaxAgeSeconds: integer('signal_max_age_seconds').notNull().default(120),
     maxPriceDeviationPct: numeric('max_price_deviation_pct', { precision: 10, scale: 4 }).notNull().default('0.5'),
@@ -1165,6 +1177,62 @@ export const adxFilterStates = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
   },
   (t) => [primaryKey({ columns: [t.strategyVersionId, t.instrumentId, t.interval] })]
+);
+
+/**
+ * Optional observation of a candidate trend-filter configuration (migration 0044), one per strategy
+ * version, off by default. Editable at any time (it never affects orders): the candidate is evaluated
+ * next to the version's active filter for every evaluated entry and only recorded.
+ */
+export const adxObservationConfigs = pgTable('adx_observation_configs', {
+  strategyVersionId: uuid('strategy_version_id')
+    .primaryKey()
+    .references(() => strategyVersions.id),
+  enabled: boolean('enabled').notNull().default(false),
+  /** Candidate AdxSettings (FIXED or CONDITIONAL), validated by adxSettingsSchema. */
+  candidate: jsonb('candidate').notNull(),
+  updatedBy: uuid('updated_by'),
+  revision: integer('revision').notNull().default(1),
+  createdAt: createdAt(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+});
+
+/**
+ * Hypothetical decisions of the observed candidate (migration 0044). Never an order, never a trade:
+ * kept apart from signal_decisions so a candidate outcome can never be read as an executed entry.
+ * One row per (signal event, order block, entry kind).
+ */
+export const adxObservationDecisions = pgTable(
+  'adx_observation_decisions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    eventId: uuid('event_id')
+      .notNull()
+      .references(() => signalEvents.id),
+    ownerId: uuid('owner_id')
+      .notNull()
+      .references(() => users.id),
+    orderBlockId: uuid('order_block_id')
+      .notNull()
+      .references(() => orderBlocks.id),
+    strategyVersionId: uuid('strategy_version_id')
+      .notNull()
+      .references(() => strategyVersions.id),
+    side: text('side').$type<'LONG' | 'SHORT'>().notNull(),
+    /** The active configuration's filter outcome (what really gated the entry). */
+    activePass: boolean('active_pass'),
+    activeReason: text('active_reason'),
+    /** The active entry decision (ENTRY_APPROVED / SKIPPED + reason); an approval is not a fill. */
+    activeEntryStatus: text('active_entry_status'),
+    activeEntryReason: text('active_entry_reason'),
+    /** The candidate's hypothetical filter outcome. */
+    candidatePass: boolean('candidate_pass'),
+    candidateReason: text('candidate_reason').notNull(),
+    detail: jsonb('detail').notNull(),
+    evaluatedAt: timestamp('evaluated_at', { withTimezone: true }).notNull(),
+    createdAt: createdAt()
+  },
+  (t) => [uniqueIndex('adx_observation_decisions_unique').on(t.eventId, t.orderBlockId), index('adx_observation_decisions_version_idx').on(t.strategyVersionId, t.evaluatedAt)]
 );
 
 /* ─────────────────────── Step 8: MKT-01/02 public market-data feed ─────────────────────── */

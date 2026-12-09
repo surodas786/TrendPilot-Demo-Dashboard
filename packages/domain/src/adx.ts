@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Candle } from './market';
+import type { DmiBlockReason } from './dmiFilter';
 
 /**
  * Optional ADX entry filter (strategy-version setting, independent of EMA 200).
@@ -15,6 +16,39 @@ import type { Candle } from './market';
 
 /* ───────────────────────── configuration ───────────────────────── */
 
+/**
+ * Trend strength and direction filter modes (migration 0044).
+ *
+ * - OFF: the whole ADX/DI filter is bypassed (no candle read; hidden DI settings never block).
+ * - FIXED: ADX ≥ fixedAdxMinimum; DI agreement only with diConfirmationScope = ALL_ENTRIES.
+ * - CONDITIONAL: below the lower bound skip; between lower (incl.) and upper (excl.) optionally
+ *   require strictly rising ADX and DI agreement; at/above the upper bound pass the strength check.
+ * - LEGACY_HYSTERESIS: the 4 Dec 2026 stateful filter (activation ≥ threshold on N on-time bars,
+ *   blocked again below the blocking threshold). Kept ONLY so versions that had ADX on before
+ *   migration 0044 behave exactly as before. It is not offered for new configurations in the UI.
+ *
+ * FIXED and CONDITIONAL are evaluated per signal from the signal bar's own closed candle and the
+ * preceding closed candles (see dmiFilter.ts). They hold no state between signals.
+ */
+export const ADX_MODES = ['OFF', 'FIXED', 'CONDITIONAL', 'LEGACY_HYSTERESIS'] as const;
+export type AdxMode = (typeof ADX_MODES)[number];
+/** Modes an administrator can choose for a new configuration. */
+export const ADX_SELECTABLE_MODES = ['OFF', 'FIXED', 'CONDITIONAL'] as const;
+export const DI_CONFIRMATION_SCOPES = ['OFF', 'CONDITIONAL_RANGE_ONLY', 'ALL_ENTRIES'] as const;
+export type DiConfirmationScope = (typeof DI_CONFIRMATION_SCOPES)[number];
+
+export const ADX_MODE_LABELS: Record<AdxMode, string> = {
+  OFF: 'Off',
+  FIXED: 'Fixed threshold',
+  CONDITIONAL: 'Conditional (range, rising ADX, DI)',
+  LEGACY_HYSTERESIS: 'Legacy hysteresis (before 9 Dec 2026)'
+};
+export const DI_SCOPE_LABELS: Record<DiConfirmationScope, string> = {
+  OFF: 'Off',
+  CONDITIONAL_RANGE_ONLY: 'Only in the conditional range',
+  ALL_ENTRIES: 'All entries'
+};
+
 export const ADX_LIMITS = {
   /** DI length and ADX smoothing: whole numbers in this range (bounded lookback, see adxWarmupBars). */
   periodMin: 2,
@@ -22,25 +56,52 @@ export const ADX_LIMITS = {
   thresholdMin: 0,
   thresholdMax: 100,
   confirmationMin: 1,
-  confirmationMax: 10
+  confirmationMax: 10,
+  /**
+   * FIXED / CONDITIONAL: DI length and ADX smoothing at most 20, so the decision window
+   * (dmiWindowBars, 10 warm-up periods) always fits the feed's 300-candle backfill.
+   */
+  signalCandlePeriodMax: 20,
+  /** Rising-ADX check: consecutive increases (n increases need n + 1 completed candles). */
+  riseCountMin: 1,
+  riseCountMax: 10
 } as const;
 
-/** Testing defaults, not validated settings for any pair. ADX is off unless an administrator turns it on. */
+/** Testing defaults, not validated or optimized settings for any pair. ADX is off unless an administrator turns it on. */
 export const ADX_DEFAULTS = {
+  mode: 'OFF',
   enabled: false,
   diLength: 14,
   adxSmoothing: 14,
+  fixedAdxMinimum: 25,
+  conditionalAdxLower: 20,
+  conditionalAdxUpper: 25,
+  requireAdxRising: true,
+  adxRiseCount: 2,
+  diConfirmationScope: 'OFF',
   activationThreshold: 25,
   blockingThreshold: 20,
   confirmationBars: 2,
-  /** This iteration: the analysis timeframe is always the strategy version's own timeframe. */
+  /** The analysis timeframe is always the strategy version's own timeframe. */
   timeframeMode: 'STRATEGY'
 } as const;
 
+/** Initial DI scope when an administrator explicitly selects conditional mode. */
+export const CONDITIONAL_DEFAULT_DI_SCOPE: DiConfirmationScope = 'CONDITIONAL_RANGE_ONLY';
+
 export interface AdxSettings {
+  mode: AdxMode;
+  /** mode !== 'OFF' (kept for older readers and the adx_enabled column). */
   enabled: boolean;
   diLength: number;
   adxSmoothing: number;
+  fixedAdxMinimum: number;
+  conditionalAdxLower: number;
+  conditionalAdxUpper: number;
+  requireAdxRising: boolean;
+  adxRiseCount: number;
+  diConfirmationScope: DiConfirmationScope;
+  /** LEGACY_HYSTERESIS only. */
   activationThreshold: number;
   blockingThreshold: number;
   confirmationBars: number;
@@ -65,49 +126,152 @@ const period = (label: string) =>
     .int(`${label} must be a whole number.`)
     .min(ADX_LIMITS.periodMin, `${label} must be at least ${ADX_LIMITS.periodMin}.`)
     .max(ADX_LIMITS.periodMax, `${label} must be at most ${ADX_LIMITS.periodMax} (bounded candle history).`);
+const wholeIn = (label: string, min: number, max: number) =>
+  z
+    .number({ error: `${label} must be a whole number.` })
+    .int(`${label} must be a whole number.`)
+    .min(min, `${label} must be at least ${min}.`)
+    .max(max, `${label} must be at most ${max}.`);
 
 /**
- * The ADX block of a strategy-version draft. Every value is validated whether or not the filter is
- * enabled (a disabled filter keeps its saved values, which must still be valid); nothing invalid is
- * replaced by a default. Omitting the whole block means "off with the defaults" (older clients).
+ * The ADX block of a strategy-version draft. Every value is validated whether or not it applies to
+ * the selected mode (a hidden value is kept and must still be valid); nothing invalid is replaced by
+ * a default. Older clients that send only `enabled` (no `mode`) keep their meaning: enabled → the
+ * legacy hysteresis filter, disabled → OFF. Omitting the whole block means OFF with the defaults.
  */
 export const adxSettingsSchema = z
   .object({
-    enabled: z.boolean({ error: 'Enable ADX filter must be true or false.' }),
+    mode: z.enum(ADX_MODES, { error: 'Mode must be OFF, FIXED or CONDITIONAL.' }).optional(),
+    enabled: z.boolean({ error: 'Enable ADX filter must be true or false.' }).optional(),
     diLength: period('DI length'),
     adxSmoothing: period('ADX smoothing'),
-    activationThreshold: threshold('Activation threshold'),
-    blockingThreshold: threshold('Blocking threshold'),
-    confirmationBars: z
-      .number({ error: 'Confirmation bars must be a whole number.' })
-      .int('Confirmation bars must be a whole number.')
-      .min(ADX_LIMITS.confirmationMin, 'Confirmation bars must be at least 1.')
-      .max(ADX_LIMITS.confirmationMax, `Confirmation bars must be at most ${ADX_LIMITS.confirmationMax}.`),
-    /** Only the strategy timeframe is supported in this iteration. */
+    fixedAdxMinimum: threshold('Fixed ADX minimum').optional(),
+    conditionalAdxLower: threshold('Conditional lower bound').optional(),
+    conditionalAdxUpper: threshold('Conditional upper bound').optional(),
+    requireAdxRising: z.boolean({ error: 'Require rising ADX must be true or false.' }).optional(),
+    adxRiseCount: wholeIn('Rise count', ADX_LIMITS.riseCountMin, ADX_LIMITS.riseCountMax).optional(),
+    diConfirmationScope: z.enum(DI_CONFIRMATION_SCOPES, { error: 'DI confirmation scope must be OFF, CONDITIONAL_RANGE_ONLY or ALL_ENTRIES.' }).optional(),
+    activationThreshold: threshold('Activation threshold').optional(),
+    blockingThreshold: threshold('Blocking threshold').optional(),
+    confirmationBars: wholeIn('Confirmation bars', ADX_LIMITS.confirmationMin, ADX_LIMITS.confirmationMax).optional(),
+    /** Only the strategy timeframe is supported. */
     timeframeMode: z.literal('STRATEGY', { error: 'The ADX timeframe follows the strategy timeframe (STRATEGY).' }).default('STRATEGY')
   })
   .strict()
   .superRefine((v, ctx) => {
-    if (Number.isFinite(v.blockingThreshold) && Number.isFinite(v.activationThreshold) && !(v.blockingThreshold < v.activationThreshold)) {
+    if (v.mode === undefined && v.enabled === undefined) ctx.addIssue({ code: 'custom', path: ['mode'], message: 'Choose the filter mode (OFF, FIXED or CONDITIONAL).' });
+    if (v.mode !== undefined && v.enabled !== undefined && v.enabled !== (v.mode !== 'OFF')) {
+      ctx.addIssue({ code: 'custom', path: ['enabled'], message: `enabled=${v.enabled} contradicts mode ${v.mode}. Send the mode only.` });
+    }
+    const mode: AdxMode = v.mode ?? (v.enabled ? 'LEGACY_HYSTERESIS' : 'OFF');
+    const lower = v.conditionalAdxLower ?? ADX_DEFAULTS.conditionalAdxLower;
+    const upper = v.conditionalAdxUpper ?? ADX_DEFAULTS.conditionalAdxUpper;
+    if (Number.isFinite(lower) && Number.isFinite(upper) && !(upper > lower)) {
+      ctx.addIssue({ code: 'custom', path: ['conditionalAdxUpper'], message: 'The conditional upper bound must be greater than the lower bound.' });
+    }
+    const act = v.activationThreshold ?? ADX_DEFAULTS.activationThreshold;
+    const blk = v.blockingThreshold ?? ADX_DEFAULTS.blockingThreshold;
+    if (Number.isFinite(blk) && Number.isFinite(act) && !(blk < act)) {
       ctx.addIssue({ code: 'custom', path: ['blockingThreshold'], message: 'Blocking threshold must be strictly below the activation threshold.' });
     }
+    if (mode === 'FIXED' || mode === 'CONDITIONAL') {
+      for (const k of ['diLength', 'adxSmoothing'] as const) {
+        if (Number.isFinite(v[k]) && v[k] > ADX_LIMITS.signalCandlePeriodMax) {
+          ctx.addIssue({ code: 'custom', path: [k], message: `${k === 'diLength' ? 'DI length' : 'ADX smoothing'} must be at most ${ADX_LIMITS.signalCandlePeriodMax} in Fixed and Conditional mode (the warm-up must fit the 300-candle history).` });
+        }
+      }
+    }
+    if (mode === 'FIXED' && v.diConfirmationScope === 'CONDITIONAL_RANGE_ONLY') {
+      ctx.addIssue({ code: 'custom', path: ['diConfirmationScope'], message: 'Fixed mode has no conditional range: choose DI confirmation Off or All entries.' });
+    }
+    if (mode === 'LEGACY_HYSTERESIS' && v.diConfirmationScope !== undefined && v.diConfirmationScope !== 'OFF') {
+      ctx.addIssue({ code: 'custom', path: ['diConfirmationScope'], message: 'The legacy hysteresis filter has no DI confirmation. Choose Fixed or Conditional mode to use DI.' });
+    }
+  })
+  .transform((v): AdxSettings => {
+    const mode: AdxMode = v.mode ?? (v.enabled ? 'LEGACY_HYSTERESIS' : 'OFF');
+    return {
+      mode,
+      enabled: mode !== 'OFF',
+      diLength: v.diLength,
+      adxSmoothing: v.adxSmoothing,
+      fixedAdxMinimum: v.fixedAdxMinimum ?? ADX_DEFAULTS.fixedAdxMinimum,
+      conditionalAdxLower: v.conditionalAdxLower ?? ADX_DEFAULTS.conditionalAdxLower,
+      conditionalAdxUpper: v.conditionalAdxUpper ?? ADX_DEFAULTS.conditionalAdxUpper,
+      requireAdxRising: v.requireAdxRising ?? ADX_DEFAULTS.requireAdxRising,
+      adxRiseCount: v.adxRiseCount ?? ADX_DEFAULTS.adxRiseCount,
+      diConfirmationScope: v.diConfirmationScope ?? (mode === 'CONDITIONAL' ? CONDITIONAL_DEFAULT_DI_SCOPE : 'OFF'),
+      activationThreshold: v.activationThreshold ?? ADX_DEFAULTS.activationThreshold,
+      blockingThreshold: v.blockingThreshold ?? ADX_DEFAULTS.blockingThreshold,
+      confirmationBars: v.confirmationBars ?? ADX_DEFAULTS.confirmationBars,
+      timeframeMode: 'STRATEGY'
+    };
   });
 
 export const adxDefaults = (): AdxSettings => ({ ...ADX_DEFAULTS });
 
-/** Missing or partial stored configuration behaves as disabled (backward compatibility). */
+/** Missing or partial stored configuration behaves as OFF (backward compatibility). */
 export function adxSettingsOf(raw: unknown): AdxSettings {
   const r = adxSettingsSchema.safeParse(raw);
-  return r.success ? (r.data as AdxSettings) : { ...adxDefaults(), enabled: false };
+  return r.success ? r.data : adxDefaults();
 }
 
-/** Short text: "ADX off" or "ADX(14,14) ≥25 on 2 bars, <20 blocks". */
-export function adxSummary(s: Pick<AdxSettings, 'enabled' | 'diLength' | 'adxSmoothing' | 'activationThreshold' | 'blockingThreshold' | 'confirmationBars'> | null | undefined): string {
-  if (!s?.enabled) return 'ADX off';
-  return `ADX(${s.diLength},${s.adxSmoothing}) ≥${s.activationThreshold} on ${s.confirmationBars} bar${s.confirmationBars === 1 ? '' : 's'}, <${s.blockingThreshold} blocks`;
+/** Uses the stateful legacy machinery (adx_filter_states, worker refresh, submission rechecks). */
+export const isLegacyAdx = (s: Pick<AdxSettings, 'mode'> | null | undefined) => s?.mode === 'LEGACY_HYSTERESIS';
+/** Evaluated per signal from the signal candle (FIXED / CONDITIONAL). */
+export const isSignalCandleAdx = (s: Pick<AdxSettings, 'mode'> | null | undefined) => s?.mode === 'FIXED' || s?.mode === 'CONDITIONAL';
+
+const n2 = (v: number) => String(v);
+const timesWord = (n: number) => (n === 1 ? 'one ADX rise' : n === 2 ? 'two consecutive ADX rises' : `${n} consecutive ADX rises`);
+
+/** Short text, e.g. "ADX off", "ADX(14,14) ≥25", "ADX(14,14) <20 skip · 20–25 rising×2 + DI · ≥25 pass". */
+export function adxSummary(s: Partial<Pick<AdxSettings, 'mode' | 'enabled' | 'diLength' | 'adxSmoothing' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'requireAdxRising' | 'adxRiseCount' | 'diConfirmationScope' | 'activationThreshold' | 'blockingThreshold' | 'confirmationBars'>> | null | undefined): string {
+  const mode = s?.mode ?? (s?.enabled ? 'LEGACY_HYSTERESIS' : 'OFF');
+  if (!s || mode === 'OFF') return 'ADX off';
+  const p = `ADX(${s.diLength},${s.adxSmoothing})`;
+  if (mode === 'LEGACY_HYSTERESIS') return `${p} ≥${s.activationThreshold} on ${s.confirmationBars} bar${s.confirmationBars === 1 ? '' : 's'}, <${s.blockingThreshold} blocks (legacy)`;
+  if (mode === 'FIXED') return `${p} ≥${s.fixedAdxMinimum}${s.diConfirmationScope === 'ALL_ENTRIES' ? ' + DI on all entries' : ''}`;
+  const mid = [s.requireAdxRising ? `rising×${s.adxRiseCount}` : null, s.diConfirmationScope !== 'OFF' ? 'DI' : null].filter(Boolean).join(' + ') || 'pass';
+  return `${p} <${s.conditionalAdxLower} skip · ${s.conditionalAdxLower}–${s.conditionalAdxUpper} ${mid} · ≥${s.conditionalAdxUpper} pass${s.diConfirmationScope === 'ALL_ENTRIES' ? ' + DI' : ''}`;
 }
 
-export const ADX_HELP_TEXT = 'Allow new entries only when trend strength passes the configured ADX rules. Existing positions continue using their configured exits.';
+/** Plain-language rule preview generated from the settings (strategy editor, version list, docs). */
+export function adxRulePreview(s: AdxSettings): string[] {
+  const tail = 'Other enabled entry checks still apply. Exits are never filtered.';
+  if (s.mode === 'OFF') return ['Trend strength and direction filter off: ADX and DI are not checked.', tail];
+  if (s.mode === 'LEGACY_HYSTERESIS') {
+    return [
+      `Legacy hysteresis: entries open after ADX ≥ ${n2(s.activationThreshold)} on ${s.confirmationBars} consecutive on-time closed candles, and stop when ADX falls below ${n2(s.blockingThreshold)}.`,
+      'DI direction is not checked.',
+      tail
+    ];
+  }
+  if (s.mode === 'FIXED') {
+    return [
+      `Below ADX ${n2(s.fixedAdxMinimum)}: skip entry.`,
+      `At ADX ${n2(s.fixedAdxMinimum)} or above: pass the strength check${s.diConfirmationScope === 'ALL_ENTRIES' ? ' and require DI agreement (Long: +DI > −DI; Short: −DI > +DI)' : ''}.`,
+      tail
+    ];
+  }
+  const rangeReq = [s.requireAdxRising ? timesWord(s.adxRiseCount) : null, s.diConfirmationScope !== 'OFF' ? 'DI agreement' : null].filter(Boolean) as string[];
+  return [
+    `Below ADX ${n2(s.conditionalAdxLower)}: skip entry.`,
+    `From ADX ${n2(s.conditionalAdxLower)} to below ${n2(s.conditionalAdxUpper)}: ${rangeReq.length ? `require ${rangeReq.join(' and ')}` : 'pass the strength check (no extra condition)'}.`,
+    `At ADX ${n2(s.conditionalAdxUpper)} or above: pass the strength check${s.diConfirmationScope === 'ALL_ENTRIES' ? ' and require DI agreement' : ''}.`,
+    tail
+  ];
+}
+
+export const ADX_HELP_TEXT = 'Allow new entries only when trend strength (and optionally direction) passes the configured rules. Existing positions continue using their configured exits.';
+
+export const DMI_HELP_TEXT = [
+  '+DI measures upward directional movement.',
+  '-DI measures downward directional movement.',
+  'ADX measures trend strength, regardless of direction.',
+  'DI values are indicator readings, not probabilities.',
+  'Long confirmation: +DI must exceed -DI. Short confirmation: -DI must exceed +DI. Equal values do not confirm direction.',
+  'These filters affect entries only; exits continue independently.'
+] as const;
 
 /* ───────────────────────── Wilder ADX ───────────────────────── */
 
@@ -136,6 +300,12 @@ export interface AdxPoint {
   minusDi: number | null;
   dx: number | null;
   adx: number | null;
+  /**
+   * Wilder-smoothed true range behind the DI values. 0 means every candle in the smoothing window had
+   * zero range: +DI/−DI are then 0/0 (undefined). This implementation reports them as 0 (legacy
+   * behaviour); the signal-candle filter treats such a reading as INDICATOR_DATA_INVALID instead.
+   */
+  trRma: number | null;
 }
 
 /**
@@ -153,7 +323,7 @@ export interface AdxPoint {
  * strength); equal directional moves give 0 for both DM. The result is always finite.
  */
 export function wilderAdx(candles: Pick<Candle, 'high' | 'low' | 'close'>[], diLength: number, adxSmoothing: number): AdxPoint[] {
-  const out: AdxPoint[] = candles.map(() => ({ plusDi: null, minusDi: null, dx: null, adx: null }));
+  const out: AdxPoint[] = candles.map(() => ({ plusDi: null, minusDi: null, dx: null, adx: null, trRma: null }));
   if (!(diLength >= 1) || !(adxSmoothing >= 1)) return out;
   const h = candles.map((c) => Number(c.high));
   const l = candles.map((c) => Number(c.low));
@@ -177,7 +347,7 @@ export function wilderAdx(candles: Pick<Candle, 'high' | 'low' | 'close'>[], diL
     const minusDi = trR > 0 ? (100 * mR) / trR : 0;
     const sum = plusDi + minusDi;
     const dx = sum > 0 ? (100 * Math.abs(plusDi - minusDi)) / sum : 0;
-    out[t] = { plusDi, minusDi, dx, adx: null };
+    out[t] = { plusDi, minusDi, dx, adx: null, trRma: trR };
     if (dxCount < adxSmoothing) {
       dxSum += dx;
       dxCount += 1;
@@ -224,7 +394,7 @@ export const ADX_REASON_TEXT: Record<AdxReason, string> = {
 };
 
 /** Status labels (not every block means sideways movement: weak strength, incomplete confirmation or missing data). */
-export const ADX_STATUS_LABELS = { DISABLED: 'Disabled', WARMING_UP: 'Warming up', UNAVAILABLE: 'Data unavailable', BLOCKED: 'Entry blocked', ALLOWED: 'Entry allowed' } as const;
+export const ADX_STATUS_LABELS = { DISABLED: 'Disabled', WARMING_UP: 'Warming up', UNAVAILABLE: 'Data unavailable', BLOCKED: 'Entry blocked', ALLOWED: 'Entry allowed', PER_SIGNAL: 'Checked on each signal candle' } as const;
 
 export interface AdxMachineState {
   permission: AdxPermission;
@@ -302,7 +472,10 @@ export interface AdxStateView {
   updatedAt: Date;
 }
 
-export type AdxGateResult = { pass: true; reason: 'ADX_DISABLED' | 'ADX_ENTRY_ALLOWED'; detail: Record<string, unknown> } | { pass: false; reason: AdxBlockReason; detail: Record<string, unknown> };
+/** Result of the ADX entry gate: the legacy hysteresis gate or the signal-candle (FIXED / CONDITIONAL) filter. */
+export type AdxGateResult =
+  | { pass: true; reason: 'ADX_DISABLED' | 'ADX_ENTRY_ALLOWED' | 'FILTER_PASSED' | 'FILTER_DISABLED'; detail: Record<string, unknown> }
+  | { pass: false; reason: AdxBlockReason | DmiBlockReason; detail: Record<string, unknown> };
 
 /**
  * Entry permission at decision time, from the persisted state (never from an unfinished candle).

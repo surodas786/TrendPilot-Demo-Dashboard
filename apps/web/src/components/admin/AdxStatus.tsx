@@ -3,7 +3,7 @@ import type { AdxStatusDto } from '@trendpilot/db';
 import { ADX_STATUS_LABELS, adxSummary, exchangeLabel } from '@trendpilot/domain';
 import { StatusPill, type PillTone } from '../ui/StatusPill';
 
-const TONE: Record<AdxStatusDto['status'], PillTone> = { DISABLED: 'neutral', WARMING_UP: 'warn', UNAVAILABLE: 'loss', BLOCKED: 'warn', ALLOWED: 'gain' };
+const TONE: Record<AdxStatusDto['status'], PillTone> = { DISABLED: 'neutral', WARMING_UP: 'warn', UNAVAILABLE: 'loss', BLOCKED: 'warn', ALLOWED: 'gain', PER_SIGNAL: 'neutral' };
 
 const fmt = (iso: string | null | undefined, tz: string) => (iso ? new Intl.DateTimeFormat('en-GB', { timeZone: tz, dateStyle: 'short', timeStyle: 'medium' }).format(new Date(iso)) : '—');
 
@@ -17,7 +17,7 @@ export function AdxStatus({ items, timezone, checkedAt }: { items: AdxStatusDto[
     <section className="space-y-2" data-testid="adx-status">
       <h3 className="text-sm font-semibold text-ink">ADX entry filter</h3>
       <p className="text-xs text-subtle">
-        Strategy versions with the ADX entry filter on, per contract in use. Updated once per closed candle from the contract&rsquo;s own exchange candles; exits never depend on it. Checked {fmt(checkedAt, timezone)}; reload to refresh.
+        Strategy versions with the trend strength and direction filter on, per contract in use. Legacy hysteresis versions keep a state updated once per closed candle; Fixed and Conditional versions are evaluated on each signal&rsquo;s own candle (see the investor&rsquo;s Signals log). Candles always come from the contract&rsquo;s own exchange; exits never depend on it. Checked {fmt(checkedAt, timezone)}; reload to refresh.
       </p>
       {items.length === 0 ? (
         <p className="rounded-xl border border-line bg-surface px-4 py-3 text-sm text-muted">No order block uses a strategy version with the ADX entry filter on.</p>

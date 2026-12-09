@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, or } from 'drizzle-orm';
 import {
   ADX_INITIAL_STATE,
   adxConfigHash,
@@ -20,7 +20,7 @@ import {
 import type { Db, Executor } from '../client';
 import { adxFilterStates, instruments, orderBlocks, strategyPackages, strategyVersions } from '../schema';
 import { loadClosedCandles } from '../paper/market';
-import { adxSettingsOfVersion } from '../repos/catalog';
+import { adxModeOfVersion, adxSettingsOfVersion } from '../repos/catalog';
 
 /**
  * Optional ADX entry filter: candle source resolution, the durable per-context state and the entry
@@ -64,7 +64,7 @@ export interface AdxContext {
   effectiveFrom: Date;
 }
 
-export const adxContextOf = (version: Pick<VersionRow, 'id' | 'timeframe' | 'publishedAt' | 'createdAt' | 'adxEnabled' | 'adxDiLength' | 'adxSmoothing' | 'adxActivationThreshold' | 'adxBlockingThreshold' | 'adxConfirmationBars'>, inst: { id: string; exchange: string; exchangeSymbol: string }): AdxContext => ({
+export const adxContextOf = (version: VersionRow, inst: { id: string; exchange: string; exchangeSymbol: string }): AdxContext => ({
   strategyVersionId: version.id,
   instrumentId: inst.id,
   exchange: inst.exchange,
@@ -265,12 +265,16 @@ async function refreshInTx(tx: Executor, ctx: AdxContext, now: Date): Promise<Ad
 
 /* ───────────────────────── which contexts to refresh ───────────────────────── */
 
+/** SQL: the version uses the stateful LEGACY_HYSTERESIS filter (an explicit mode, or ADX on before migration 0044). */
+const legacyAdxVersion = () => and(eq(strategyVersions.adxEnabled, true), or(isNull(strategyVersions.adxMode), eq(strategyVersions.adxMode, 'LEGACY_HYSTERESIS')));
+
 /**
- * ADX-enabled contexts in use: published ADX versions × the contracts of their non-archived order
- * blocks. Sorted by key so concurrent refreshers lock rows in one order.
+ * LEGACY_HYSTERESIS contexts in use: published legacy-ADX versions × the contracts of their
+ * non-archived order blocks. Sorted by key so concurrent refreshers lock rows in one order. FIXED and
+ * CONDITIONAL versions hold no state and are never refreshed here (see dmiFilter.ts).
  */
 export async function adxContextsInUse(db: Executor, filter: { instrumentIds?: string[]; packageId?: string; orderBlockId?: string } = {}): Promise<AdxContext[]> {
-  const conds = [eq(strategyVersions.adxEnabled, true), isNotNull(strategyVersions.publishedAt), isNull(orderBlocks.archivedAt)];
+  const conds = [legacyAdxVersion()!, isNotNull(strategyVersions.publishedAt), isNull(orderBlocks.archivedAt)];
   if (filter.instrumentIds?.length) conds.push(inArray(orderBlocks.instrumentId, filter.instrumentIds));
   if (filter.packageId) conds.push(eq(strategyVersions.packageId, filter.packageId));
   if (filter.orderBlockId) conds.push(eq(orderBlocks.id, filter.orderBlockId));
@@ -310,7 +314,7 @@ export async function adxGateFor(
   i: { version: VersionRow; instrument: { id: string; exchange: string; exchangeSymbol: string }; now: Date; requiredOpen?: Date | null; context?: Record<string, unknown> }
 ): Promise<AdxGateResult> {
   const ctx = adxContextOf(i.version, i.instrument);
-  if (!ctx.settings.enabled) return evaluateAdxGate({ settings: ctx.settings, state: null, configHash: '', now: i.now, intervalMs: 0, context: {} });
+  if (ctx.settings.mode !== 'LEGACY_HYSTERESIS') return evaluateAdxGate({ settings: ctx.settings, state: null, configHash: '', now: i.now, intervalMs: 0, context: {} });
   const [row] = await db.select().from(adxFilterStates).where(keyOf(ctx));
   const context = {
     strategyVersionId: ctx.strategyVersionId,
@@ -324,12 +328,17 @@ export async function adxGateFor(
   return evaluateAdxGate({ settings: ctx.settings, state: row ? stateView(row) : null, configHash: hashOf(ctx), now: i.now, intervalMs: Number(ctx.interval) * 60_000, requiredOpen: i.requiredOpen ?? null, context });
 }
 
-/** Gate for an existing order intent (submission recheck, resting entry orders): its pinned version and contract. */
+/**
+ * Gate for an existing order intent (submission recheck, resting entry orders): its pinned version and
+ * contract. LEGACY_HYSTERESIS only: its permission state moves between candles, so it is rechecked.
+ * FIXED / CONDITIONAL decide on the signal candle, which cannot change after the decision, so there is
+ * nothing to recheck (null).
+ */
 export async function adxGateForIntent(db: Executor, intent: { orderBlockId: string; instrumentId: string; settingsSnapshot: unknown }, now: Date): Promise<AdxGateResult | null> {
   const versionId = (intent.settingsSnapshot as { strategyVersion?: { id?: string } } | null)?.strategyVersion?.id;
   if (!versionId) return null;
   const [version] = await db.select().from(strategyVersions).where(eq(strategyVersions.id, versionId));
-  if (!version?.adxEnabled) return null;
+  if (!version || adxModeOfVersion(version) !== 'LEGACY_HYSTERESIS') return null;
   const [inst] = await db.select({ id: instruments.id, exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol }).from(instruments).where(eq(instruments.id, intent.instrumentId));
   if (!inst) return null;
   return adxGateFor(db, { version, instrument: inst, now });
@@ -337,7 +346,8 @@ export async function adxGateForIntent(db: Executor, intent: { orderBlockId: str
 
 /* ───────────────────────── read model (status displays) ───────────────────────── */
 
-export type AdxStatus = 'DISABLED' | 'WARMING_UP' | 'UNAVAILABLE' | 'BLOCKED' | 'ALLOWED';
+/** PER_SIGNAL: FIXED / CONDITIONAL, evaluated on each signal's own candle (no standing permission). */
+export type AdxStatus = 'DISABLED' | 'WARMING_UP' | 'UNAVAILABLE' | 'BLOCKED' | 'ALLOWED' | 'PER_SIGNAL';
 
 export interface AdxStatusDto {
   strategyVersionId: string;
@@ -364,16 +374,24 @@ export interface AdxStatusDto {
 
 /** The status of an ADX context as the gate would see it at `now` (distinct Disabled / Warming up / Unavailable / Blocked / Allowed). */
 export function adxStatusOf(settings: AdxSettings, gate: AdxGateResult | null): { status: AdxStatus; reason: string; cause: string | null; confirmation: string } {
-  if (!settings.enabled || !gate) return { status: 'DISABLED', reason: 'ADX_DISABLED', cause: null, confirmation: '' };
+  if (settings.mode === 'FIXED' || settings.mode === 'CONDITIONAL') return { status: 'PER_SIGNAL', reason: 'EVALUATED_PER_SIGNAL', cause: null, confirmation: '' };
+  if (settings.mode !== 'LEGACY_HYSTERESIS' || !gate) return { status: 'DISABLED', reason: 'ADX_DISABLED', cause: null, confirmation: '' };
   const d = gate.detail as { cause?: string | null; confirmation?: string };
   const status: AdxStatus = gate.pass ? 'ALLOWED' : gate.reason === 'ADX_WARMING_UP' ? 'WARMING_UP' : gate.reason === 'ADX_DATA_UNAVAILABLE' || gate.reason === 'ADX_DATA_STALE' ? 'UNAVAILABLE' : 'BLOCKED';
   return { status, reason: gate.reason, cause: d.cause ?? null, confirmation: d.confirmation ?? '' };
 }
 
-/** Admin: every ADX context in use with its current status. */
+/** Admin: every ADX context in use (legacy state and per-signal modes) with its current status. */
 export async function listAdxStatus(db: Executor, now: Date): Promise<AdxStatusDto[]> {
   const out: AdxStatusDto[] = [];
-  const ctxs = await adxContextsInUse(db);
+  const perSignal = await db
+    .selectDistinct({ v: strategyVersions, inst: { id: instruments.id, exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol } })
+    .from(orderBlocks)
+    .innerJoin(strategyVersions, eq(strategyVersions.id, orderBlocks.strategyVersionId))
+    .innerJoin(instruments, eq(instruments.id, orderBlocks.instrumentId))
+    .where(and(inArray(strategyVersions.adxMode, ['FIXED', 'CONDITIONAL']), isNotNull(strategyVersions.publishedAt), isNull(orderBlocks.archivedAt)))
+    .orderBy(asc(strategyVersions.id), asc(instruments.id));
+  const ctxs = [...(await adxContextsInUse(db)), ...perSignal.map((r) => adxContextOf(r.v, r.inst))];
   for (const ctx of ctxs) out.push(await adxStatusForContext(db, ctx, now));
   return out;
 }
@@ -393,8 +411,9 @@ export async function listAdxStatusForOwner(db: Executor, ownerId: string, now: 
 
 async function adxStatusForContext(db: Executor, ctx: AdxContext, now: Date): Promise<AdxStatusDto> {
   const [v] = await db.select({ row: strategyVersions, packageName: strategyPackages.name }).from(strategyVersions).innerJoin(strategyPackages, eq(strategyPackages.id, strategyVersions.packageId)).where(eq(strategyVersions.id, ctx.strategyVersionId));
-  const [row] = ctx.settings.enabled ? await db.select().from(adxFilterStates).where(keyOf(ctx)) : [];
-  const gate = ctx.settings.enabled ? await adxGateFor(db, { version: v!.row, instrument: { id: ctx.instrumentId, exchange: ctx.exchange, exchangeSymbol: ctx.exchangeSymbol }, now }) : null;
+  const legacy = ctx.settings.mode === 'LEGACY_HYSTERESIS';
+  const [row] = legacy ? await db.select().from(adxFilterStates).where(keyOf(ctx)) : [];
+  const gate = legacy ? await adxGateFor(db, { version: v!.row, instrument: { id: ctx.instrumentId, exchange: ctx.exchange, exchangeSymbol: ctx.exchangeSymbol }, now }) : null;
   return {
     strategyVersionId: ctx.strategyVersionId,
     packageName: v!.packageName,

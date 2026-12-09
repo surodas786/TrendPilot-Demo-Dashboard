@@ -2,6 +2,7 @@ import { Decimal } from './decimal';
 import type { MarketSource } from './marketFeed';
 import { applyEmaFilter, type EmaResult } from './market';
 import { ADX_REASON_TEXT, type AdxGateResult } from './adx';
+import { DMI_REASON_TEXT, type DmiBlockReason } from './dmiFilter';
 import { PLATFORM_CEILINGS, type OrderBlockSettings } from './orderBlock';
 import { previewOrder, type ContractSpec, type SidePreview } from './preview';
 
@@ -48,7 +49,9 @@ export type EntryReason =
   | 'ADX_DATA_STALE'
   | 'ADX_BELOW_ACTIVATION'
   | 'ADX_CONFIRMATION_PENDING'
-  | 'ADX_BELOW_BLOCKING_THRESHOLD';
+  | 'ADX_BELOW_BLOCKING_THRESHOLD'
+  /** Trend strength and direction filter, FIXED / CONDITIONAL modes (signal candle; migration 0044). */
+  | DmiBlockReason;
 
 export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   PRICE_COMPARISON_UNAVAILABLE: "The TradingView reference price and this exchange's price are in different currencies and no approved comparison exists for this mode, so the price-deviation check cannot run. The entry was not opened.",
@@ -75,7 +78,14 @@ export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   ADX_DATA_STALE: ADX_REASON_TEXT.ADX_DATA_STALE,
   ADX_BELOW_ACTIVATION: ADX_REASON_TEXT.ADX_BELOW_ACTIVATION,
   ADX_CONFIRMATION_PENDING: ADX_REASON_TEXT.ADX_CONFIRMATION_PENDING,
-  ADX_BELOW_BLOCKING_THRESHOLD: ADX_REASON_TEXT.ADX_BELOW_BLOCKING_THRESHOLD
+  ADX_BELOW_BLOCKING_THRESHOLD: ADX_REASON_TEXT.ADX_BELOW_BLOCKING_THRESHOLD,
+  ADX_BELOW_FIXED_MINIMUM: DMI_REASON_TEXT.ADX_BELOW_FIXED_MINIMUM,
+  ADX_BELOW_CONDITIONAL_LOWER: DMI_REASON_TEXT.ADX_BELOW_CONDITIONAL_LOWER,
+  ADX_NOT_RISING: DMI_REASON_TEXT.ADX_NOT_RISING,
+  DI_DIRECTION_MISMATCH: DMI_REASON_TEXT.DI_DIRECTION_MISMATCH,
+  DI_EQUAL: DMI_REASON_TEXT.DI_EQUAL,
+  INDICATOR_DATA_UNAVAILABLE: DMI_REASON_TEXT.INDICATOR_DATA_UNAVAILABLE,
+  INDICATOR_DATA_INVALID: DMI_REASON_TEXT.INDICATOR_DATA_INVALID
 };
 
 export interface PaperQuote {

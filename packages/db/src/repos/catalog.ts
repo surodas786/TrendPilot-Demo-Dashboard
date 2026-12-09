@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { adxDefaults, DomainError, type AdxSettings, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type StrategyVersionDraft } from '@trendpilot/domain';
+import { adxDefaults, DomainError, type AdxMode, type AdxSettings, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type StrategyVersionDraft } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { FIXTURE_LABEL, leverageChoicesFor, type MexcContractFixture } from '../mexcFixtures';
 import { instruments, strategyPackages, strategyVersionInstruments, strategyVersions } from '../schema';
@@ -168,12 +168,41 @@ export interface StrategyVersionDto {
   revision: number;
 }
 
-/** The ADX settings stored on a version row (the analysis timeframe is always the version's own). */
-export function adxSettingsOfVersion(v: Pick<typeof strategyVersions.$inferSelect, 'adxEnabled' | 'adxDiLength' | 'adxSmoothing' | 'adxActivationThreshold' | 'adxBlockingThreshold' | 'adxConfirmationBars'>): AdxSettings {
+type AdxVersionColumns = Pick<
+  typeof strategyVersions.$inferSelect,
+  | 'adxEnabled'
+  | 'adxMode'
+  | 'adxDiLength'
+  | 'adxSmoothing'
+  | 'adxActivationThreshold'
+  | 'adxBlockingThreshold'
+  | 'adxConfirmationBars'
+  | 'adxFixedMinimum'
+  | 'adxConditionalLower'
+  | 'adxConditionalUpper'
+  | 'adxRequireRising'
+  | 'adxRiseCount'
+  | 'adxDiScope'
+>;
+
+/**
+ * The ADX settings stored on a version row (the analysis timeframe is always the version's own).
+ * A row from before migration 0044 has no stored mode: ADX on → LEGACY_HYSTERESIS (unchanged 0043
+ * behaviour), ADX off → OFF.
+ */
+export function adxSettingsOfVersion(v: AdxVersionColumns): AdxSettings {
+  const mode: AdxMode = v.adxMode ?? (v.adxEnabled === true ? 'LEGACY_HYSTERESIS' : 'OFF');
   return {
-    enabled: v.adxEnabled === true,
+    mode,
+    enabled: mode !== 'OFF',
     diLength: v.adxDiLength,
     adxSmoothing: v.adxSmoothing,
+    fixedAdxMinimum: Number(v.adxFixedMinimum),
+    conditionalAdxLower: Number(v.adxConditionalLower),
+    conditionalAdxUpper: Number(v.adxConditionalUpper),
+    requireAdxRising: v.adxRequireRising,
+    adxRiseCount: v.adxRiseCount,
+    diConfirmationScope: v.adxDiScope,
     activationThreshold: Number(v.adxActivationThreshold),
     blockingThreshold: Number(v.adxBlockingThreshold),
     confirmationBars: v.adxConfirmationBars,
@@ -181,10 +210,27 @@ export function adxSettingsOfVersion(v: Pick<typeof strategyVersions.$inferSelec
   };
 }
 
-/** Draft ADX block → columns. Validated by adxSettingsSchema (both enabled and disabled values). */
+/** The effective filter mode of a version row. */
+export const adxModeOfVersion = (v: AdxVersionColumns): AdxMode => adxSettingsOfVersion(v).mode;
+
+/** Draft ADX block → columns. Validated by adxSettingsSchema (every value, whatever the mode). */
 const adxColumns = (a: AdxSettings | undefined) => {
   const s = a ?? adxDefaults();
-  return { adxEnabled: s.enabled, adxDiLength: s.diLength, adxSmoothing: s.adxSmoothing, adxActivationThreshold: String(s.activationThreshold), adxBlockingThreshold: String(s.blockingThreshold), adxConfirmationBars: s.confirmationBars };
+  return {
+    adxMode: s.mode,
+    adxEnabled: s.mode !== 'OFF',
+    adxDiLength: s.diLength,
+    adxSmoothing: s.adxSmoothing,
+    adxActivationThreshold: String(s.activationThreshold),
+    adxBlockingThreshold: String(s.blockingThreshold),
+    adxConfirmationBars: s.confirmationBars,
+    adxFixedMinimum: String(s.fixedAdxMinimum),
+    adxConditionalLower: String(s.conditionalAdxLower),
+    adxConditionalUpper: String(s.conditionalAdxUpper),
+    adxRequireRising: s.requireAdxRising,
+    adxRiseCount: s.adxRiseCount,
+    adxDiScope: s.diConfirmationScope
+  };
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
