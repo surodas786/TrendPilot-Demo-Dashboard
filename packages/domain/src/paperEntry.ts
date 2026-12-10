@@ -43,6 +43,8 @@ export type EntryReason =
   | 'CONTRACT_DISABLED'
   | 'ACCOUNT_CURRENCY_MISMATCH'
   | 'PRICE_COMPARISON_UNAVAILABLE'
+  /** The signal passed its max age while the entry waited for candle data (checked again at approval). */
+  | 'SIGNAL_STALE'
   /** Optional ADX entry filter (only when enabled on the strategy version). */
   | 'ADX_WARMING_UP'
   | 'ADX_DATA_UNAVAILABLE'
@@ -64,6 +66,7 @@ export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   POSITION_NOT_FLAT: 'A position is already open on this pair; adds and reversals are not enabled yet.',
   ORDER_UNCERTAIN: 'An earlier order on this pair is still unresolved.',
   FEED_STALE: 'No fresh price was available when the signal was evaluated.',
+  SIGNAL_STALE: 'The signal passed its maximum age before the entry could be approved (it was waiting for candle data). New entry skipped; exits are unaffected.',
   SPREAD_TOO_WIDE: 'The bid/ask spread was wider than allowed.',
   PRICE_DEVIATION: 'The exchange price moved too far from the TradingView reference price.',
   EMA_UNAVAILABLE: 'EMA 200 could not be calculated from aligned closed candles.',

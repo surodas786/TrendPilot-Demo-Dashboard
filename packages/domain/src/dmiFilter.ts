@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Candle } from './market';
+import { Decimal } from './decimal';
 import { adxSettingsSchema, wilderAdx, type AdxSettings, type DiConfirmationScope } from './adx';
 
 /**
@@ -121,29 +122,75 @@ export type DmiDataProblem =
   | { reason: 'INDICATOR_DATA_INVALID'; cause: DmiInvalidCause; detail?: Record<string, unknown> };
 
 /**
- * OHLC check of one completed candle. Values must be finite and positive, high ≥ low and the close
- * inside [low, high]. The open must be inside [low, high] too, with ONE documented exception:
+ * How an exchange's kline `open` relates to its high and low.
  *
- *   OPEN_IS_PREVIOUS_CLOSE — the open equals the previous consecutive candle's close exactly. Bitunix
- *   Futures klines set every candle's open to the previous candle's close while high and low cover only
- *   the trades inside the candle, so after a jump between candles the open lies outside [low, high]
- *   (measured 10 Dec 2026 on the public API: 84 of 3,000 5m candles of XAGUSDT/XAUUSDT/BTCUSDT, every
- *   one with open = previous close exactly). That candle is the exchange's own published data, not
- *   corruption. Wilder ADX/DI never reads the open (only high, low, close and the previous close), so
- *   the values are used unchanged: nothing is widened, clamped or invented.
+ *   STRICT (default: MEXC, Lighter, FIXTURE and any other source): the open must lie inside
+ *   [low, high].
+ *   BITUNIX_OPEN_IS_PREVIOUS_CLOSE (source BITUNIX_PUBLIC only): Bitunix Futures klines set every
+ *   candle's open to the previous candle's close, while high and low cover only the trades inside the
+ *   candle. After a jump between candles the open therefore lies outside [low, high]; that candle is
+ *   the exchange's own published data, not corruption.
  *
- * An open outside the range that is NOT the previous close, or with no verifiable previous candle, is
- * still rejected.
+ * Measured 10 Dec 2026 on the public APIs, 5m candles (scripts/ops/candle-open-convention.mjs):
+ *   Bitunix XAGUSDT / XAUUSDT / BTCUSDT: 30 / 35 / 21 of 1,000 candles with the open outside
+ *     [low, high], every one with open = the previous consecutive close exactly.
+ *   MEXC BTC_USDT / ETH_USDT / SILVER_USDT / XAUT_USDT: open = previous close too, but 0 of 1,000
+ *     outside [low, high] (MEXC's high and low include the open).
+ *   Lighter markets 0 and 1: 0 of 500 outside (the open is the first trade).
+ * So the exception is a Bitunix convention and is applied to Bitunix candles only.
  */
-export function checkCandleOhlc(c: Pick<Candle, 'open' | 'high' | 'low' | 'close'>, previousClose: string | null): { ok: true; openIsPreviousClose: boolean } | { ok: false; rule: CandleOhlcRule } {
+export type CandleOpenConvention = 'STRICT' | 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE';
+export const candleOpenConventionFor = (source: string | null | undefined): CandleOpenConvention => (source === 'BITUNIX_PUBLIC' ? 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE' : 'STRICT');
+
+/**
+ * Exact decimal equality of two price strings ("47.1" = "47.100000000000"). decimal.js keeps every
+ * digit of a parsed string, so no binary floating-point rounding is involved; anything that is not a
+ * finite decimal is never equal.
+ */
+export function sameDecimal(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  try {
+    const x = new Decimal(a.trim());
+    const y = new Decimal(b.trim());
+    return x.isFinite() && y.isFinite() && x.eq(y);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * OHLC check of one completed candle. Values must be finite and positive, high ≥ low and the close
+ * inside [low, high]. The open must be inside [low, high] too. Under BITUNIX_OPEN_IS_PREVIOUS_CLOSE
+ * (see CandleOpenConvention) one exception applies: an open outside the range is accepted when it
+ * equals the previous CONSECUTIVE candle's close exactly (sameDecimal). Callers pass previousClose
+ * only for the candle exactly one interval earlier; null otherwise.
+ *
+ * Wilder ADX/DI never reads the open (only high, low, close and the previous close; the true range
+ * max(H − L, |H − prev C|, |L − prev C|) keeps the jump between candles), so the values are used
+ * unchanged: nothing is widened, clamped or invented.
+ *
+ * An open outside the range that is not the previous close, has no verifiable previous candle, or
+ * comes from any other exchange is rejected (OPEN_OUTSIDE_RANGE).
+ */
+export function checkCandleOhlc(
+  c: Pick<Candle, 'open' | 'high' | 'low' | 'close'>,
+  previousClose: string | null,
+  convention: CandleOpenConvention = 'STRICT'
+): { ok: true; openIsPreviousClose: boolean } | { ok: false; rule: CandleOhlcRule } {
   const o = Number(c.open), h = Number(c.high), l = Number(c.low), cl = Number(c.close);
   if (![o, h, l, cl].every(Number.isFinite)) return { ok: false, rule: 'NON_FINITE' };
   if (!(o > 0 && h > 0 && l > 0 && cl > 0)) return { ok: false, rule: 'NON_POSITIVE' };
-  if (h < l) return { ok: false, rule: 'HIGH_BELOW_LOW' };
-  if (cl > h || cl < l) return { ok: false, rule: 'CLOSE_OUTSIDE_RANGE' };
-  if (o > h || o < l) {
-    const pc = previousClose === null ? NaN : Number(previousClose);
-    return Number.isFinite(pc) && pc === o ? { ok: true, openIsPreviousClose: true } : { ok: false, rule: 'OPEN_OUTSIDE_RANGE' };
+  // Range comparisons in exact decimals too (a string comparison would be lexical; Number could tie).
+  let dO: Decimal, dH: Decimal, dL: Decimal, dC: Decimal;
+  try {
+    [dO, dH, dL, dC] = [c.open, c.high, c.low, c.close].map((v) => new Decimal(String(v).trim())) as [Decimal, Decimal, Decimal, Decimal];
+  } catch {
+    return { ok: false, rule: 'NON_FINITE' };
+  }
+  if (dH.lt(dL)) return { ok: false, rule: 'HIGH_BELOW_LOW' };
+  if (dC.gt(dH) || dC.lt(dL)) return { ok: false, rule: 'CLOSE_OUTSIDE_RANGE' };
+  if (dO.gt(dH) || dO.lt(dL)) {
+    return convention === 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE' && sameDecimal(previousClose, c.open) ? { ok: true, openIsPreviousClose: true } : { ok: false, rule: 'OPEN_OUTSIDE_RANGE' };
   }
   return { ok: true, openIsPreviousClose: false };
 }
@@ -246,15 +293,16 @@ const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 export function computeDmiReading(window: Candle[], s: Pick<AdxSettings, 'diLength' | 'adxSmoothing' | 'adxRiseCount'>, prior: Candle | null = null): { ok: true; reading: DmiReading } | { ok: false; problem: DmiDataProblem } {
   const openIsPreviousClose: string[] = [];
   for (const [k, c] of window.entries()) {
+    // window is consecutive (selectDmiWindow); prior is exactly one interval before window[0] or null.
     const prevClose = k > 0 ? window[k - 1]!.close : (prior?.close ?? null);
-    const v = checkCandleOhlc(c, prevClose);
+    const v = checkCandleOhlc(c, prevClose, candleOpenConventionFor(c.source));
     if (!v.ok) {
       return {
         ok: false,
         problem: {
           reason: 'INDICATOR_DATA_INVALID',
           cause: 'CANDLE_OHLC_INVALID',
-          detail: { rule: v.rule, failingCandleOpen: c.openTime.toISOString(), open: c.open, high: c.high, low: c.low, close: c.close, previousClose: prevClose, source: c.source ?? null }
+          detail: { rule: v.rule, failingCandleOpen: c.openTime.toISOString(), open: c.open, high: c.high, low: c.low, close: c.close, previousClose: prevClose, source: c.source ?? null, openConvention: candleOpenConventionFor(c.source) }
         }
       };
     }

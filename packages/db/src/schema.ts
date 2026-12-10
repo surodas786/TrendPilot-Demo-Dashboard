@@ -642,6 +642,37 @@ export const marketCandles = pgTable(
   (t) => [primaryKey({ columns: [t.instrumentId, t.interval, t.openTime] }), check('market_candles_interval_valid', sql`${t.interval} IN ('5', '15')`)]
 );
 
+/**
+ * ADX/DI candle recovery (migration 0047): one row per public-API refetch of the window behind one
+ * signal candle. The key with attempt 1..4 is the enforced, cross-process refetch limit.
+ */
+export const marketCandleRecoveryFetches = pgTable(
+  'market_candle_recovery_fetches',
+  {
+    instrumentId: uuid('instrument_id')
+      .notNull()
+      .references(() => instruments.id),
+    interval: text('interval').notNull(),
+    signalBarOpen: timestamp('signal_bar_open', { withTimezone: true }).notNull(),
+    attempt: integer('attempt').notNull(),
+    windowBars: integer('window_bars').notNull(),
+    claimedAt: timestamp('claimed_at', { withTimezone: true }).notNull(),
+    claimedBy: text('claimed_by'),
+    outcome: text('outcome'),
+    fetched: integer('fetched'),
+    written: integer('written'),
+    persistent: boolean('persistent').notNull().default(false),
+    error: text('error'),
+    causeBefore: text('cause_before'),
+    causeAfter: text('cause_after')
+  },
+  (t) => [
+    primaryKey({ name: 'market_candle_recovery_fetches_pk', columns: [t.instrumentId, t.interval, t.signalBarOpen, t.attempt] }),
+    check('market_candle_recovery_fetches_attempt_range', sql`${t.attempt} BETWEEN 1 AND 4`),
+    check('market_candle_recovery_fetches_outcome_valid', sql`${t.outcome} IS NULL OR ${t.outcome} IN ('FETCHED', 'FETCH_FAILED')`)
+  ]
+);
+
 /** MKT-01 top of book. The newest row per instrument is the current quote. */
 export const marketQuotes = pgTable(
   'market_quotes',

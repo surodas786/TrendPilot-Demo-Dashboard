@@ -69,4 +69,37 @@ JOIN signal_events e ON e.id = d.event_id
 WHERE e.bar_open_at = '2026-12-10 10:30:00+00' AND e.action = 'BULLISH_FLIP'
   AND oi.created_at BETWEEN e.received_at AND e.received_at + interval '10 minutes';
 
+-- 6. The PINNED strategy version of each skipped decision: its stored ADX settings and signal max age
+--    (expected for Hull Suite 5 Min v6: CONDITIONAL, 14/14, lower 18, upper 25, rising on, 2 rises,
+--    DI scope CONDITIONAL_RANGE_ONLY, minimum DI difference 7, max age 120 s).
+SELECT DISTINCT sv.id AS strategy_version_id, sp.name AS package, sv.version, sv.timeframe,
+       sv.adx_mode, sv.adx_enabled, sv.adx_di_length, sv.adx_smoothing, sv.adx_conditional_lower,
+       sv.adx_conditional_upper, sv.adx_require_rising, sv.adx_rise_count, sv.adx_di_scope,
+       sv.adx_min_di_difference, sv.signal_max_age_seconds
+FROM signal_decisions d
+JOIN signal_events e ON e.id = d.event_id
+JOIN strategy_versions sv ON sv.id = d.strategy_version_id
+JOIN strategy_packages sp ON sp.id = sv.package_id
+WHERE e.bar_open_at = '2026-12-10 10:30:00+00' AND e.action = 'BULLISH_FLIP' AND d.step = 'ENTRY_V1';
+
+-- 7. The full stored window (171 rows: 20:20 … 10:30 UTC) to compare with the public Bitunix candles in
+--    packages/domain/test/fixtures/bitunix_xagusdt_5m_20261210.json. Differences = rows to report.
+SELECT c.open_time, c.open::text, c.high::text, c.low::text, c.close::text, c.closed, c.source, c.created_at
+FROM market_candles c
+JOIN instruments i ON i.id = c.instrument_id
+WHERE i.exchange = 'BITUNIX' AND i.symbol = 'XAGUSDT' AND c.interval = '5'
+  AND c.open_time BETWEEN '2026-12-09 20:20:00+00' AND '2026-12-10 10:30:00+00'
+ORDER BY c.open_time;
+
+-- 8. After deploying migration 0047: refetch attempts recorded for this candle (none expected: the
+--    incident predates the fix).
+SELECT to_regclass('public.market_candle_recovery_fetches') IS NOT NULL AS has_recovery_table \gset
+\if :has_recovery_table
+SELECT f.* FROM market_candle_recovery_fetches f
+JOIN instruments i ON i.id = f.instrument_id
+WHERE i.exchange = 'BITUNIX' AND i.symbol = 'XAGUSDT' AND f.signal_bar_open = '2026-12-10 10:30:00+00';
+\else
+\echo 'market_candle_recovery_fetches does not exist yet (migration 0047 not applied): section 8 skipped.'
+\endif
+
 ROLLBACK;
