@@ -84,17 +84,89 @@ so a concurrent edit cannot mix thresholds of two versions.
   250, inside the feed's 300-candle backfill). Never the newest candle at decision time: a delayed alert
   is judged on its own candle. A fixed window makes readings reproducible across workers and retries.
 - The signal candle must be stored and closed, and its close must not be after the decision time;
-  an unfinished candle is never used. If it is not stored yet when the alert arrives, the existing
-  bounded wait re-dispatches every 3 s for up to 45 s inside the signal max age; after that the entry
-  is skipped with `INDICATOR_DATA_UNAVAILABLE` / `SIGNAL_CANDLE_NOT_AVAILABLE`.
+  an unfinished candle is never used. Candles opening after the signal candle (later or forming
+  candles) are ignored, whatever order they arrive in.
 - Signal-age limits are unchanged and run first (routing screen): a stale signal is never evaluated,
   whatever its historical indicator values.
-- Gaps are never filled (`GAP`), short history is reported (`INSUFFICIENT_HISTORY`), misaligned
-  timestamps, a source change inside the window, non-finite or impossible OHLC are
-  `INDICATOR_DATA_INVALID`. A window whose smoothed true range is 0 (all candles flat) makes +DI/−DI
-  0/0: `INDICATOR_DATA_INVALID` / `ZERO_RANGE`. (DX with +DI + −DI = 0 but a non-zero range is 0, as in
-  TradingView's `ta.dmi`.) Missing or invalid data rejects the new entry with a clear reason; it never
-  blocks an exit.
+- Missing or invalid data rejects the new entry with a precise cause (below); it never blocks an exit.
+
+### Candle validation (10 Dec 2026)
+
+Every window candle (`checkCandleOhlc`) must have finite, positive OHLC, high ≥ low and the close
+inside [low, high]. The open must be inside [low, high] too, with one documented exception,
+**open = previous close**: Bitunix Futures klines set each candle's open to the previous candle's close,
+while high and low cover only the trades inside the candle. After a jump between candles the open
+therefore lies outside [low, high]. On 10 Dec 2026, 84 of 3,000 public 5m candles
+(XAGUSDT/XAUUSDT/BTCUSDT) looked like this, every one with open = previous close exactly. Such a
+candle is accepted only when its open equals the previous consecutive candle's close (the candle
+before the window is loaded for the window's first candle). Wilder ADX/DI never reads the open, so
+nothing is widened, clamped or invented. The accepted candles are listed in the decision
+(`openIsPreviousClose`). Any other out-of-range open is still `CANDLE_OHLC_INVALID` /
+`OPEN_OUTSIDE_RANGE`.
+
+Ordering and timestamps: input order does not matter; identical duplicates collapse, conflicting
+duplicates (same open time, different values) are `CANDLE_TIMESTAMP_INVALID` / `CONFLICTING_DUPLICATE`.
+Open times before the year 2000 (seconds read as milliseconds) are `IMPLAUSIBLE_TIME_UNITS`, and
+open times not on the timeframe grid are `NOT_ALIGNED_TO_TIMEFRAME`.
+
+Zero denominators: a flat candle is valid. RMA(TR) = 0 over the DI smoothing window makes +DI/−DI
+0/0, which is reported as `INDICATOR_ZERO_RANGE`. +DI + −DI = 0 with a range gives DX 0 (as in
+TradingView's `ta.dmi`), which is no strength and below any lower bound. Neither can produce a
+qualifying trend.
+
+### Data causes (`cause`; the reason stays `INDICATOR_DATA_UNAVAILABLE` / `INDICATOR_DATA_INVALID`)
+
+| Cause | Reason | Recoverable |
+|---|---|---|
+| `SIGNAL_CANDLE_MISSING` (old: `SIGNAL_CANDLE_NOT_AVAILABLE`) | unavailable | yes |
+| `SIGNAL_CANDLE_UNFINISHED` | unavailable | yes |
+| `CANDLE_HISTORY_GAP` (old: `GAP`) | unavailable | yes |
+| `INDICATOR_WARMUP_INSUFFICIENT` (old: `INSUFFICIENT_HISTORY`) | unavailable | yes |
+| `NO_CANDLES` | unavailable | yes |
+| `SOURCE_UNRESOLVED` | unavailable | no |
+| `CANDLE_OHLC_INVALID` (old: `INVALID_CANDLE`), with `rule` NON_FINITE / NON_POSITIVE / HIGH_BELOW_LOW / CLOSE_OUTSIDE_RANGE / OPEN_OUTSIDE_RANGE | invalid | one refetch |
+| `CANDLE_TIMESTAMP_INVALID` (old: `MISALIGNED_TIMESTAMP`) | invalid | no |
+| `CANDLE_SOURCE_CHANGED` (old: `SOURCE_CHANGED`) | invalid | no |
+| `INDICATOR_NON_FINITE` (old: `NON_FINITE_INDICATOR`) | invalid | no |
+| `INDICATOR_ZERO_RANGE` (old: `ZERO_RANGE`) | invalid | no |
+
+Each data failure records `dataProblem` (cause, `failingCandleOpen`, rule and the candle's values),
+`adx`/`plusDi`/`minusDi` = null (no value is shown when it was not calculated from valid data) and
+`dataOutcome` / `recovery`.
+
+### Bounded recovery (`packages/db/src/market/dmiRecovery.ts`)
+
+Recovery extends the existing candle wait and adds no new retry loop. The dispatcher re-dispatches
+every 3 s, for at most 45 s after the close, and only while `age + 3 s` is less than the version's
+signal max age. While a FIXED/CONDITIONAL entry's window has a recoverable cause, the entry stays
+pending and no decision is recorded.
+
+Before each dispatch run, outside the dispatch transaction, the worker refetches the window from the
+contract's own exchange public kline API:
+- At most 4 refetches per signal candle, with backoff 3 s / 6 s / 12 s and at least 150 ms between
+  requests to one exchange.
+- Each fetched candle is validated: aligned, inside the range, closed at `now`, and sane OHLC.
+- Only new or changed candles are written, as `<EXCHANGE>_PUBLIC`. Invalid candles are never written,
+  and nothing is invented.
+- If a refetch returns the same failing data, the problem is treated as persistent and the entry is
+  decided at once.
+
+Only the original signal candle is evaluated, and recovery writes market data only. The
+(event, block, step) key still decides each entry exactly once, so duplicate jobs or retries cannot
+create a second intent.
+
+| `recovery.outcome` | Meaning |
+|---|---|
+| `NOT_NEEDED` | The first reading was valid. |
+| `RECOVERED` | The data became valid after waiting or refetching. |
+| `NOT_RECOVERABLE` | The cause is never retried. |
+| `CANDLE_RECOVERY_EXHAUSTED` | The same bad data came back, or the 45 s wait ended. |
+| `SIGNAL_EXPIRED_DURING_RECOVERY` | Another wait would pass the signal max age. |
+
+Counts (`waits`, `fetches`) are per worker process. Configuration: `DMI_CANDLE_RECOVERY=on|off` on the
+worker (default on; Bitunix and MEXC public klines, `BITUNIX_PUBLIC_BASE_URL` / `MEXC_PUBLIC_BASE_URL`).
+Lighter is not registered, so its entries rely on the feed's candle sync during the wait. Exits,
+stops, take profit, trailing and opposite-signal closes never wait.
 
 ## Calculation and verification
 

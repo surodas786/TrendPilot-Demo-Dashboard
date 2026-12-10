@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { sql } from 'drizzle-orm';
-import { assessLiveReconciliation, reconciliationIssueText, BitunixAccountSupervisor, refreshAdxContexts, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
+import { assessLiveReconciliation, reconciliationIssueText, BitunixAccountSupervisor, BitunixKlineSource, configureDmiRecoverySource, MexcPublicClient, MEXC_PUBLIC_DEFAULT_BASE_URL, refreshAdxContexts, codeRevision, makerExecutionFlag, createDb, emailDeliveryMode, heartbeat, lighterTestnetEnabled, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, syncAllLighterConnections, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
 import { assertLiveTransportAllowed } from '@trendpilot/domain';
 
 /**
@@ -79,7 +79,8 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
   const workerId = workerIdentity();
   const clock = signalClockFromEnv(env);
   const hooks = crashHooks(env, log);
-  log(`started as ${workerId} at revision ${workerRevision(env)}; database reachable; live order transport ${transport}; maker execution ${makerExecutionFlag(env) ? 'on' : 'off'}`);
+  const recovery = configureCandleRecovery(env);
+  log(`started as ${workerId} at revision ${workerRevision(env)}; database reachable; live order transport ${transport}; maker execution ${makerExecutionFlag(env) ? 'on' : 'off'}; ADX candle recovery ${recovery}`);
 
   let stopping = false;
   let busy: Promise<void> = Promise.resolve();
@@ -302,12 +303,37 @@ export function bitunixPrivateSyncMode(env: Record<string, string | undefined>):
   return v;
 }
 
+/**
+ * DMI_CANDLE_RECOVERY: "on" (default) or "off". On: the ADX/DI entry filter may refetch a signal
+ * candle's window from the contract's own exchange PUBLIC kline API (no credentials) while the
+ * dispatcher's bounded candle wait runs (see packages/db/src/market/dmiRecovery.ts). Off: the wait
+ * relies on the feed process's candle sync alone. Anything else is a configuration error.
+ */
+export function candleRecoveryMode(env: Record<string, string | undefined>): 'on' | 'off' {
+  const v = (env.DMI_CANDLE_RECOVERY || 'on').trim().toLowerCase();
+  if (v !== 'on' && v !== 'off') throw new Error(`DMI_CANDLE_RECOVERY must be "on" or "off" (got "${v}").`);
+  return v;
+}
+
+export function configureCandleRecovery(env: Record<string, string | undefined>): string {
+  const mode = candleRecoveryMode(env);
+  if (mode === 'off') {
+    configureDmiRecoverySource('BITUNIX', null);
+    configureDmiRecoverySource('MEXC', null);
+    return 'off';
+  }
+  configureDmiRecoverySource('BITUNIX', new BitunixKlineSource({ baseUrl: env.BITUNIX_PUBLIC_BASE_URL || undefined }));
+  configureDmiRecoverySource('MEXC', new MexcPublicClient({ baseUrl: env.MEXC_PUBLIC_BASE_URL || MEXC_PUBLIC_DEFAULT_BASE_URL, timeoutMs: Number(env.MARKET_FEED_TIMEOUT_MS ?? 5000) }));
+  return 'on (BITUNIX, MEXC public klines)';
+}
+
 /** Processes every runnable job once, then returns (used by `npm run worker -- --once`). */
 export async function runOnce(opts: { env?: Record<string, string | undefined>; log?: (m: string) => void } = {}): Promise<ProcessResult[]> {
   const env = opts.env ?? process.env;
   const log = opts.log ?? ((m: string) => console.log(`[worker] ${m}`));
   assertLiveTransportAllowed(env);
   const clock = signalClockFromEnv(env);
+  configureCandleRecovery(env);
   const handle = createDb(env.DATABASE_URL ?? requireEnv('DATABASE_URL'), 2);
   try {
     const hooks = crashHooks(env, log);

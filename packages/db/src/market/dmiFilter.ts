@@ -1,6 +1,10 @@
 import {
   computeDmiReading,
   DMI_CALC_VERSION,
+  DMI_CAUSE_TEXT,
+  dmiRecoveryOutcome,
+  EMA_CANDLE_RETRY_MS,
+  type DmiRecoveryRecord,
   DMI_REASON_TEXT,
   dmiReadable,
   dmiWindowBars,
@@ -15,6 +19,7 @@ import {
 import type { Executor } from '../client';
 import { loadClosedCandles } from '../paper/market';
 import { adxSourceFor } from './adx';
+import { dmiRecoveryKey, dmiRecoveryStateOf } from './dmiRecoveryState';
 
 /**
  * Trend strength and direction filter, FIXED / CONDITIONAL modes: candle loading, the shared market
@@ -73,10 +78,12 @@ export async function dmiReadingAt(
   if (hit) return { ok: true, reading: hit.reading, problem: null, source, candleSource: hit.candleSource, cached: true };
   const bars = dmiWindowBars(i.settings);
   const intervalMs = Number(i.interval) * 60_000;
-  const candles = (await loadClosedCandles(db, i.instrument.id, i.interval, i.signalBarOpen, bars)).filter((c) => !isForeignPublicSource(i.instrument.exchange, c.source ?? ''));
+  // One candle more than the window: the candle before it, for the open-is-previous-close check of
+  // the window's first candle. Rows are unique per (contract, timeframe, open time), newest first → sorted.
+  const candles = (await loadClosedCandles(db, i.instrument.id, i.interval, i.signalBarOpen, bars + 1)).filter((c) => !isForeignPublicSource(i.instrument.exchange, c.source ?? ''));
   const w = selectDmiWindow({ candles, signalBarOpen: i.signalBarOpen, intervalMs, bars, now: i.now });
   if (!w.ok) return { ok: false, reading: null, problem: w.problem, source, candleSource: candles.at(-1)?.source ?? null, cached: false };
-  const r = computeDmiReading(w.window, i.settings);
+  const r = computeDmiReading(w.window, i.settings, w.prior);
   const candleSource = w.window.at(-1)!.source ?? null;
   if (!r.ok) return { ok: false, reading: null, problem: r.problem, source, candleSource, cached: false };
   // FIXTURE readings are test data and are not shared across tests.
@@ -100,6 +107,8 @@ export async function dmiGateFor(
     signalBarOpen: Date;
     now: Date;
     context?: Record<string, unknown>;
+    /** The signal's close and max age: classify a final data failure (recovery exhausted vs signal expired). */
+    recovery?: { barCloseAt: Date | null; signalMaxAgeSeconds: number | null };
   }
 ): Promise<AdxGateResult> {
   const s = i.settings;
@@ -124,6 +133,25 @@ export async function dmiGateFor(
   } catch (e) {
     res = { ok: false, reading: null, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'NO_CANDLES', detail: { error: (e instanceof Error ? e.message : String(e)).slice(0, 200) } }, source: adxSourceFor(i.instrument.exchange) ?? 'UNRESOLVED', candleSource: null, cached: false };
   }
+  const rs = dmiRecoveryStateOf(dmiRecoveryKey({ instrumentId: i.instrument.id, interval: i.interval, signalBarOpen: i.signalBarOpen }));
+  const recovery: DmiRecoveryRecord = {
+    outcome: dmiRecoveryOutcome({
+      ok: res.ok,
+      cause: res.problem?.cause ?? null,
+      waits: rs?.waits ?? 0,
+      fetches: rs?.fetches ?? 0,
+      persistent: rs?.persistent ?? false,
+      barCloseAt: i.recovery?.barCloseAt ?? null,
+      now: i.now,
+      signalMaxAgeSeconds: i.recovery?.signalMaxAgeSeconds ?? null,
+      retryMs: EMA_CANDLE_RETRY_MS
+    }),
+    waits: rs?.waits ?? 0,
+    fetches: rs?.fetches ?? 0,
+    persistent: rs?.persistent ?? false,
+    lastFetchError: rs?.lastFetchError ?? null,
+    signalAgeSeconds: i.recovery?.barCloseAt ? Math.round((i.now.getTime() - i.recovery.barCloseAt.getTime()) / 1000) : null
+  };
   const base: Record<string, unknown> = {
     adxFilter: 'ON',
     mode: s.mode,
@@ -141,6 +169,7 @@ export async function dmiGateFor(
     adxCandleClose: new Date(i.signalBarOpen.getTime() + intervalMs).toISOString(),
     decisionAt: i.now.toISOString(),
     windowBars: dmiWindowBars(readingSettings),
+    recovery,
     ...(i.context ?? {})
   };
   if (!res.ok || !res.reading) {
@@ -154,10 +183,16 @@ export async function dmiGateFor(
         adxReason: p.reason,
         failedConditions: [p.reason],
         cause: p.cause,
-        dataProblem: { reason: p.reason, cause: p.cause, ...(p.detail ?? {}) },
+        // Final data outcome: CANDLE_RECOVERY_EXHAUSTED / SIGNAL_EXPIRED_DURING_RECOVERY / NOT_RECOVERABLE.
+        dataOutcome: recovery.outcome,
+        dataProblem: { reason: p.reason, cause: p.cause, causeText: DMI_CAUSE_TEXT[p.cause], ...(p.detail ?? {}) },
         filterPassed: false,
+        // No indicator value is reported when the calculation did not run on valid data.
+        adx: null,
+        plusDi: null,
+        minusDi: null,
         reasonText: DMI_REASON_TEXT[p.reason],
-        readable: dmiReadable({ side: i.side, settings: s, reading: null, evaluation: null, problem: p })
+        readable: dmiReadable({ side: i.side, settings: s, reading: null, evaluation: null, problem: p, recovery })
       }
     };
   }
@@ -189,6 +224,7 @@ export async function dmiGateFor(
     diResult: e.diResult,
     windowStart: r.windowStart,
     windowEnd: r.windowEnd,
+    openIsPreviousClose: r.openIsPreviousClose,
     cachedReading: res.cached,
     dataProblem: null,
     cause: null,

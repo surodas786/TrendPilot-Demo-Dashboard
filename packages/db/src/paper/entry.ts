@@ -241,7 +241,8 @@ export async function assessEntry(
           side,
           signalBarOpen: event.barOpenAt,
           now,
-          context: { signalEventId: event.id ?? null, signalSource, strategyVersionId: version.id, strategyVersion: version.version, orderBlockId: block.id }
+          context: { signalEventId: event.id ?? null, signalSource, strategyVersionId: version.id, strategyVersion: version.version, orderBlockId: block.id },
+          recovery: { barCloseAt: event.barCloseAt ?? null, signalMaxAgeSeconds: version.signalMaxAgeSeconds ?? null }
         });
   // Currency of the TradingView reference: that of the route's own (primary) contract, which the
   // source chart is configured for. Without the route's contract (preflight), the block's own.
