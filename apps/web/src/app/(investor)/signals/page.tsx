@@ -27,6 +27,7 @@ const REASON_LABEL: Record<string, string> = {
   ADX_NOT_RISING: 'ADX not rising',
   DI_DIRECTION_MISMATCH: 'DI direction mismatch',
   DI_EQUAL: '+DI equals −DI',
+  DI_DIFFERENCE_BELOW_MINIMUM: 'DI difference below minimum',
   INDICATOR_DATA_UNAVAILABLE: 'Indicator data unavailable',
   INDICATOR_DATA_INVALID: 'Indicator data invalid',
   FILTER_PASSED: 'filter passed',

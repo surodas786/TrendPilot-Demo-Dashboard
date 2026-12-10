@@ -1,6 +1,6 @@
 # Trend strength and direction filter (ADX / DI)
 
-Status: 9 Dec 2026. Migration `0044_m34_adx_di_modes` (on top of `0043_m33_adx_entry_filter`).
+Status: 9 Dec 2026. Migration `0044_m34_adx_di_modes` (on top of `0043_m33_adx_entry_filter`); 10 Dec 2026: `0045_m35_adx_min_di_difference` adds the minimum DI difference.
 No existing strategy changed behaviour; nothing was enabled for any investor; no live order was placed
 to test it.
 
@@ -20,7 +20,14 @@ approved" and from the fill.
 | `LEGACY_HYSTERESIS` | The 4 Dec 2026 stateful filter, unchanged (see "Legacy hysteresis" below). Only for versions that had ADX on before 0044. Not offered for new configurations. |
 
 DI agreement: Long needs +DI > −DI, Short needs −DI > +DI. Equal values fail when DI is required
-(`DI_EQUAL`). Rising: for rise count n, ADX[t] > ADX[t−1] > … > ADX[t−n]; an equal step fails. All
+(`DI_EQUAL`). With a minimum DI difference m (`minimumDiDifference`, DI points, migration 0045) the
+agreeing side must also lead by at least m: Long +DI − −DI ≥ m, Short −DI − +DI ≥ m. The difference
+is directional, never absolute, so a large gap in the wrong direction is still `DI_DIRECTION_MISMATCH`;
+an agreeing direction with too small a gap is `DI_DIFFERENCE_BELOW_MINIMUM`. The minimum applies
+exactly where DI is required by `diConfirmationScope` (OFF: ignored; CONDITIONAL_RANGE_ONLY: only in
+the conditional range; ALL_ENTRIES: every entry where DI is checked) and m = 0 is the plain direction
+check. Like every DI rule it gates new entries only (first entries and the opening leg of a reversal);
+closes, stops, take profits, trailing and protective exits never read it. Rising: for rise count n, ADX[t] > ADX[t−1] > … > ADX[t−n]; an equal step fails. All
 comparisons use full floating-point precision; the UI rounds to 2 decimals for display only (and
 shows more digits when 2 decimals would hide which side of a threshold a value is on).
 
@@ -35,6 +42,7 @@ shows more digits when 2 decimals would hide which side of a threshold a value i
 | `requireAdxRising` | true | boolean |
 | `adxRiseCount` | 2 | whole number 1–10 (n rises across n + 1 completed candles) |
 | `diConfirmationScope` | OFF; CONDITIONAL_RANGE_ONLY when conditional is explicitly selected | OFF / CONDITIONAL_RANGE_ONLY / ALL_ENTRIES |
+| `minimumDiDifference` ("Minimum DI difference") | 0 | DI points (not %), 0–100, ≤ 2 decimals; shown while DI confirmation is on. Column `adx_min_di_difference` (0045); existing rows read 0 |
 
 These are editable starting values, not optimized parameters or guaranteed improvements. The browser
 and the server validate with the same schema (`adxSettingsSchema`), and a database CHECK
@@ -49,7 +57,7 @@ API (`adxFilter` in strategy-version drafts and DTOs), example saved Conditional
 "adxFilter": { "mode": "CONDITIONAL", "enabled": true, "diLength": 14, "adxSmoothing": 14,
   "fixedAdxMinimum": 25, "conditionalAdxLower": 20, "conditionalAdxUpper": 25,
   "requireAdxRising": true, "adxRiseCount": 2, "diConfirmationScope": "CONDITIONAL_RANGE_ONLY",
-  "activationThreshold": 25, "blockingThreshold": 20, "confirmationBars": 2, "timeframeMode": "STRATEGY" }
+  "minimumDiDifference": 0, "activationThreshold": 25, "blockingThreshold": 20, "confirmationBars": 2, "timeframeMode": "STRATEGY" }
 ```
 
 The editor shows a rule preview generated from the current values, for example:
@@ -137,11 +145,13 @@ FIXTURE (test) readings are not.
 `orderBlockId`, `signalDirection`, `signalSource`, `analysisExchange`/`analysisSymbol`/`analysisSource`/
 `candleSource`, `timeframe`, signal candle open/close, `decisionAt`, `adx`, `adxHistory` (the values of
 the rising check), `plusDi`, `minusDi`, `range`, `risingRequired`/`risingPassed`, `diRequired`/
-`diPassed`/`diAgreement`, `filterReason`, `failedConditions` (every failed condition), `filterPassed`,
+`diPassed`/`diAgreement`, `diDifference` (directional: Long +DI − −DI, Short −DI − +DI; negative when DI
+disagrees), `minimumDiDifference`, `diResult` (`NOT_REQUIRED` / `PASSED` / `DIRECTION_MISMATCH` / `EQUAL` /
+`INSUFFICIENT_GAP`), `filterReason`, `failedConditions` (every failed condition), `filterPassed`,
 `dataProblem` (cause and detail), `windowStart`/`windowEnd`, `readable`. No account reference.
 
 Reason codes: `FILTER_DISABLED`, `FILTER_PASSED`, `ADX_BELOW_FIXED_MINIMUM`,
-`ADX_BELOW_CONDITIONAL_LOWER`, `ADX_NOT_RISING`, `DI_DIRECTION_MISMATCH`, `DI_EQUAL`,
+`ADX_BELOW_CONDITIONAL_LOWER`, `ADX_NOT_RISING`, `DI_DIRECTION_MISMATCH`, `DI_EQUAL`, `DI_DIFFERENCE_BELOW_MINIMUM`,
 `INDICATOR_DATA_UNAVAILABLE`, `INDICATOR_DATA_INVALID`.
 
 Example (skip; illustrative values, not from a real incident):
@@ -182,6 +192,9 @@ counts must not be read as profitability.
   FIXED or CONDITIONAL, publish a new version (a deliberate change).
 - DI confirmation is OFF on every existing row; conditional filtering is never enabled automatically;
   EMA 200 settings are untouched.
+- 0045 (10 Dec 2026) adds `adx_min_di_difference numeric(5,2) DEFAULT 0 NOT NULL` with CHECK 0–100. A
+  constant default rewrites no row, so every existing version (published or draft) reads 0 and keeps
+  its exact DI behaviour. Stored observation candidates without the key also read 0. Safe to re-run.
 
 ## Enabling Conditional mode for one strategy (Paper first)
 
@@ -220,7 +233,7 @@ chart, same timeframe, DI Length / ADX Smoothing).
 | Observation | `packages/db/src/market/adxObservation.ts`, `apps/web/src/app/v1/admin/strategy-versions/[id]/adx-observation/route.ts` |
 | Editor UI | `apps/web/src/components/admin/AdxFields.tsx`, `AdxObservationPanel.tsx`, `StrategiesAdmin.tsx` |
 | Investor display | `apps/web/src/app/(investor)/signals/page.tsx` |
-| Migration | `packages/db/migrations/0044_m34_adx_di_modes.sql` |
+| Migration | `packages/db/migrations/0044_m34_adx_di_modes.sql`, `0045_m35_adx_min_di_difference.sql` |
 | Tests | `packages/domain/test/dmiFilter.test.ts`, `apps/web/test/api/adxDiFilter.test.ts`, legacy `adx.test.ts` / `adxFilter.test.ts` |
 
 ## Limitations

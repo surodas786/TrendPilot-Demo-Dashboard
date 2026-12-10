@@ -1,4 +1,4 @@
-import { connectionFor, getDb, latestCommonExit, lighterLiveRefusalFor, listPublishedInstruments, listPublishedVersions, notificationsFor, orderBlocksFor } from '@trendpilot/db';
+import { adminExitResolver, connectionFor, getDb, lighterLiveRefusalFor, listPublishedInstruments, listPublishedVersions, notificationsFor, orderBlocksFor } from '@trendpilot/db';
 import { TradeSettingsClient } from '@/components/tradeSettings/TradeSettingsClient';
 import { partialExitProtectionMatrix, removalPreview } from '@/server/orderBlocks';
 import { requirePageRole } from '@/server/pageSession';
@@ -17,9 +17,18 @@ export default async function TradeSettingsPage() {
     connectionFor(db, user.id),
     connectionFor(db, user.id, 'BITUNIX'),
     connectionFor(db, user.id, 'LIGHTER'),
-    latestCommonExit(db),
+    adminExitResolver(db),
     notificationsFor(db, user.id).list(10)
   ]);
+  // Each pair resolves on its own exchange + canonical pair: its enabled override, else the global rule.
+  // Published pairs plus the pairs of the investor's own blocks (a pair may have been unpublished since).
+  const pairsShown = [...instruments.map((i) => ({ id: i.id, exchange: i.exchange, symbol: i.symbol })), ...blocks.map((b) => ({ id: b.instrumentId, exchange: b.exchange, symbol: b.symbol }))];
+  const adminExits = Object.fromEntries(
+    pairsShown.flatMap((i) => {
+      const r = adminExit.resolve({ exchange: i.exchange, symbol: i.symbol });
+      return r ? [[i.id, r]] : [];
+    })
+  );
   const matrix = partialExitProtectionMatrix();
   const protectionLimitations = Object.fromEntries(Object.entries(matrix).map(([x, m]) => [x, { PAPER: m.PAPER.limitation, LIVE: m.LIVE.limitation }]));
   // Lighter markets this investor may trade Live (the Lighter Live scope; none by default).
@@ -37,7 +46,7 @@ export default async function TradeSettingsPage() {
       bitunixConnectionStatus={bitunix && bitunix.status !== 'REVOKED' ? bitunix.status : null}
       lighterConnectionStatus={lighter && lighter.status !== 'REVOKED' ? lighter.status : null}
       lighterLiveIds={lighterLiveIds}
-      adminExit={adminExit ? { version: adminExit.version, plan: adminExit.plan, publishedAt: adminExit.publishedAt } : null}
+      adminExits={adminExits}
       protectionLimitations={protectionLimitations}
       notifications={notes.filter((n) => !n.readAt).map((n) => ({ id: n.id, title: n.title, body: n.body, createdAt: n.createdAt }))}
     />

@@ -64,7 +64,10 @@ export const ADX_LIMITS = {
   signalCandlePeriodMax: 20,
   /** Rising-ADX check: consecutive increases (n increases need n + 1 completed candles). */
   riseCountMin: 1,
-  riseCountMax: 10
+  riseCountMax: 10,
+  /** Minimum directional DI difference, in DI points (not a percentage). */
+  minimumDiDifferenceMin: 0,
+  minimumDiDifferenceMax: 100
 } as const;
 
 /** Testing defaults, not validated or optimized settings for any pair. ADX is off unless an administrator turns it on. */
@@ -79,6 +82,8 @@ export const ADX_DEFAULTS = {
   requireAdxRising: true,
   adxRiseCount: 2,
   diConfirmationScope: 'OFF',
+  /** 0 = any agreeing DI direction passes (the behaviour before this setting existed). */
+  minimumDiDifference: 0,
   activationThreshold: 25,
   blockingThreshold: 20,
   confirmationBars: 2,
@@ -101,6 +106,12 @@ export interface AdxSettings {
   requireAdxRising: boolean;
   adxRiseCount: number;
   diConfirmationScope: DiConfirmationScope;
+  /**
+   * Minimum directional DI difference in DI points, applied wherever DI confirmation is required
+   * (per diConfirmationScope): Long needs +DI > −DI and (+DI − −DI) ≥ this; Short needs −DI > +DI and
+   * (−DI − +DI) ≥ this. Ignored when the scope is OFF. 0 keeps the plain direction check.
+   */
+  minimumDiDifference: number;
   /** LEGACY_HYSTERESIS only. */
   activationThreshold: number;
   blockingThreshold: number;
@@ -151,6 +162,13 @@ export const adxSettingsSchema = z
     requireAdxRising: z.boolean({ error: 'Require rising ADX must be true or false.' }).optional(),
     adxRiseCount: wholeIn('Rise count', ADX_LIMITS.riseCountMin, ADX_LIMITS.riseCountMax).optional(),
     diConfirmationScope: z.enum(DI_CONFIRMATION_SCOPES, { error: 'DI confirmation scope must be OFF, CONDITIONAL_RANGE_ONLY or ALL_ENTRIES.' }).optional(),
+    minimumDiDifference: z
+      .number({ error: 'Minimum DI difference must be a number.' })
+      .finite('Minimum DI difference must be a finite number.')
+      .min(ADX_LIMITS.minimumDiDifferenceMin, 'Minimum DI difference must be between 0 and 100 DI points.')
+      .max(ADX_LIMITS.minimumDiDifferenceMax, 'Minimum DI difference must be between 0 and 100 DI points.')
+      .refine((v) => decimals(v) <= 2, 'Minimum DI difference: at most 2 decimal places.')
+      .optional(),
     activationThreshold: threshold('Activation threshold').optional(),
     blockingThreshold: threshold('Blocking threshold').optional(),
     confirmationBars: wholeIn('Confirmation bars', ADX_LIMITS.confirmationMin, ADX_LIMITS.confirmationMax).optional(),
@@ -201,6 +219,7 @@ export const adxSettingsSchema = z
       requireAdxRising: v.requireAdxRising ?? ADX_DEFAULTS.requireAdxRising,
       adxRiseCount: v.adxRiseCount ?? ADX_DEFAULTS.adxRiseCount,
       diConfirmationScope: v.diConfirmationScope ?? (mode === 'CONDITIONAL' ? CONDITIONAL_DEFAULT_DI_SCOPE : 'OFF'),
+      minimumDiDifference: v.minimumDiDifference ?? ADX_DEFAULTS.minimumDiDifference,
       activationThreshold: v.activationThreshold ?? ADX_DEFAULTS.activationThreshold,
       blockingThreshold: v.blockingThreshold ?? ADX_DEFAULTS.blockingThreshold,
       confirmationBars: v.confirmationBars ?? ADX_DEFAULTS.confirmationBars,
@@ -225,14 +244,15 @@ const n2 = (v: number) => String(v);
 const timesWord = (n: number) => (n === 1 ? 'one ADX rise' : n === 2 ? 'two consecutive ADX rises' : `${n} consecutive ADX rises`);
 
 /** Short text, e.g. "ADX off", "ADX(14,14) ≥25", "ADX(14,14) <20 skip · 20–25 rising×2 + DI · ≥25 pass". */
-export function adxSummary(s: Partial<Pick<AdxSettings, 'mode' | 'enabled' | 'diLength' | 'adxSmoothing' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'requireAdxRising' | 'adxRiseCount' | 'diConfirmationScope' | 'activationThreshold' | 'blockingThreshold' | 'confirmationBars'>> | null | undefined): string {
+export function adxSummary(s: Partial<Pick<AdxSettings, 'mode' | 'enabled' | 'diLength' | 'adxSmoothing' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'requireAdxRising' | 'adxRiseCount' | 'diConfirmationScope' | 'minimumDiDifference' | 'activationThreshold' | 'blockingThreshold' | 'confirmationBars'>> | null | undefined): string {
   const mode = s?.mode ?? (s?.enabled ? 'LEGACY_HYSTERESIS' : 'OFF');
   if (!s || mode === 'OFF') return 'ADX off';
   const p = `ADX(${s.diLength},${s.adxSmoothing})`;
   if (mode === 'LEGACY_HYSTERESIS') return `${p} ≥${s.activationThreshold} on ${s.confirmationBars} bar${s.confirmationBars === 1 ? '' : 's'}, <${s.blockingThreshold} blocks (legacy)`;
-  if (mode === 'FIXED') return `${p} ≥${s.fixedAdxMinimum}${s.diConfirmationScope === 'ALL_ENTRIES' ? ' + DI on all entries' : ''}`;
-  const mid = [s.requireAdxRising ? `rising×${s.adxRiseCount}` : null, s.diConfirmationScope !== 'OFF' ? 'DI' : null].filter(Boolean).join(' + ') || 'pass';
-  return `${p} <${s.conditionalAdxLower} skip · ${s.conditionalAdxLower}–${s.conditionalAdxUpper} ${mid} · ≥${s.conditionalAdxUpper} pass${s.diConfirmationScope === 'ALL_ENTRIES' ? ' + DI' : ''}`;
+  const gap = s.minimumDiDifference ? ` gap≥${s.minimumDiDifference}` : '';
+  if (mode === 'FIXED') return `${p} ≥${s.fixedAdxMinimum}${s.diConfirmationScope === 'ALL_ENTRIES' ? ` + DI${gap} on all entries` : ''}`;
+  const mid = [s.requireAdxRising ? `rising×${s.adxRiseCount}` : null, s.diConfirmationScope !== 'OFF' ? `DI${gap}` : null].filter(Boolean).join(' + ') || 'pass';
+  return `${p} <${s.conditionalAdxLower} skip · ${s.conditionalAdxLower}–${s.conditionalAdxUpper} ${mid} · ≥${s.conditionalAdxUpper} pass${s.diConfirmationScope === 'ALL_ENTRIES' ? ` + DI${gap}` : ''}`;
 }
 
 /** Plain-language rule preview generated from the settings (strategy editor, version list, docs). */
@@ -246,18 +266,21 @@ export function adxRulePreview(s: AdxSettings): string[] {
       tail
     ];
   }
+  const gapText = s.minimumDiDifference > 0 ? ` with a difference of at least ${n2(s.minimumDiDifference)} DI points` : '';
+  const g = s.minimumDiDifference > 0 ? n2(s.minimumDiDifference) : null;
+  const diRule = g ? `Long: +DI > −DI and +DI − −DI ≥ ${g}; Short: −DI > +DI and −DI − +DI ≥ ${g}` : 'Long: +DI > −DI; Short: −DI > +DI';
   if (s.mode === 'FIXED') {
     return [
       `Below ADX ${n2(s.fixedAdxMinimum)}: skip entry.`,
-      `At ADX ${n2(s.fixedAdxMinimum)} or above: pass the strength check${s.diConfirmationScope === 'ALL_ENTRIES' ? ' and require DI agreement (Long: +DI > −DI; Short: −DI > +DI)' : ''}.`,
+      `At ADX ${n2(s.fixedAdxMinimum)} or above: pass the strength check${s.diConfirmationScope === 'ALL_ENTRIES' ? ` and require DI agreement (${diRule})` : ''}.`,
       tail
     ];
   }
-  const rangeReq = [s.requireAdxRising ? timesWord(s.adxRiseCount) : null, s.diConfirmationScope !== 'OFF' ? 'DI agreement' : null].filter(Boolean) as string[];
+  const rangeReq = [s.requireAdxRising ? timesWord(s.adxRiseCount) : null, s.diConfirmationScope !== 'OFF' ? `DI agreement${gapText}` : null].filter(Boolean) as string[];
   return [
     `Below ADX ${n2(s.conditionalAdxLower)}: skip entry.`,
     `From ADX ${n2(s.conditionalAdxLower)} to below ${n2(s.conditionalAdxUpper)}: ${rangeReq.length ? `require ${rangeReq.join(' and ')}` : 'pass the strength check (no extra condition)'}.`,
-    `At ADX ${n2(s.conditionalAdxUpper)} or above: pass the strength check${s.diConfirmationScope === 'ALL_ENTRIES' ? ' and require DI agreement' : ''}.`,
+    `At ADX ${n2(s.conditionalAdxUpper)} or above: pass the strength check${s.diConfirmationScope === 'ALL_ENTRIES' ? ` and require DI agreement${gapText}` : ''}.`,
     tail
   ];
 }

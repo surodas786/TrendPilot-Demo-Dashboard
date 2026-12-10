@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { BellIcon, PlusIcon, SlidersHorizontalIcon, Trash2Icon } from 'lucide-react';
 import { toast } from 'sonner';
-import { liveUnavailableReason, MODE_LABELS, SIGNAL_GENERATOR_LABELS, type BlockMode, type CommonExitDefinition, type OrderBlockDto } from '@trendpilot/domain';
+import { liveUnavailableReason, MODE_LABELS, SIGNAL_GENERATOR_LABELS, type AdminExitView, type BlockMode, type OrderBlockDto } from '@trendpilot/domain';
 import type { InstrumentDto, StrategyVersionDto } from '@trendpilot/db';
 import { api, request } from '@/lib/api';
 import { PageContainer } from '../layout/PageContainer';
@@ -31,8 +31,8 @@ interface Props {
   lighterLiveIds?: string[];
   /** Server-decided: which blocks can be removed now (and how), and why the others are kept. Rechecked when applied. */
   removal?: RemovalPreview;
-  /** Latest published admin Common Exit Definition (null = none). */
-  adminExit?: { version: number; plan: CommonExitDefinition; publishedAt: string } | null;
+  /** Per instrument ID: the admin exit definition a synced block of that pair follows (pair override, else global). */
+  adminExits?: Record<string, AdminExitView>;
   /** Per exchange and mode: why partial exits are not verified as protected (null = verified). */
   protectionLimitations?: Record<string, { PAPER: string | null; LIVE: string | null }>;
   /** Unread in-app notifications (e.g. admin exit rule changes). */
@@ -48,7 +48,7 @@ interface RemovalPreview {
 const actionText = (a: 'DELETE' | 'ARCHIVE') => (a === 'ARCHIVE' ? 'archived: its trade and signal history stays' : 'deleted: it has no trade or signal history');
 
 /** UI-03 Trade Settings for the signed-in investor only. All data arrives owner-scoped from the server. */
-export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, versions, liveConnectionStatus, bitunixConnectionStatus = null, lighterConnectionStatus = null, lighterLiveIds = [], removal = { removable: [], excluded: [] }, adminExit = null, protectionLimitations = {}, notifications = [] }: Props) {
+export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, versions, liveConnectionStatus, bitunixConnectionStatus = null, lighterConnectionStatus = null, lighterLiveIds = [], removal = { removable: [], excluded: [] }, adminExits = {}, protectionLimitations = {}, notifications = [] }: Props) {
   const router = useRouter();
   /** One block to remove (row action) or the bulk "Remove unused tokens" preview. */
   const [removing, setRemoving] = useState<OrderBlockDto | 'bulk' | null>(null);
@@ -277,7 +277,7 @@ export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, 
             bitunixConnectionStatus={bitunixConnectionStatus}
             lighterConnectionStatus={lighterConnectionStatus}
             lighterLiveIds={lighterLiveIds}
-            adminExit={adminExit}
+            adminExits={adminExits}
             protectionLimitations={protectionLimitations}
             timezone={timezone}
             onDone={(saved) => {

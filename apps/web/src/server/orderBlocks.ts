@@ -1,4 +1,4 @@
-import { connectionFor, executionSaveIssue, listMakerEntries, makerSupportForInstrument, takeProfitLegsFor, effectiveExitPlan, fixtureQuote, latestCommonExit, lighterLiveRefusalFor, getDb, getInstrument, latestQuote, getVersion, orderBlocksFor, partialCloseProtection, recordAudit, type BlockRemovalReason, type Executor, type InstrumentDto, type PartialCloseProtection, type PublicUser } from '@trendpilot/db';
+import { connectionFor, executionSaveIssue, listMakerEntries, makerSupportForInstrument, takeProfitLegsFor, effectiveExitPlan, fixtureQuote, resolveAdminExit, lighterLiveRefusalFor, getDb, getInstrument, latestQuote, getVersion, orderBlocksFor, partialCloseProtection, recordAudit, type BlockRemovalReason, type Executor, type InstrumentDto, type PartialCloseProtection, type PublicUser } from '@trendpilot/db';
 import {
   assertModeAllowed,
   catalogIssues,
@@ -20,6 +20,8 @@ import {
   previewOrder,
   quoteAgeState,
   settingsOf,
+  exitPlanSourceLabel,
+  type EffectiveExitPlanDto,
   type OrderPreview,
   type OrderBlockSettings,
   type BlockStatus,
@@ -61,10 +63,16 @@ async function catalogCheck(db: Executor, instrumentId: string, s: { strategyVer
   return issues;
 }
 
-/** "Sync Admin Setting" can only be turned on once a Common Exit Definition is published. */
-async function syncCheck(db: Executor, turningOn: boolean): Promise<Issue[]> {
+/** The admin definition a block of this instrument would follow (its pair override, else the global rule). */
+async function adminExitForInstrument(db: Executor, instrumentId: string) {
+  const inst = await getInstrument(db, instrumentId);
+  return inst ? resolveAdminExit(db, { exchange: inst.exchange, symbol: inst.symbol }) : null;
+}
+
+/** "Sync Admin Setting" can only be turned on once an admin definition exists for the block's pair (global or its own override). */
+async function syncCheck(db: Executor, turningOn: boolean, instrumentId: string): Promise<Issue[]> {
   if (!turningOn) return [];
-  return (await latestCommonExit(db)) ? [] : [{ path: 'syncAdminExit', message: 'No Common Exit Definition is published yet, so there is no admin setting to follow. Keep your own exit plan until an administrator publishes one.' }];
+  return (await adminExitForInstrument(db, instrumentId)) ? [] : [{ path: 'syncAdminExit', message: 'No Common Exit Definition is published yet, so there is no admin setting to follow. Keep your own exit plan until an administrator publishes one.' }];
 }
 
 /**
@@ -104,7 +112,7 @@ export async function createBlock(owner: PublicUser, raw: unknown, correlationId
   assertModeAllowed(input.mode);
 
   const db = getDb();
-  const issues = [...(await catalogCheck(db, input.instrumentId, input, input.mode as BlockMode)), ...(await syncCheck(db, input.syncAdminExit === true))];
+  const issues = [...(await catalogCheck(db, input.instrumentId, input, input.mode as BlockMode)), ...(await syncCheck(db, input.syncAdminExit === true, input.instrumentId))];
   if (issues.length) throw validationError(issues);
 
   return db.transaction(async (tx) => {
@@ -198,7 +206,7 @@ export async function updateBlock(owner: PublicUser, id: string, revision: numbe
   // CFG-05: the merged result must be a complete, valid configuration.
   const merged = parseWith(orderBlockSettingsSchema, { ...settingsOf(current), ...settingsPatch });
   if (!merged.ok) throw validationError(merged.issues);
-  const issues = [...(await catalogCheck(db, current.instrumentId, merged.value)), ...(await syncCheck(db, merged.value.syncAdminExit === true && !current.syncAdminExit))];
+  const issues = [...(await catalogCheck(db, current.instrumentId, merged.value)), ...(await syncCheck(db, merged.value.syncAdminExit === true && !current.syncAdminExit, current.instrumentId))];
   if (issues.length) throw validationError(issues);
 
   // A legacy trailing stop converts only when this save carries trailing settings, which the
@@ -360,10 +368,13 @@ async function previewWith(instrument: InstrumentDto, settings: OrderBlockSettin
 
 /** Preview unsaved settings (the editor). Validates exactly like create; persists nothing. */
 /** The exit plan a draft or block would use (the admin definition while synced, when published). */
-async function withEffectiveExit<T extends OrderBlockSettings>(db: Executor, s: T): Promise<T & { exitPlanSource: 'CUSTOM' | 'ADMIN'; exitPlanAdminVersion: number | null }> {
-  const e = effectiveExitPlan({ ...s, syncAdminExit: s.syncAdminExit === true }, s.syncAdminExit ? await latestCommonExit(db) : null);
-  return { ...s, takeProfitLong: e.takeProfitLong, takeProfitShort: e.takeProfitShort, trailingLong: e.trailingLong, trailingShort: e.trailingShort, exitPlanSource: e.source, exitPlanAdminVersion: e.adminVersion };
+async function withEffectiveExit<T extends OrderBlockSettings & { instrumentId: string }>(db: Executor, s: T): Promise<T & { effective: EffectiveExitPlanDto }> {
+  const e = effectiveExitPlan({ ...s, syncAdminExit: s.syncAdminExit === true }, s.syncAdminExit ? await adminExitForInstrument(db, s.instrumentId) : null);
+  return { ...s, takeProfitLong: e.takeProfitLong, takeProfitShort: e.takeProfitShort, trailingLong: e.trailingLong, trailingShort: e.trailingShort, effective: e };
 }
+
+/** What the preview reports about the exit plan's origin. */
+const exitPlanInfo = (e: EffectiveExitPlanDto) => ({ source: e.source, adminScope: e.adminScope, adminVersion: e.adminVersion, pairVersion: e.pairVersion, pair: e.pair, label: exitPlanSourceLabel(e) });
 
 export async function previewDraft(raw: unknown) {
   const parsed = parseWith(orderBlockCreateSchema, raw);
@@ -373,7 +384,7 @@ export async function previewDraft(raw: unknown) {
   if (issues.length) throw validationError(issues);
   const instrument = (await getInstrument(db, parsed.value.instrumentId))!;
   const s = await withEffectiveExit(db, parsed.value);
-  return { ...(await previewWith(instrument, s, parsed.value.mode as BlockMode)), exitPlan: { source: s.exitPlanSource, adminVersion: s.exitPlanAdminVersion }, partialExitProtection: partialCloseProtection(instrument.exchange, parsed.value.mode as BlockMode) };
+  return { ...(await previewWith(instrument, s, parsed.value.mode as BlockMode)), exitPlan: exitPlanInfo(s.effective), partialExitProtection: partialCloseProtection(instrument.exchange, parsed.value.mode as BlockMode) };
 }
 
 /** Preview a saved block. Owner-scoped: an unowned ID is 404. */
@@ -385,7 +396,7 @@ export async function previewSaved(owner: PublicUser, id: string) {
   const e = block.effectiveExit;
   return {
     ...(await previewWith(instrument, { ...block, takeProfitLong: e.takeProfitLong, takeProfitShort: e.takeProfitShort, trailingLong: e.trailingLong, trailingShort: e.trailingShort }, block.mode as BlockMode)),
-    exitPlan: { source: e.source, adminVersion: e.adminVersion },
+    exitPlan: exitPlanInfo(e),
     partialExitProtection: partialCloseProtection(instrument.exchange, block.mode as BlockMode)
   };
 }

@@ -2,7 +2,7 @@
  * READ-ONLY trend strength and direction filter trace (ADX / +DI / −DI on a signal candle).
  *
  *   npm run ops:adx-trace -- --exchange BITUNIX --symbol XAUUSDT --interval 5 --at 2026-12-09T06:00:00Z
- *   npm run ops:adx-trace -- --exchange BITUNIX --symbol XAUUSDT --interval 5 --at <bar open> --di 14 --smoothing 14 --rise 2 --lower 20 --upper 25
+ *   npm run ops:adx-trace -- --exchange BITUNIX --symbol XAUUSDT --interval 5 --at <bar open> --di 14 --smoothing 14 --rise 2 --lower 20 --upper 25 [--scope ALL_ENTRIES] [--min-di-gap 2.5]
  *   npm run ops:adx-trace -- --event <signal event uuid>
  *
  * --at is the signal candle's OPEN time in UTC (TradingView {{time}} / bar_open_utc). The reading uses
@@ -31,7 +31,7 @@ const num = (n: string, d: number) => (arg(n) === undefined ? d : Number(arg(n))
 const eventArg = arg('event');
 const at = arg('at') ? new Date(arg('at')!) : null;
 if (!eventArg && !(arg('exchange') && arg('symbol') && at && !Number.isNaN(at.getTime()))) {
-  console.error('usage: npm run ops:adx-trace -- --exchange BITUNIX --symbol XAUUSDT --interval 5 --at <signal candle open, UTC ISO> [--di 14 --smoothing 14 --rise 2 --lower 20 --upper 25 --fixed 25]\n       npm run ops:adx-trace -- --event <uuid>');
+  console.error('usage: npm run ops:adx-trace -- --exchange BITUNIX --symbol XAUUSDT --interval 5 --at <signal candle open, UTC ISO> [--di 14 --smoothing 14 --rise 2 --lower 20 --upper 25 --fixed 25 --scope ALL_ENTRIES --min-di-gap 2.5]\n       npm run ops:adx-trace -- --event <uuid>');
   process.exit(2);
 }
 const show = (title: string, v: unknown) => console.log(`\n## ${title}\n${JSON.stringify(v, null, 2)}`);
@@ -64,7 +64,7 @@ try {
             const ms = { ...s, mode, diConfirmationScope: mode === 'FIXED' && s.diConfirmationScope === 'CONDITIONAL_RANGE_ONLY' ? ('OFF' as const) : s.diConfirmationScope };
             for (const side of ['LONG', 'SHORT'] as const) {
               const e = evaluateDmiRules(ms, side, r);
-              out[`${mode} ${side}`] = { pass: e.pass, failed: e.failed, text: dmiReadable({ side, settings: ms, reading: r, evaluation: e }) };
+              out[`${mode} ${side}`] = { pass: e.pass, failed: e.failed, diResult: e.diResult, diDifference: e.diDifference, minimumDiDifference: e.minimumDiDifference, text: dmiReadable({ side, settings: ms, reading: r, evaluation: e }) };
             }
           }
           show(`${label}: ${inst.exchange} ${inst.exchangeSymbol} ${interval}m candle ${open.toISOString()}–${close.toISOString()}`, out);
@@ -106,7 +106,7 @@ try {
         .from(instruments)
         .where(and(eq(instruments.exchange, arg('exchange')!.toUpperCase() as never), eq(instruments.exchangeSymbol, arg('symbol')!.toUpperCase())));
       if (!inst) return console.log(`No ${arg('exchange')} contract ${arg('symbol')}.`);
-      const raw = { mode: 'CONDITIONAL', diLength: num('di', 14), adxSmoothing: num('smoothing', 14), adxRiseCount: num('rise', 2), conditionalAdxLower: num('lower', 20), conditionalAdxUpper: num('upper', 25), fixedAdxMinimum: num('fixed', 25), diConfirmationScope: (arg('scope') ?? 'CONDITIONAL_RANGE_ONLY').toUpperCase() };
+      const raw = { mode: 'CONDITIONAL', diLength: num('di', 14), adxSmoothing: num('smoothing', 14), adxRiseCount: num('rise', 2), conditionalAdxLower: num('lower', 20), conditionalAdxUpper: num('upper', 25), fixedAdxMinimum: num('fixed', 25), diConfirmationScope: (arg('scope') ?? 'CONDITIONAL_RANGE_ONLY').toUpperCase(), minimumDiDifference: num('min-di-gap', 0) };
       await trace(inst, arg('interval') ?? '5', at!, [{ label: 'Reading', raw }]);
     },
     { accessMode: 'read only' }

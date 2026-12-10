@@ -21,7 +21,8 @@ import {
   WEEKDAYS,
   sidesOf,
   type BlockMode,
-  type CommonExitDefinition,
+  exitPlanSourceLabel,
+  type AdminExitView,
   type Direction,
   type MarginMode,
   type OrderBlockDto,
@@ -99,14 +100,17 @@ interface Props {
   onEditBlock?: (id: string) => void;
   /** Start a new block in `mode` from this block's saved settings. */
   onCopyToMode?: (block: OrderBlockDto, mode: BlockMode) => void;
-  /** The latest published admin Common Exit Definition (null = none published). */
-  adminExit?: { version: number; plan: CommonExitDefinition; publishedAt: string } | null;
+  /**
+   * Per instrument ID: the admin definition a synced block of that pair follows (its enabled pair
+   * override, else the global rule). Missing = none published for that pair.
+   */
+  adminExits?: Record<string, AdminExitView>;
   /** Per exchange and mode: why partial exits are not verified as protected (null = verified). */
   protectionLimitations?: Record<string, { PAPER: string | null; LIVE: string | null }>;
 }
 
 /** Adapted from the MagicPatterns TokenBlockEditor; persists through /v1/me/order-blocks. */
-export function OrderBlockEditor({ existing, instruments, versions, takenByMode, liveConnectionStatus, bitunixConnectionStatus = null, lighterConnectionStatus = null, lighterLiveIds = [], copyFrom, timezone, onDone, onEditBlock, onCopyToMode, adminExit = null, protectionLimitations = {} }: Props) {
+export function OrderBlockEditor({ existing, instruments, versions, takenByMode, liveConnectionStatus, bitunixConnectionStatus = null, lighterConnectionStatus = null, lighterLiveIds = [], copyFrom, timezone, onDone, onEditBlock, onCopyToMode, adminExits = {}, protectionLimitations = {} }: Props) {
   /** The same rule as the server: Live needs a verified connection to the pair's exchange. */
   // Live entries can be CONFIGURED with any verified exchange connection (a Lighter one included);
   // activation is decided server-side.
@@ -152,6 +156,8 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
   const [confirmRestore, setConfirmRestore] = useState(false);
 
   const instrument = instruments.find((i) => i.id === draft.instrumentId);
+  // The admin definition of THIS block's exchange and pair (never another pair's override).
+  const adminExit: AdminExitView | null = adminExits[draft.instrumentId] ?? null;
   // Once a pair is chosen, Live follows THAT exchange's connection.
   // Lighter is Live-ready only inside the server-decided Lighter Live scope (none by default).
   const lighterLive = !!instrument && instrument.exchange === 'LIGHTER' && lighterLiveIds.includes(instrument.id);
@@ -679,7 +685,8 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
             )}
             {draft.syncAdminExit && adminExit && (
               <p className="text-xs text-muted" data-testid="sync-admin-version">
-                Using admin rule version {adminExit.version}, published {new Date(adminExit.publishedAt).toLocaleString()}. The fields below are inherited and read-only. Open positions keep the version they were opened with unless the administrator applies a change to them.
+                Using the {exitPlanSourceLabel({ source: 'ADMIN', adminScope: adminExit.scope, adminVersion: adminExit.version, pairVersion: adminExit.pairVersion, pair: adminExit.pair })}, published{' '}
+                {new Date(adminExit.publishedAt).toLocaleString()}. The fields below are inherited and read-only. Open positions keep the version they were opened with unless the administrator applies a change to them.
               </p>
             )}
           </div>

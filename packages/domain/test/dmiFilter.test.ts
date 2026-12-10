@@ -341,3 +341,101 @@ describe('DMI against the TA-Lib reference fixture', () => {
     expect(max).toBeGreaterThan(0.05);
   });
 });
+
+/* ───────────────────────── minimum DI difference ───────────────────────── */
+
+describe('minimum DI difference (DI points, directional, applied per DI scope)', () => {
+  const inRange = [21, 22, 23]; // conditional range, rising
+  const above = [30, 31, 32]; // at/above upper
+  const ev = (s: AdxSettings, side: 'LONG' | 'SHORT', plus: number, minus: number, adx = inRange) => evaluateDmiRules(s, side, rd(adx, plus, minus));
+
+  it('defaults to 0, accepts decimals 0–100 with at most 2 decimals, rejects invalid input', () => {
+    expect(ADX_DEFAULTS.minimumDiDifference).toBe(0);
+    expect(base.minimumDiDifference).toBe(0);
+    expect(fixed().minimumDiDifference).toBe(0);
+    // A configuration saved before the setting existed (no key) reads as 0.
+    expect(adxSettingsSchema.parse({ mode: 'CONDITIONAL', diLength: 14, adxSmoothing: 14, diConfirmationScope: 'ALL_ENTRIES' }).minimumDiDifference).toBe(0);
+    const ok = (v: unknown) => adxSettingsSchema.safeParse({ mode: 'CONDITIONAL', diLength: 14, adxSmoothing: 14, minimumDiDifference: v }).success;
+    for (const v of [0, 0.5, 2.75, 5, 99.99, 100]) expect(ok(v), String(v)).toBe(true);
+    for (const v of [-0.01, -1, 100.01, 1000, 1.234, Number.NaN, Number.POSITIVE_INFINITY, '5', null, true]) expect(ok(v), String(v)).toBe(false);
+    const r = adxSettingsSchema.safeParse({ mode: 'FIXED', diLength: 14, adxSmoothing: 14, minimumDiDifference: 101 });
+    expect(!r.success && r.error.issues[0]!.path).toEqual(['minimumDiDifference']);
+    expect(observationCandidateSchema.parse({ mode: 'FIXED', diLength: 14, adxSmoothing: 14, diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 3.5 }).minimumDiDifference).toBe(3.5);
+  });
+
+  it('Long: +DI > −DI and +DI − −DI ≥ minimum (exact threshold passes, just below fails)', () => {
+    const s = cond({ minimumDiDifference: 5 });
+    expect(ev(s, 'LONG', 30, 24)).toMatchObject({ pass: true, diResult: 'PASSED', diDifference: 6, minimumDiDifference: 5 });
+    expect(ev(s, 'LONG', 30, 25)).toMatchObject({ pass: true, diResult: 'PASSED', diDifference: 5 }); // exactly the minimum
+    expect(ev(s, 'LONG', 30, 25.01)).toMatchObject({ pass: false, reason: 'DI_DIFFERENCE_BELOW_MINIMUM', diResult: 'INSUFFICIENT_GAP', failed: ['DI_DIFFERENCE_BELOW_MINIMUM'] });
+  });
+
+  it('Short: −DI > +DI and −DI − +DI ≥ minimum', () => {
+    const s = cond({ minimumDiDifference: 5 });
+    expect(ev(s, 'SHORT', 20, 26)).toMatchObject({ pass: true, diResult: 'PASSED', diDifference: 6 });
+    expect(ev(s, 'SHORT', 20, 25)).toMatchObject({ pass: true, diDifference: 5 });
+    expect(ev(s, 'SHORT', 20, 24.99)).toMatchObject({ pass: false, reason: 'DI_DIFFERENCE_BELOW_MINIMUM', diResult: 'INSUFFICIENT_GAP' });
+  });
+
+  it('a large gap in the wrong direction is a direction mismatch, never accepted (no absolute difference)', () => {
+    const s = cond({ minimumDiDifference: 5 });
+    const long = ev(s, 'LONG', 10, 40);
+    expect(long).toMatchObject({ pass: false, reason: 'DI_DIRECTION_MISMATCH', diResult: 'DIRECTION_MISMATCH', diDifference: -30, failed: ['DI_DIRECTION_MISMATCH'] });
+    expect(ev(s, 'SHORT', 40, 10)).toMatchObject({ pass: false, reason: 'DI_DIRECTION_MISMATCH', diDifference: -30 });
+  });
+
+  it('equal DI fails as DI_EQUAL whatever the minimum (0 included): direction is strict', () => {
+    expect(ev(cond({ minimumDiDifference: 0 }), 'LONG', 25, 25)).toMatchObject({ pass: false, reason: 'DI_EQUAL', diResult: 'EQUAL', diDifference: 0 });
+    expect(ev(cond({ minimumDiDifference: 3 }), 'SHORT', 25, 25)).toMatchObject({ pass: false, reason: 'DI_EQUAL', diResult: 'EQUAL' });
+  });
+
+  it('minimum 0 keeps the plain direction check (existing behaviour)', () => {
+    const s = cond({ minimumDiDifference: 0 });
+    expect(ev(s, 'LONG', 25.000001, 25)).toMatchObject({ pass: true, diResult: 'PASSED' });
+    expect(ev(cond(), 'LONG', 25.000001, 25).pass).toBe(true); // settings object without the field behaves the same
+  });
+
+  it('decimal minimums and decimal DI values compare at full precision', () => {
+    const s = cond({ minimumDiDifference: 2.5 });
+    expect(ev(s, 'LONG', 27.75, 25.25)).toMatchObject({ pass: true, diDifference: 2.5 }); // exact in binary
+    expect(ev(s, 'LONG', 27.749, 25.25)).toMatchObject({ pass: false, reason: 'DI_DIFFERENCE_BELOW_MINIMUM' });
+    expect(ev(cond({ minimumDiDifference: 0.01 }), 'SHORT', 10, 10.02).pass).toBe(true);
+  });
+
+  it('scope OFF ignores the minimum; CONDITIONAL_RANGE_ONLY applies it only inside the range; ALL_ENTRIES everywhere DI is required', () => {
+    const tiny = { plus: 25.5, minus: 25 }; // agrees with Long by 0.5
+    expect(ev(cond({ diConfirmationScope: 'OFF', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus)).toMatchObject({ pass: true, diRequired: false, diResult: 'NOT_REQUIRED' });
+    expect(ev(cond({ diConfirmationScope: 'CONDITIONAL_RANGE_ONLY', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus).reason).toBe('DI_DIFFERENCE_BELOW_MINIMUM');
+    expect(ev(cond({ diConfirmationScope: 'CONDITIONAL_RANGE_ONLY', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus, above)).toMatchObject({ pass: true, diResult: 'NOT_REQUIRED' });
+    expect(ev(cond({ diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus, above).reason).toBe('DI_DIFFERENCE_BELOW_MINIMUM');
+    // FIXED: only ALL_ENTRIES requires DI.
+    expect(ev(fixed({ diConfirmationScope: 'OFF', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus, above).pass).toBe(true);
+    expect(ev(fixed({ diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus, above).reason).toBe('DI_DIFFERENCE_BELOW_MINIMUM');
+    // Below the conditional lower bound the strength failure stands alone (DI not evaluated as a condition).
+    expect(ev(cond({ diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 10 }), 'LONG', tiny.plus, tiny.minus, [15, 16, 17]).failed).toEqual(['ADX_BELOW_CONDITIONAL_LOWER']);
+  });
+
+  it('records every failure in order (rising, then the DI gap)', () => {
+    expect(ev(cond({ minimumDiDifference: 5 }), 'LONG', 26, 25, [23, 22, 21]).failed).toEqual(['ADX_NOT_RISING', 'DI_DIFFERENCE_BELOW_MINIMUM']);
+  });
+
+  it('readable text distinguishes an insufficient gap from a direction mismatch; summary and preview mention the minimum', () => {
+    const s = cond({ minimumDiDifference: 5 });
+    const gap = rd(inRange, 27, 25);
+    expect(dmiReadable({ side: 'LONG', settings: s, reading: gap, evaluation: evaluateDmiRules(s, 'LONG', gap) })).toBe(
+      'Long entry skipped: ADX 23.00 is in the conditional range. ADX rose on two consecutive candles. +DI 27.00 > -DI 25.00 agrees with Long, but the DI difference 2.00 is below the minimum 5.'
+    );
+    const mis = rd(inRange, 20, 25);
+    expect(dmiReadable({ side: 'LONG', settings: s, reading: mis, evaluation: evaluateDmiRules(s, 'LONG', mis) })).toContain('(does not confirm Long)');
+    const pass = rd(inRange, 31, 25);
+    expect(dmiReadable({ side: 'LONG', settings: s, reading: pass, evaluation: evaluateDmiRules(s, 'LONG', pass) })).toContain('+DI 31.00 > -DI 25.00 (difference 6.00, minimum 5)');
+    // A difference that would round onto the threshold shows more decimals.
+    const near = rd(inRange, 29.999, 25);
+    expect(dmiReadable({ side: 'LONG', settings: s, reading: near, evaluation: evaluateDmiRules(s, 'LONG', near) })).toContain('DI difference 4.999000 is below the minimum 5');
+    expect(adxSummary(s)).toContain('DI gap≥5');
+    expect(adxSummary(cond())).not.toContain('gap');
+    expect(adxRulePreview(s)[1]).toContain('DI agreement with a difference of at least 5 DI points');
+    expect(adxRulePreview(fixed({ diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 2.5 }))[1]).toContain('+DI − −DI ≥ 2.5; Short: −DI > +DI and −DI − +DI ≥ 2.5');
+    expect(adxRulePreview(fixed({ diConfirmationScope: 'ALL_ENTRIES' }))[1]).toContain('(Long: +DI > −DI; Short: −DI > +DI)');
+  });
+});

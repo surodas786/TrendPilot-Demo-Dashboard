@@ -12,7 +12,7 @@ import {
   type Weekday
 } from '@trendpilot/domain';
 import type { Executor } from '../client';
-import { effectiveExitPlan, latestCommonExit, type CommonExitRevisionDto } from './commonExit';
+import { adminExitResolver, effectiveExitPlan, resolveAdminExit, type ResolvedAdminExit } from './commonExit';
 import { instruments, jobs, orderBlocks, orderIntents, paperAccounts, positions, signalDecisions } from '../schema';
 
 /** Order intent states that are not finished yet (same set the entry and exit paths use). */
@@ -23,7 +23,8 @@ export const isUuid = (v: string) => UUID_RE.test(v);
 
 type Row = typeof orderBlocks.$inferSelect;
 
-function toDto(r: Row, inst: { symbol: string; exchange: string }, admin: CommonExitRevisionDto | null): OrderBlockDto {
+/** `admin`: the admin definition resolved for this block's own exchange and pair (null when not synced). */
+function toDto(r: Row, inst: { symbol: string; exchange: string }, admin: ResolvedAdminExit | null): OrderBlockDto {
   return {
     id: r.id,
     instrumentId: r.instrumentId,
@@ -104,7 +105,7 @@ export function orderBlocksFor(db: Executor, ownerId: string) {
   async function get(id: string): Promise<OrderBlockDto | undefined> {
     if (!isUuid(id)) return undefined;
     const [row] = await select().where(owned(id)).limit(1);
-    return row && toDto(row.b, row, row.b.syncAdminExit ? await latestCommonExit(db) : null);
+    return row && toDto(row.b, row, row.b.syncAdminExit ? await resolveAdminExit(db, { exchange: row.exchange, symbol: row.symbol }) : null);
   }
 
   /** Distinguishes a stale revision from "not yours / not there" after a guarded write missed. */
@@ -150,8 +151,8 @@ export function orderBlocksFor(db: Executor, ownerId: string) {
 
     async list(): Promise<OrderBlockDto[]> {
       const rows = await select().where(and(eq(orderBlocks.ownerId, ownerId), isNull(orderBlocks.archivedAt))).orderBy(asc(instruments.symbol), asc(orderBlocks.mode));
-      const admin = rows.some((r) => r.b.syncAdminExit) ? await latestCommonExit(db) : null;
-      return rows.map((r) => toDto(r.b, r, admin));
+      const admin = rows.some((r) => r.b.syncAdminExit) ? await adminExitResolver(db) : null;
+      return rows.map((r) => toDto(r.b, r, r.b.syncAdminExit && admin ? admin.resolve({ exchange: r.exchange, symbol: r.symbol }) : null));
     },
 
     async create(input: OrderBlockCreate, timezone: string): Promise<OrderBlockDto> {

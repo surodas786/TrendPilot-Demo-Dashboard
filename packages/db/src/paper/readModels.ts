@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { exitHaltText } from '../venue/closeRejection';
-import { Decimal, marketSourceLabel, trailingTakeProfitContracts, type MarketSource, type SignalGenerator, type TrailingKind } from '@trendpilot/domain';
+import { Decimal, exitPlanSourceLabel, marketSourceLabel, trailingTakeProfitContracts, type MarketSource, type SignalGenerator, type TrailingKind } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { availableOf } from './accounts';
 import { entryOutcomeFor, takeProfitLegsFor, type EntryOutcomeDto, type TakeProfitLegsDto } from '../live/makerReadModels';
@@ -124,7 +124,17 @@ export interface PositionDto {
   /** Live: automatic exits are paused for this position after the exchange rejected a close. */
   exitHalt: { at: string; reason: string; text: string } | null;
   /** The exit plan the position actually uses: its block's own, or an admin Common Exit Definition version (and when it was applied to this open position). */
-  exitPlan: { source: 'CUSTOM' | 'ADMIN'; adminVersion: number | null; appliedAt: string | null };
+  exitPlan: {
+    source: 'CUSTOM' | 'ADMIN';
+    /** ADMIN: GLOBAL (global Common Exit Definition) or PAIR (this position's exchange + pair override). Pre-0046 ADMIN rows read GLOBAL. */
+    adminScope: 'GLOBAL' | 'PAIR' | null;
+    adminVersion: number | null;
+    pairVersion: number | null;
+    pair: { exchange: string; symbol: string } | null;
+    appliedAt: string | null;
+    /** e.g. "admin Common Exit Definition for BITUNIX XAUUSDT (pair version 2)". */
+    label: string;
+  };
   /** Latest runtime exit report (e.g. a partial close the exchange limits refused, or an unconfirmed stop resize). */
   exitNotice: { text: string; at: string } | null;
 }
@@ -280,6 +290,14 @@ function positionAccounting(p: typeof positions.$inferSelect, exchange: string):
   return p.status === 'OPEN' && positionExposure(p, exchange) === 'FLAT_CONFIRMED' ? 'PENDING' : 'COMPLETE';
 }
 
+/** The recorded origin of a position's exit plan (never re-resolved: the position keeps what it was opened or explicitly updated with). */
+function exitPlanOfPosition(p: typeof positions.$inferSelect, pair: { exchange: string; symbol: string }): PositionDto['exitPlan'] {
+  const source = p.exitPlanSource as 'CUSTOM' | 'ADMIN';
+  const adminScope = source === 'ADMIN' ? (p.exitPlanAdminScope ?? 'GLOBAL') : null;
+  const e = { source, adminScope, adminVersion: adminScope === 'GLOBAL' ? p.exitPlanAdminVersion : null, pairVersion: adminScope === 'PAIR' ? p.exitPlanPairVersion : null, pair: adminScope === 'PAIR' ? pair : null };
+  return { ...e, appliedAt: p.exitPlanAppliedAt?.toISOString() ?? null, label: exitPlanSourceLabel(e) };
+}
+
 function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$inferSelect; symbol: string; inst: InstRef; ev: typeof signalEvents.$inferSelect | null; strat?: StratRef }): PositionDto {
   return {
     id: p.id,
@@ -366,7 +384,7 @@ function toPosition({ p, symbol, inst, ev, strat }: { p: typeof positions.$infer
                         : null
                   }
           },
-    exitPlan: { source: p.exitPlanSource as 'CUSTOM' | 'ADMIN', adminVersion: p.exitPlanAdminVersion, appliedAt: p.exitPlanAppliedAt?.toISOString() ?? null },
+    exitPlan: exitPlanOfPosition(p, { exchange: inst.exchange, symbol }),
     exitNotice: p.exitNotice && p.exitNoticeAt ? { text: p.exitNotice, at: p.exitNoticeAt.toISOString() } : null
   };
 }

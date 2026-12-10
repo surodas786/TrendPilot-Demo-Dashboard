@@ -106,7 +106,7 @@ describe('3/4. Partial Trailing Take Profit: 10 units closing 40 % leaves 6 prot
   it('the trade detail shows the cycle state and the exit plan in use', async () => {
     const d = (await call(trade.GET, { path: '/x', cookie: cookies.a, params: { id: pid } })).body;
     expect(d.trailing.partial).toMatchObject({ closePct: '40', cycles: 2, cycleExtreme: '66200', pendingContracts: null });
-    expect(d.exitPlan).toEqual({ source: 'CUSTOM', adminVersion: null, appliedAt: null });
+    expect(d.exitPlan).toEqual({ source: 'CUSTOM', adminScope: null, adminVersion: null, pairVersion: null, pair: null, appliedAt: null, label: "this order block's own exit plan" });
   });
 });
 
