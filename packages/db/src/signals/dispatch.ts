@@ -1,5 +1,5 @@
 import { and, eq, inArray, lte, ne, or, isNull, sql } from 'drizzle-orm';
-import { DECISION_REASON_TEXT, decideSignalExit, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { claimNextJob, completeJob, enqueueJob, failJob, FenceLostError, type JobRow } from '../jobs';
 import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, strategyPackages, strategyVersions, users } from '../schema';
@@ -12,7 +12,8 @@ import { signalCandlePending } from '../paper/market';
 import { MAKER_ENTRY_JOB, processMakerEntry, supersedeMakerEntries, type MakerEntryStep } from '../live/makerEntry';
 import { processTakeProfitLimits, TP_LIMIT_JOB, type TakeProfitSyncSummary } from '../live/takeProfitLimits';
 import { refreshAdxContexts } from '../market/adx';
-import { adxModeOfVersion } from '../repos/catalog';
+import { adxModeOfVersion, adxSettingsOfVersion } from '../repos/catalog';
+import { dmiDataPending, recoverDmiForEvent } from '../market/dmiRecovery';
 
 /**
  * Signal routing worker step (SIG-04/05, ARC-01). For one accepted event, every matching Paper
@@ -210,11 +211,15 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
         // the bounded wait allows, leave this entry for the next run instead of recording
         // EMA_UNAVAILABLE / ADX_DATA_UNAVAILABLE (an entry already decided in an earlier run is not
         // affected: it is returned as is). Exits above never wait.
+        // FIXED / CONDITIONAL ADX also waits while its window has a recoverable data problem (a gap,
+        // too little history or an invalid candle that a refetch may correct, see dmiRecovery.ts): the
+        // same bounded wait, never past the signal max age, and only for the original signal candle.
+        const adxMode = adxModeOfVersion(c.version);
         if (
-          (c.version.emaFilter === 'EMA200' || adxModeOfVersion(c.version) !== 'OFF') &&
+          (c.version.emaFilter === 'EMA200' || adxMode !== 'OFF') &&
           emaCandleWaitAllowed({ barCloseAt: event.barCloseAt, now, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds }) &&
-          (await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt)) &&
-          !(await entryDecided(tx, event.id, c.block.id))
+          !(await entryDecided(tx, event.id, c.block.id)) &&
+          ((await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt)) || ((adxMode === 'FIXED' || adxMode === 'CONDITIONAL') && (await adxWindowPending(tx, c.block.instrumentId, c.version, event.interval, event.barOpenAt, now))))
         ) {
           summary.entriesWaitingForCandle += 1;
           continue;
@@ -234,6 +239,30 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
   }
   await tx.update(signalEvents).set({ status: 'DISPATCHED', dispatchedAt: event.dispatchedAt ?? now }).where(eq(signalEvents.id, event.id));
   return summary;
+}
+
+async function adxWindowPending(tx: Executor, instrumentId: string, version: typeof strategyVersions.$inferSelect, interval: string, barOpen: Date, now: Date): Promise<boolean> {
+  const [inst] = await tx.select({ id: instruments.id, exchange: instruments.exchange, exchangeSymbol: instruments.exchangeSymbol }).from(instruments).where(eq(instruments.id, instrumentId));
+  if (!inst) return false;
+  const s = adxSettingsOfVersion(version);
+  return dmiDataPending(tx, { instrument: inst, interval, settings: { diLength: s.diLength, adxSmoothing: s.adxSmoothing, adxRiseCount: s.adxRiseCount }, signalBarOpen: barOpen, now });
+}
+
+function dataProblemOf(v: unknown): NonNullable<NonNullable<NonNullable<SignalOutcomeDto['entry']>['adx']>['dataProblem']> | null {
+  if (!v || typeof v !== 'object') return null;
+  const d = v as Record<string, unknown>;
+  const str = (x: unknown) => (typeof x === 'string' ? x : x === null || x === undefined ? undefined : String(x));
+  const cause = DMI_LEGACY_CAUSES[String(d.cause)] ?? String(d.cause ?? '');
+  // Old records (before 10 Dec 2026) named the failing candle candleOpen / missingCandleOpen.
+  const failing = str(d.failingCandleOpen) ?? str(d.candleOpen) ?? str(d.missingCandleOpen) ?? str(d.at) ?? null;
+  const hasValues = d.open !== undefined || d.high !== undefined;
+  return {
+    cause,
+    causeText: str(d.causeText) ?? null,
+    failingCandleOpen: failing,
+    rule: str(d.rule) ?? null,
+    values: hasValues ? { open: str(d.open), high: str(d.high), low: str(d.low), close: str(d.close), previousClose: (str(d.previousClose) ?? null) as string | null } : null
+  };
 }
 
 const entryDecided = async (tx: Executor, eventId: string, blockId: string) =>
@@ -294,6 +323,8 @@ export async function processNextJob(
     }
     const { eventId } = job.payload as { eventId: string };
     await refreshAdxForEvent(db, eventId, now);
+    // Bounded candle recovery for pending ADX entries (market data only; never throws).
+    await recoverDmiForEvent(db, eventId, now);
     const summary = await db.transaction(async (tx) => {
       const s = await dispatchSignalEvent(tx, eventId, now, opts.hooks);
       // Fenced: if the lease expired and another worker reclaimed the job, this rolls back.
@@ -418,6 +449,12 @@ export interface SignalOutcomeDto {
       diRequired?: boolean;
       diPassed?: boolean | null;
       settings?: Record<string, unknown> | null;
+      /** Pinned strategy version number the decision used. */
+      strategyVersion?: number | null;
+      /** Data failure (FIXED / CONDITIONAL): exact cause, failing candle and rule; null when the data was valid. */
+      dataProblem?: { cause: string; causeText: string | null; failingCandleOpen: string | null; rule: string | null; values: { open?: string; high?: string; low?: string; close?: string; previousClose?: string | null } | null } | null;
+      /** Bounded data recovery: outcome (NOT_NEEDED, RECOVERED, NOT_RECOVERABLE, CANDLE_RECOVERY_EXHAUSTED, SIGNAL_EXPIRED_DURING_RECOVERY), waits and refetches. */
+      recovery?: { outcome: string; waits: number; fetches: number; persistent: boolean } | null;
     } | null;
     /**
      * Prices behind this entry decision, kept apart: the TradingView reference (source chart), the
@@ -569,7 +606,10 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
             risingPassed: (ax.risingPassed as boolean | null | undefined) ?? null,
             diRequired: ax.diRequired === true,
             diPassed: (ax.diPassed as boolean | null | undefined) ?? null,
-            settings: (ax.settings as Record<string, unknown> | undefined) ?? null
+            settings: (ax.settings as Record<string, unknown> | undefined) ?? null,
+            strategyVersion: typeof ax.strategyVersion === 'number' ? ax.strategyVersion : null,
+            dataProblem: dataProblemOf(ax.dataProblem),
+            recovery: ax.recovery && typeof ax.recovery === 'object' ? (({ outcome, waits, fetches, persistent }) => ({ outcome: String(outcome), waits: Number(waits ?? 0), fetches: Number(fetches ?? 0), persistent: persistent === true }))(ax.recovery as Record<string, unknown>) : null
           }
         : ax && ax.adxFilter === 'ON'
         ? {

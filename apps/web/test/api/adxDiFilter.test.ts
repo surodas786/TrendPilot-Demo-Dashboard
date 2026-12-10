@@ -590,7 +590,7 @@ describe('the signal candle published after the alert: bounded wait, never the u
     await drain();
     const d = await decisionOf((await lastEvent()).id, blkA.id, 'ENTRY_V1');
     expect(d).toMatchObject({ status: 'SKIPPED', reason: 'INDICATOR_DATA_UNAVAILABLE' });
-    expect((d!.detail as any).adx).toMatchObject({ cause: 'SIGNAL_CANDLE_NOT_AVAILABLE', dataProblem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_NOT_AVAILABLE' } });
+    expect((d!.detail as any).adx).toMatchObject({ cause: 'SIGNAL_CANDLE_MISSING', dataProblem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_MISSING' } });
   });
 
   it('a stale alert is never evaluated as an entry, whatever its candle says (existing signal-age limits)', async () => {
@@ -629,7 +629,7 @@ describe('market indicator cache: market data only, keyed by source/contract/tim
     const nextOpen = new Date(sig.getTime() + M15);
     await direct.db.insert(schema.marketCandles).values({ instrumentId: BTC, interval: '15', openTime: nextOpen, open: '1', high: '2', low: '1', close: '2', closed: true, source: 'BITUNIX_PUBLIC' });
     const r3 = await dmiReadingAt(direct.db, { instrument: inst, interval: '15', settings: s, signalBarOpen: nextOpen, now: new Date(nextOpen.getTime() + M15 + 2000) });
-    expect(r3).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_NOT_AVAILABLE' } });
+    expect(r3).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_MISSING' } });
     // An unresolved source (unknown exchange) is never guessed.
     const r4 = await dmiReadingAt(direct.db, { instrument: { id: BTC, exchange: 'NOPE' }, interval: '15', settings: s, signalBarOpen: sig, now });
     expect(r4).toMatchObject({ ok: false, problem: { cause: 'SOURCE_UNRESOLVED' } });

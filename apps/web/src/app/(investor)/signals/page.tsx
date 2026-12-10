@@ -28,8 +28,8 @@ const REASON_LABEL: Record<string, string> = {
   DI_DIRECTION_MISMATCH: 'DI direction mismatch',
   DI_EQUAL: '+DI equals −DI',
   DI_DIFFERENCE_BELOW_MINIMUM: 'DI difference below minimum',
-  INDICATOR_DATA_UNAVAILABLE: 'Indicator data unavailable',
-  INDICATOR_DATA_INVALID: 'Indicator data invalid',
+  INDICATOR_DATA_UNAVAILABLE: 'Candle data unavailable',
+  INDICATOR_DATA_INVALID: 'Candle data invalid',
   FILTER_PASSED: 'filter passed',
   FILTER_DISABLED: 'filter off'
 };
@@ -85,9 +85,26 @@ function AdxLine({ adx, fmt }: { adx: EntryAdx; fmt: (iso: string) => string }) 
       <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-adx" data-adx-reason={adx.reason} data-adx-mode={adx.mode}>
         Trend filter ({adx.mode === 'FIXED' ? 'fixed' : 'conditional'}): <span className={passed ? 'font-semibold text-gain' : 'font-semibold text-warn'}>{passed ? 'filter passed' : (adx.failed ?? []).map(reasonLabel).join(', ') || reasonLabel(adx.reason)}</span>
         {adx.readable ? ` · ${adx.readable}` : ''}
-        {adx.plusDi !== null && adx.plusDi !== undefined && adx.minusDi !== null && adx.minusDi !== undefined ? ` · +DI ${adx.plusDi.toFixed(2)} / −DI ${adx.minusDi.toFixed(2)}` : ''}
+        {/* Indicator values only when they were calculated from valid data (never on a data failure). */}
+        {!adx.dataProblem && adx.adx !== null && adx.adx !== undefined ? ` · ADX ${Number(adx.adx).toFixed(2)}` : ''}
+        {!adx.dataProblem && adx.plusDi !== null && adx.plusDi !== undefined && adx.minusDi !== null && adx.minusDi !== undefined ? ` · +DI ${adx.plusDi.toFixed(2)} / −DI ${adx.minusDi.toFixed(2)}` : ''}
         {adx.candleOpen && adx.candleClose ? ` · signal candle ${fmt(adx.candleOpen)}–${fmt(adx.candleClose)}` : ''}
-        {adx.cause ? ` · ${adx.cause}` : ''} · {adx.analysis}
+        {adx.dataProblem ? (
+          <span data-testid="outcome-adx-data" data-data-cause={adx.dataProblem.cause} data-recovery={adx.recovery?.outcome ?? ''}>
+            {` · data: ${adx.dataProblem.cause}`}
+            {adx.dataProblem.rule ? ` (${adx.dataProblem.rule})` : ''}
+            {adx.dataProblem.failingCandleOpen ? ` at candle ${fmt(adx.dataProblem.failingCandleOpen)}` : ''}
+            {adx.dataProblem.values ? ` O ${adx.dataProblem.values.open} H ${adx.dataProblem.values.high} L ${adx.dataProblem.values.low} C ${adx.dataProblem.values.close}` : ''}
+          </span>
+        ) : adx.cause ? (
+          ` · ${adx.cause}`
+        ) : (
+          ''
+        )}
+        {adx.recovery && adx.recovery.outcome !== 'NOT_NEEDED' ? ` · recovery ${adx.recovery.outcome} (${adx.recovery.waits} wait${adx.recovery.waits === 1 ? '' : 's'}, ${adx.recovery.fetches} refetch${adx.recovery.fetches === 1 ? '' : 'es'})` : ''}
+        {' · '}
+        {adx.analysis}
+        {adx.strategyVersion ? ` · strategy v${adx.strategyVersion}` : ''}
         {adx.signalSource ? ` · signal ${adx.signalSource}` : ''}
         {passed ? ' · a passed filter is not an executed trade' : ''}
       </span>

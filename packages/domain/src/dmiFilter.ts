@@ -68,28 +68,123 @@ export const DMI_STABILITY_PERIODS = 10;
 export const dmiWindowBars = (s: Pick<AdxSettings, 'diLength' | 'adxSmoothing' | 'adxRiseCount'>) =>
   s.diLength + s.adxSmoothing + DMI_STABILITY_PERIODS * Math.max(s.diLength, s.adxSmoothing) + s.adxRiseCount;
 
+/**
+ * Data causes of INDICATOR_DATA_UNAVAILABLE / INDICATOR_DATA_INVALID (recorded as `cause`; the
+ * top-level reason stays one of the two so a data failure is never confused with an ADX threshold).
+ *
+ * UNAVAILABLE (waiting or a refetch can help): SOURCE_UNRESOLVED, NO_CANDLES, SIGNAL_CANDLE_MISSING,
+ * SIGNAL_CANDLE_UNFINISHED, CANDLE_HISTORY_GAP, INDICATOR_WARMUP_INSUFFICIENT.
+ * INVALID: CANDLE_TIMESTAMP_INVALID, CANDLE_OHLC_INVALID, CANDLE_SOURCE_CHANGED, INDICATOR_NON_FINITE,
+ * INDICATOR_ZERO_RANGE.
+ *
+ * Decisions recorded before 10 Dec 2026 used SIGNAL_CANDLE_NOT_AVAILABLE, GAP, INSUFFICIENT_HISTORY,
+ * MISALIGNED_TIMESTAMP, INVALID_CANDLE, NON_FINITE_INDICATOR, ZERO_RANGE and SOURCE_CHANGED (see
+ * DMI_LEGACY_CAUSES).
+ */
+export const DMI_UNAVAILABLE_CAUSES = ['SOURCE_UNRESOLVED', 'NO_CANDLES', 'SIGNAL_CANDLE_MISSING', 'SIGNAL_CANDLE_UNFINISHED', 'CANDLE_HISTORY_GAP', 'INDICATOR_WARMUP_INSUFFICIENT'] as const;
+export const DMI_INVALID_CAUSES = ['CANDLE_TIMESTAMP_INVALID', 'CANDLE_OHLC_INVALID', 'CANDLE_SOURCE_CHANGED', 'INDICATOR_NON_FINITE', 'INDICATOR_ZERO_RANGE'] as const;
+export type DmiUnavailableCause = (typeof DMI_UNAVAILABLE_CAUSES)[number];
+export type DmiInvalidCause = (typeof DMI_INVALID_CAUSES)[number];
+export type DmiDataCause = DmiUnavailableCause | DmiInvalidCause;
+
+/** Old cause names (decisions before 10 Dec 2026) → current names, for reading old records. */
+export const DMI_LEGACY_CAUSES: Record<string, DmiDataCause> = {
+  SIGNAL_CANDLE_NOT_AVAILABLE: 'SIGNAL_CANDLE_MISSING',
+  GAP: 'CANDLE_HISTORY_GAP',
+  INSUFFICIENT_HISTORY: 'INDICATOR_WARMUP_INSUFFICIENT',
+  MISALIGNED_TIMESTAMP: 'CANDLE_TIMESTAMP_INVALID',
+  INVALID_CANDLE: 'CANDLE_OHLC_INVALID',
+  NON_FINITE_INDICATOR: 'INDICATOR_NON_FINITE',
+  ZERO_RANGE: 'INDICATOR_ZERO_RANGE',
+  SOURCE_CHANGED: 'CANDLE_SOURCE_CHANGED'
+};
+
+export const DMI_CAUSE_TEXT: Record<DmiDataCause, string> = {
+  SOURCE_UNRESOLVED: 'No candle source is configured for this exchange.',
+  NO_CANDLES: 'No stored candles at or before the signal candle.',
+  SIGNAL_CANDLE_MISSING: 'The signal candle itself is not stored yet.',
+  SIGNAL_CANDLE_UNFINISHED: 'The signal candle had not closed at decision time.',
+  CANDLE_HISTORY_GAP: 'A candle inside the required history is missing.',
+  INDICATOR_WARMUP_INSUFFICIENT: 'Not enough consecutive completed candles for the ADX/DI warm-up.',
+  CANDLE_TIMESTAMP_INVALID: 'A candle timestamp is not a valid candle open time for this timeframe (alignment, units or a conflicting duplicate).',
+  CANDLE_OHLC_INVALID: 'A candle has impossible OHLC values.',
+  CANDLE_SOURCE_CHANGED: 'The required history mixes candles of different sources.',
+  INDICATOR_NON_FINITE: 'The ADX/DI calculation produced a non-finite value.',
+  INDICATOR_ZERO_RANGE: 'Every candle in the DI smoothing window had zero true range, so +DI and −DI are undefined (0/0).'
+};
+
+/** OHLC rules a candle can break (CANDLE_OHLC_INVALID `rule`). */
+export type CandleOhlcRule = 'NON_FINITE' | 'NON_POSITIVE' | 'HIGH_BELOW_LOW' | 'CLOSE_OUTSIDE_RANGE' | 'OPEN_OUTSIDE_RANGE';
+
 export type DmiDataProblem =
-  | { reason: 'INDICATOR_DATA_UNAVAILABLE'; cause: 'SOURCE_UNRESOLVED' | 'SIGNAL_CANDLE_NOT_AVAILABLE' | 'SIGNAL_CANDLE_UNFINISHED' | 'GAP' | 'INSUFFICIENT_HISTORY' | 'NO_CANDLES'; detail?: Record<string, unknown> }
-  | { reason: 'INDICATOR_DATA_INVALID'; cause: 'MISALIGNED_TIMESTAMP' | 'INVALID_CANDLE' | 'NON_FINITE_INDICATOR' | 'ZERO_RANGE' | 'SOURCE_CHANGED'; detail?: Record<string, unknown> };
+  | { reason: 'INDICATOR_DATA_UNAVAILABLE'; cause: DmiUnavailableCause; detail?: Record<string, unknown> }
+  | { reason: 'INDICATOR_DATA_INVALID'; cause: DmiInvalidCause; detail?: Record<string, unknown> };
+
+/**
+ * OHLC check of one completed candle. Values must be finite and positive, high ≥ low and the close
+ * inside [low, high]. The open must be inside [low, high] too, with ONE documented exception:
+ *
+ *   OPEN_IS_PREVIOUS_CLOSE — the open equals the previous consecutive candle's close exactly. Bitunix
+ *   Futures klines set every candle's open to the previous candle's close while high and low cover only
+ *   the trades inside the candle, so after a jump between candles the open lies outside [low, high]
+ *   (measured 10 Dec 2026 on the public API: 84 of 3,000 5m candles of XAGUSDT/XAUUSDT/BTCUSDT, every
+ *   one with open = previous close exactly). That candle is the exchange's own published data, not
+ *   corruption. Wilder ADX/DI never reads the open (only high, low, close and the previous close), so
+ *   the values are used unchanged: nothing is widened, clamped or invented.
+ *
+ * An open outside the range that is NOT the previous close, or with no verifiable previous candle, is
+ * still rejected.
+ */
+export function checkCandleOhlc(c: Pick<Candle, 'open' | 'high' | 'low' | 'close'>, previousClose: string | null): { ok: true; openIsPreviousClose: boolean } | { ok: false; rule: CandleOhlcRule } {
+  const o = Number(c.open), h = Number(c.high), l = Number(c.low), cl = Number(c.close);
+  if (![o, h, l, cl].every(Number.isFinite)) return { ok: false, rule: 'NON_FINITE' };
+  if (!(o > 0 && h > 0 && l > 0 && cl > 0)) return { ok: false, rule: 'NON_POSITIVE' };
+  if (h < l) return { ok: false, rule: 'HIGH_BELOW_LOW' };
+  if (cl > h || cl < l) return { ok: false, rule: 'CLOSE_OUTSIDE_RANGE' };
+  if (o > h || o < l) {
+    const pc = previousClose === null ? NaN : Number(previousClose);
+    return Number.isFinite(pc) && pc === o ? { ok: true, openIsPreviousClose: true } : { ok: false, rule: 'OPEN_OUTSIDE_RANGE' };
+  }
+  return { ok: true, openIsPreviousClose: false };
+}
+
+/** Before 2000-01-01 in ms: a timestamp in seconds (or garbage) read as milliseconds. */
+const MIN_PLAUSIBLE_OPEN_MS = 946_684_800_000;
 
 /**
  * Selects the exact window for a decision: consecutive, aligned, closed candles of one source ending
- * at the signal bar. Candles must be oldest first and may contain more history than needed.
- * `now` guards against an "unfinished" candle flagged closed early (close time after now).
+ * at the signal bar. Candles may arrive in any order and may contain more history than needed;
+ * identical duplicates collapse, conflicting duplicates (same open time, different values) are
+ * rejected. Candles opening after the signal bar (later or forming candles) are ignored. `now` guards
+ * against an "unfinished" candle flagged closed early (close time after now). `prior` is the
+ * consecutive closed candle before the window (same source), when present, for the open-is-previous-
+ * close check of the window's first candle.
  */
-export function selectDmiWindow(i: { candles: Candle[]; signalBarOpen: Date; intervalMs: number; bars: number; now: Date }): { ok: true; window: Candle[] } | { ok: false; problem: DmiDataProblem } {
+export function selectDmiWindow(i: { candles: Candle[]; signalBarOpen: Date; intervalMs: number; bars: number; now: Date }): { ok: true; window: Candle[]; prior: Candle | null } | { ok: false; problem: DmiDataProblem } {
   const { intervalMs, bars } = i;
   const sig = i.signalBarOpen.getTime();
   const relevant = i.candles.filter((c) => c.openTime.getTime() <= sig);
   if (!relevant.length) return { ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'NO_CANDLES' } };
-  if (relevant.some((c) => c.openTime.getTime() % intervalMs !== 0)) return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'MISALIGNED_TIMESTAMP' } };
-  const byOpen = new Map(relevant.map((c) => [c.openTime.getTime(), c]));
+  const badTime = relevant.find((c) => !Number.isFinite(c.openTime.getTime()) || c.openTime.getTime() < MIN_PLAUSIBLE_OPEN_MS || c.openTime.getTime() % intervalMs !== 0);
+  if (badTime) {
+    const t = badTime.openTime.getTime();
+    return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_TIMESTAMP_INVALID', detail: { rule: Number.isFinite(t) && t < MIN_PLAUSIBLE_OPEN_MS ? 'IMPLAUSIBLE_TIME_UNITS' : 'NOT_ALIGNED_TO_TIMEFRAME', openTimeMs: Number.isFinite(t) ? t : null } } };
+  }
+  const byOpen = new Map<number, Candle>();
+  for (const c of relevant) {
+    const t = c.openTime.getTime();
+    const prev = byOpen.get(t);
+    if (prev && (prev.open !== c.open || prev.high !== c.high || prev.low !== c.low || prev.close !== c.close || prev.closed !== c.closed || (prev.source ?? null) !== (c.source ?? null))) {
+      return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_TIMESTAMP_INVALID', detail: { rule: 'CONFLICTING_DUPLICATE', failingCandleOpen: c.openTime.toISOString() } } };
+    }
+    byOpen.set(t, c);
+  }
   const signal = byOpen.get(sig);
   if (!signal) {
-    const newest = relevant[relevant.length - 1]!;
-    return { ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_NOT_AVAILABLE', detail: { newestStoredCandleOpen: newest.openTime.toISOString() } } };
+    const newest = Math.max(...byOpen.keys());
+    return { ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_MISSING', detail: { failingCandleOpen: new Date(sig).toISOString(), newestStoredCandleOpen: new Date(newest).toISOString() } } };
   }
-  if (!signal.closed || sig + intervalMs > i.now.getTime()) return { ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_UNFINISHED' } };
+  if (!signal.closed || sig + intervalMs > i.now.getTime()) return { ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_UNFINISHED', detail: { failingCandleOpen: new Date(sig).toISOString() } } };
   const run: Candle[] = [];
   let brokeAt: number | null = null;
   let sourceChanged = false;
@@ -107,15 +202,19 @@ export function selectDmiWindow(i: { candles: Candle[]; signalBarOpen: Date; int
     run.push(c);
   }
   if (run.length < bars) {
-    if (sourceChanged) return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'SOURCE_CHANGED', detail: { at: new Date(brokeAt!).toISOString(), required: bars, available: run.length } } };
+    if (sourceChanged) return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_SOURCE_CHANGED', detail: { failingCandleOpen: new Date(brokeAt!).toISOString(), required: bars, available: run.length } } };
     const older = brokeAt !== null && relevant.some((c) => c.openTime.getTime() < brokeAt!);
     return {
       ok: false,
-      problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: older ? 'GAP' : 'INSUFFICIENT_HISTORY', detail: { required: bars, available: run.length, missingCandleOpen: brokeAt !== null ? new Date(brokeAt).toISOString() : null } }
+      problem: older
+        ? { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'CANDLE_HISTORY_GAP', detail: { required: bars, available: run.length, failingCandleOpen: new Date(brokeAt!).toISOString() } }
+        : { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'INDICATOR_WARMUP_INSUFFICIENT', detail: { required: bars, available: run.length, failingCandleOpen: brokeAt !== null ? new Date(brokeAt).toISOString() : null } }
     };
   }
   run.reverse();
-  return { ok: true, window: run };
+  const p = byOpen.get(run[0]!.openTime.getTime() - intervalMs);
+  const prior = p && p.closed && (p.source ?? null) === (signal.source ?? null) ? p : null;
+  return { ok: true, window: run, prior };
 }
 
 export interface DmiReading {
@@ -130,25 +229,44 @@ export interface DmiReading {
   windowStart: string;
   windowEnd: string;
   bars: number;
+  /** Open times of window candles accepted under OPEN_IS_PREVIOUS_CLOSE (see checkCandleOhlc). */
+  openIsPreviousClose: string[];
 }
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
-/** Computes the reading over a window from selectDmiWindow. Invalid candles or undefined values are never treated as valid. */
-export function computeDmiReading(window: Candle[], s: Pick<AdxSettings, 'diLength' | 'adxSmoothing' | 'adxRiseCount'>): { ok: true; reading: DmiReading } | { ok: false; problem: DmiDataProblem } {
-  for (const c of window) {
-    const o = Number(c.open), h = Number(c.high), l = Number(c.low), cl = Number(c.close);
-    if (![o, h, l, cl].every(Number.isFinite) || h < l || h < Math.max(o, cl) || l > Math.min(o, cl) || l < 0) {
-      return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'INVALID_CANDLE', detail: { candleOpen: c.openTime.toISOString(), open: c.open, high: c.high, low: c.low, close: c.close } } };
+/**
+ * Computes the reading over a window from selectDmiWindow. Every candle is checked (checkCandleOhlc)
+ * before any value is used; invalid candles or undefined values are never treated as valid.
+ *
+ * Zero denominators (wilderAdx): a candle with zero range is valid; RMA(TR) = 0 over the whole DI
+ * smoothing window makes +DI and −DI 0/0, which is reported as INDICATOR_ZERO_RANGE and never read as
+ * a trend; +DI + −DI = 0 gives DX = 0 (no strength). Neither can produce a qualifying trend.
+ */
+export function computeDmiReading(window: Candle[], s: Pick<AdxSettings, 'diLength' | 'adxSmoothing' | 'adxRiseCount'>, prior: Candle | null = null): { ok: true; reading: DmiReading } | { ok: false; problem: DmiDataProblem } {
+  const openIsPreviousClose: string[] = [];
+  for (const [k, c] of window.entries()) {
+    const prevClose = k > 0 ? window[k - 1]!.close : (prior?.close ?? null);
+    const v = checkCandleOhlc(c, prevClose);
+    if (!v.ok) {
+      return {
+        ok: false,
+        problem: {
+          reason: 'INDICATOR_DATA_INVALID',
+          cause: 'CANDLE_OHLC_INVALID',
+          detail: { rule: v.rule, failingCandleOpen: c.openTime.toISOString(), open: c.open, high: c.high, low: c.low, close: c.close, previousClose: prevClose, source: c.source ?? null }
+        }
+      };
     }
+    if (v.openIsPreviousClose) openIsPreviousClose.push(c.openTime.toISOString());
   }
   const series = wilderAdx(window, s.diLength, s.adxSmoothing);
   const last = series[series.length - 1]!;
   const tail = series.slice(-(s.adxRiseCount + 1));
   if (tail.length < s.adxRiseCount + 1 || tail.some((p) => !finite(p.adx)) || !finite(last.plusDi) || !finite(last.minusDi)) {
-    return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'NON_FINITE_INDICATOR' } };
+    return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'INDICATOR_NON_FINITE', detail: { failingCandleOpen: window.at(-1)!.openTime.toISOString() } } };
   }
-  if (!(last.trRma! > 0)) return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'ZERO_RANGE', detail: { note: 'Every candle in the DI smoothing window had zero range: +DI and −DI are undefined (0/0).' } } };
+  if (!(last.trRma! > 0)) return { ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'INDICATOR_ZERO_RANGE', detail: { failingCandleOpen: window.at(-1)!.openTime.toISOString(), note: 'Every candle in the DI smoothing window had zero true range: +DI and −DI are undefined (0/0).' } } };
   const opens = window.slice(-(s.adxRiseCount + 1)).map((c) => c.openTime.toISOString());
   return {
     ok: true,
@@ -161,7 +279,8 @@ export function computeDmiReading(window: Candle[], s: Pick<AdxSettings, 'diLeng
       minusDi: last.minusDi!,
       windowStart: window[0]!.openTime.toISOString(),
       windowEnd: window[window.length - 1]!.openTime.toISOString(),
-      bars: window.length
+      bars: window.length,
+      openIsPreviousClose
     }
   };
 }
@@ -257,6 +376,80 @@ export function evaluateDmiRules(s: Pick<AdxSettings, 'mode' | 'fixedAdxMinimum'
   return { pass: failed.length === 0, reason: failed[0] ?? 'FILTER_PASSED', failed, range, risingRequired, risingPassed, diRequired, diPassed, diAgreement, diDifference, minimumDiDifference, diResult };
 }
 
+/* ───────────────────────── bounded data recovery ───────────────────────── */
+
+/**
+ * Data causes for which waiting a few seconds or refetching the window can help (a late-published
+ * signal candle, a gap the candle sync or a refetch can fill, a stored candle the exchange has since
+ * corrected). Timestamp, source and calculation problems are not retried.
+ */
+export const DMI_RECOVERABLE_CAUSES: readonly DmiDataCause[] = ['NO_CANDLES', 'SIGNAL_CANDLE_MISSING', 'SIGNAL_CANDLE_UNFINISHED', 'CANDLE_HISTORY_GAP', 'INDICATOR_WARMUP_INSUFFICIENT', 'CANDLE_OHLC_INVALID'];
+export const dmiCauseRecoverable = (cause: string) => (DMI_RECOVERABLE_CAUSES as readonly string[]).includes(cause);
+
+/**
+ * Public-API refetches of one signal candle's window: at most DMI_RECOVERY_MAX_FETCHES, the k-th
+ * (k ≥ 2) no sooner than DMI_RECOVERY_BACKOFF_MS × 2^(k−2) after the previous one (3 s, 6 s, 12 s).
+ * The whole wait stays inside the dispatcher's existing candle wait (emaCandleWaitAllowed: at most
+ * EMA_CANDLE_WAIT_SECONDS after the close and never past the version's signal max age).
+ */
+export const DMI_RECOVERY_MAX_FETCHES = 4;
+export const DMI_RECOVERY_BACKOFF_MS = 3_000;
+export const dmiRecoveryFetchDue = (fetches: number, lastFetchAtMs: number | null, nowMs: number) =>
+  fetches < DMI_RECOVERY_MAX_FETCHES && (fetches === 0 || lastFetchAtMs === null || nowMs - lastFetchAtMs >= DMI_RECOVERY_BACKOFF_MS * 2 ** (fetches - 1));
+
+/**
+ * Outcome of the recovery recorded with a decision:
+ * NOT_NEEDED (first reading valid), RECOVERED (valid after waiting/refetching), NOT_RECOVERABLE (cause
+ * is never retried), CANDLE_RECOVERY_EXHAUSTED (refetches returned the same bad data, or the bounded
+ * wait ended), SIGNAL_EXPIRED_DURING_RECOVERY (another wait would pass the signal max age).
+ */
+export type DmiRecoveryOutcome = 'NOT_NEEDED' | 'RECOVERED' | 'NOT_RECOVERABLE' | 'CANDLE_RECOVERY_EXHAUSTED' | 'SIGNAL_EXPIRED_DURING_RECOVERY';
+export interface DmiRecoveryRecord {
+  outcome: DmiRecoveryOutcome;
+  /** Dispatch runs that left the entry pending for data. */
+  waits: number;
+  /** Public-API refetches of the window (by this worker process). */
+  fetches: number;
+  /** A refetch returned the same failing data: not transient. */
+  persistent: boolean;
+  lastFetchError: string | null;
+  /** Seconds from the signal candle close to this decision. */
+  signalAgeSeconds: number | null;
+}
+
+export function dmiRecoveryOutcome(i: { ok: boolean; cause: string | null; waits: number; fetches: number; persistent: boolean; barCloseAt: Date | null; now: Date; signalMaxAgeSeconds: number | null; retryMs: number }): DmiRecoveryOutcome {
+  if (i.ok) return i.waits + i.fetches > 0 ? 'RECOVERED' : 'NOT_NEEDED';
+  if (!i.cause || !dmiCauseRecoverable(i.cause)) return 'NOT_RECOVERABLE';
+  if (i.persistent) return 'CANDLE_RECOVERY_EXHAUSTED';
+  if (i.barCloseAt && i.signalMaxAgeSeconds !== null && i.now.getTime() - i.barCloseAt.getTime() + i.retryMs >= i.signalMaxAgeSeconds * 1000) return 'SIGNAL_EXPIRED_DURING_RECOVERY';
+  return 'CANDLE_RECOVERY_EXHAUSTED';
+}
+
+const OHLC_RULE_TEXT: Record<CandleOhlcRule, string> = {
+  NON_FINITE: 'A price is not a finite number',
+  NON_POSITIVE: 'A price is zero or negative',
+  HIGH_BELOW_LOW: 'High is below low',
+  CLOSE_OUTSIDE_RANGE: 'Close is outside the high–low range',
+  OPEN_OUTSIDE_RANGE: 'Open is outside the high–low range and is not the previous close'
+};
+
+function recoveryText(r: DmiRecoveryRecord): string {
+  const n = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
+  const tries = `${n(r.waits, 'wait')}, ${n(r.fetches, 'refetch')}`;
+  switch (r.outcome) {
+    case 'RECOVERED':
+      return `Data recovered after ${tries}.`;
+    case 'NOT_RECOVERABLE':
+      return 'Not retried (not a transient data problem).';
+    case 'SIGNAL_EXPIRED_DURING_RECOVERY':
+      return `Signal max age reached during recovery (${tries}).`;
+    case 'CANDLE_RECOVERY_EXHAUSTED':
+      return `Recovery exhausted (${tries}${r.persistent ? '; the exchange returned the same data' : ''}${r.lastFetchError ? `; last refetch error: ${r.lastFetchError}` : ''}).`;
+    default:
+      return '';
+  }
+}
+
 /* ───────────────────────── readable explanation ───────────────────────── */
 
 /**
@@ -271,11 +464,17 @@ export function fmtIndicator(v: number, thresholds: number[] = []): string {
 const riseWords = (n: number) => (n === 1 ? 'one candle' : n === 2 ? 'two consecutive candles' : `${n} consecutive candles`);
 
 /** Readable sentence for logs and the investor Signals page, e.g. "Long entry skipped: ADX 22.06 is in the conditional range. ADX did not rise for two consecutive candles." */
-export function dmiReadable(i: { side: 'LONG' | 'SHORT'; settings: Pick<AdxSettings, 'mode' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'adxRiseCount'>; reading: Pick<DmiReading, 'adx' | 'plusDi' | 'minusDi'> | null; evaluation: DmiEvaluation | null; problem?: DmiDataProblem | null }): string {
+export function dmiReadable(i: { side: 'LONG' | 'SHORT'; settings: Pick<AdxSettings, 'mode' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'adxRiseCount'>; reading: Pick<DmiReading, 'adx' | 'plusDi' | 'minusDi'> | null; evaluation: DmiEvaluation | null; problem?: DmiDataProblem | null; recovery?: DmiRecoveryRecord | null }): string {
   const who = i.side === 'LONG' ? 'Long' : 'Short';
   if (!i.reading || !i.evaluation) {
     const p = i.problem;
-    return `${who} entry skipped: ${p?.reason === 'INDICATOR_DATA_INVALID' ? 'indicator data invalid' : 'indicator data unavailable'}${p ? ` (${p.cause})` : ''}.`;
+    const head = `${who} entry skipped: ${p?.reason === 'INDICATOR_DATA_INVALID' ? 'candle data invalid' : 'candle data unavailable'} (not an ADX/DI threshold decision)`;
+    if (!p) return `${head}.`;
+    const d = (p.detail ?? {}) as Record<string, unknown>;
+    const at = typeof d.failingCandleOpen === 'string' ? ` on the candle opening ${d.failingCandleOpen}` : '';
+    const rule = p.cause === 'CANDLE_OHLC_INVALID' && typeof d.rule === 'string' ? ` ${OHLC_RULE_TEXT[d.rule as CandleOhlcRule] ?? d.rule} (O ${d.open} H ${d.high} L ${d.low} C ${d.close}${d.previousClose ? `, previous close ${d.previousClose}` : ''})` : '';
+    const rec = i.recovery && i.recovery.outcome !== 'NOT_NEEDED' ? ` ${recoveryText(i.recovery)}` : '';
+    return `${head}: ${p.cause}${at}.${rule ? `${rule}.` : ''}${rec}`;
   }
   const s = i.settings;
   const th = s.mode === 'FIXED' ? [s.fixedAdxMinimum] : [s.conditionalAdxLower, s.conditionalAdxUpper];

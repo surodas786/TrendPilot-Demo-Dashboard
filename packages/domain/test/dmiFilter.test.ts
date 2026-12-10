@@ -8,8 +8,14 @@ import {
   adxRulePreview,
   adxSettingsSchema,
   adxSummary,
+  checkCandleOhlc,
   computeDmiReading,
   diAgreementOf,
+  dmiCauseRecoverable,
+  dmiRecoveryFetchDue,
+  dmiRecoveryOutcome,
+  DMI_LEGACY_CAUSES,
+  DMI_RECOVERY_MAX_FETCHES,
   DMI_CALC_VERSION,
   dmiReadable,
   dmiWindowBars,
@@ -225,7 +231,7 @@ describe('signal-candle window (completed candles only)', () => {
   it('the signal candle not published yet → INDICATOR_DATA_UNAVAILABLE (never the unfinished candle)', () => {
     const cs = mk(0, sig - 1);
     const w = selectDmiWindow({ candles: cs, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) });
-    expect(w).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_NOT_AVAILABLE' } });
+    expect(w).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'SIGNAL_CANDLE_MISSING' } });
   });
 
   it('an unfinished signal candle (flag open, or close in the future) is never used', () => {
@@ -236,17 +242,17 @@ describe('signal-candle window (completed candles only)', () => {
 
   it('a gap is never filled; too little history is reported as such', () => {
     const gap = mk(0, sig).filter((c) => c.openTime.getTime() !== at(sig - 50).getTime());
-    expect(selectDmiWindow({ candles: gap, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'GAP' } });
-    expect(selectDmiWindow({ candles: mk(sig - 50, sig), signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { cause: 'INSUFFICIENT_HISTORY' } });
+    expect(selectDmiWindow({ candles: gap, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'CANDLE_HISTORY_GAP' } });
+    expect(selectDmiWindow({ candles: mk(sig - 50, sig), signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { cause: 'INDICATOR_WARMUP_INSUFFICIENT' } });
     expect(selectDmiWindow({ candles: [], signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { cause: 'NO_CANDLES' } });
   });
 
   it('misaligned timestamps and a source change inside the window are invalid', () => {
     const mis = mk(0, sig);
     mis[100] = { ...mis[100]!, openTime: new Date(mis[100]!.openTime.getTime() + 1000) };
-    expect(selectDmiWindow({ candles: mis, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'MISALIGNED_TIMESTAMP' } });
+    expect(selectDmiWindow({ candles: mis, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_TIMESTAMP_INVALID' } });
     const mixed = [...mk(0, sig - 20, { source: 'FIXTURE' }), ...mk(sig - 19, sig)];
-    expect(selectDmiWindow({ candles: mixed, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'SOURCE_CHANGED' } });
+    expect(selectDmiWindow({ candles: mixed, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig) })).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_SOURCE_CHANGED' } });
   });
 
   it('invalid OHLC, non-finite values and zero range are rejected, never treated as valid', () => {
@@ -256,14 +262,14 @@ describe('signal-candle window (completed candles only)', () => {
     const nan = mk(0, sig);
     nan[sig - 3] = { ...nan[sig - 3]!, high: 'NaN' };
     const r1 = w(nan);
-    expect(r1.ok && computeDmiReading(r1.window, s)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'INVALID_CANDLE' } });
+    expect(r1.ok && computeDmiReading(r1.window, s)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_OHLC_INVALID' } });
     const inverted = mk(0, sig);
     inverted[sig - 3] = { ...inverted[sig - 3]!, high: '1', low: '5000' };
     const r2 = w(inverted);
-    expect(r2.ok && computeDmiReading(r2.window, s)).toMatchObject({ ok: false, problem: { cause: 'INVALID_CANDLE' } });
+    expect(r2.ok && computeDmiReading(r2.window, s)).toMatchObject({ ok: false, problem: { cause: 'CANDLE_OHLC_INVALID' } });
     const flat = mk(0, sig, { open: '2650', high: '2650', low: '2650', close: '2650' });
     const r3 = w(flat);
-    expect(r3.ok && computeDmiReading(r3.window, s)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'ZERO_RANGE' } });
+    expect(r3.ok && computeDmiReading(r3.window, s)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'INDICATOR_ZERO_RANGE' } });
   });
 
   it('a reading carries the ADX history used for the rising check and the calculation version', () => {
@@ -437,5 +443,211 @@ describe('minimum DI difference (DI points, directional, applied per DI scope)',
     expect(adxRulePreview(s)[1]).toContain('DI agreement with a difference of at least 5 DI points');
     expect(adxRulePreview(fixed({ diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 2.5 }))[1]).toContain('+DI − −DI ≥ 2.5; Short: −DI > +DI and −DI − +DI ≥ 2.5');
     expect(adxRulePreview(fixed({ diConfirmationScope: 'ALL_ENTRIES' }))[1]).toContain('(Long: +DI > −DI; Short: −DI > +DI)');
+  });
+});
+
+
+/* ───────────────────────── 10 Dec 2026 INVALID_CANDLE incident (Bitunix XAGUSDT 5m) ───────────────────────── */
+
+describe('candle validation: Bitunix open = previous close, malformed data, ordering and units', () => {
+  const v6 = cond({ conditionalAdxLower: 18, conditionalAdxUpper: 25, requireAdxRising: true, adxRiseCount: 2, diConfirmationScope: 'CONDITIONAL_RANGE_ONLY', minimumDiDifference: 7 });
+  const bars = dmiWindowBars(v6);
+  const sig = 300;
+  const at = (k: number) => new Date(T0 + k * M5);
+  const after = (k: number, ms = 1500) => new Date(T0 + (k + 1) * M5 + ms);
+  const sel = (cs: Candle[], now = after(sig)) => selectDmiWindow({ candles: cs, signalBarOpen: at(sig), intervalMs: M5, bars, now });
+  const read = (cs: Candle[]) => {
+    const w = sel(cs);
+    if (!w.ok) return w;
+    return computeDmiReading(w.window, v6, w.prior);
+  };
+  /** Bitunix-style: every open is the previous close; high/low cover only the candle's own trades. */
+  const bitunixLike = (from: number, to: number): Candle[] => {
+    const out: Candle[] = [];
+    let prevClose = 2650;
+    for (let i = from; i <= to; i++) {
+      const c = 2650 + i * 0.5 + Math.sin(i / 3);
+      const jump = i % 37 === 0 ? 3 : 0; // occasional jump between candles: open (prev close) outside the candle's range
+      const close = c + jump;
+      const hi = Math.max(close, c + jump - 0.2) + 0.3;
+      const lo = Math.min(close, c + jump - 0.2) - 0.3;
+      out.push({ openTime: at(i), open: String(prevClose), high: String(hi), low: String(lo), close: String(close), closed: true, source: 'BITUNIX_PUBLIC' });
+      prevClose = close;
+    }
+    return out;
+  };
+
+  it('the incident: real Bitunix XAGUSDT 5m candles through the 10:30 UTC signal candle are valid; three opens equal the previous close', () => {
+    const f = JSON.parse(readFileSync(new URL('./fixtures/bitunix_xagusdt_5m_20261210.json', import.meta.url), 'utf8')) as { rows: { time: string; open: string; high: string; low: string; close: string }[] };
+    const candles: Candle[] = f.rows.map((r) => ({ openTime: new Date(Number(r.time)), open: r.open, high: r.high, low: r.low, close: r.close, closed: true, source: 'BITUNIX_PUBLIC' }));
+    // What the old rule rejected: 09 Dec 22:25 UTC, open 47.1 above high 47.09; open = the 22:20 close.
+    const bad = candles.find((c) => c.openTime.toISOString() === '2026-12-09T22:25:00.000Z')!;
+    const prev = candles.find((c) => c.openTime.toISOString() === '2026-12-09T22:20:00.000Z')!;
+    expect([bad.open, bad.high, prev.close]).toEqual(['47.1', '47.09', '47.1']);
+    expect(checkCandleOhlc(bad, null)).toEqual({ ok: false, rule: 'OPEN_OUTSIDE_RANGE' });
+    expect(checkCandleOhlc(bad, prev.close)).toEqual({ ok: true, openIsPreviousClose: true });
+
+    const signal = new Date('2026-12-10T10:30:00Z');
+    const w = selectDmiWindow({ candles, signalBarOpen: signal, intervalMs: M5, bars, now: new Date('2026-12-10T10:35:05Z') });
+    expect(w.ok).toBe(true);
+    if (!w.ok) return;
+    expect([w.window.length, w.window[0]!.openTime.toISOString(), w.window.at(-1)!.openTime.toISOString(), w.prior?.openTime.toISOString()]).toEqual([170, '2026-12-09T20:25:00.000Z', '2026-12-10T10:30:00.000Z', '2026-12-09T20:20:00.000Z']);
+    const r = computeDmiReading(w.window, v6, w.prior);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.reading.openIsPreviousClose).toEqual(['2026-12-09T22:25:00.000Z', '2026-12-10T03:25:00.000Z', '2026-12-10T03:40:00.000Z']);
+    expect([r.reading.adx, r.reading.plusDi, r.reading.minusDi].every(Number.isFinite)).toBe(true);
+    // The open is never an input: the reading equals the one with every open moved inside the range.
+    const opensInside = w.window.map((c) => ({ ...c, open: c.close }));
+    const r2 = computeDmiReading(opensInside, v6, w.prior);
+    expect(r2.ok && [r2.reading.adx, r2.reading.plusDi, r2.reading.minusDi]).toEqual([r.reading.adx, r.reading.plusDi, r.reading.minusDi]);
+  });
+
+  it('an open outside the range that is NOT the previous close stays invalid, with the exact candle, rule and values', () => {
+    const cs = mk(0, sig);
+    cs[sig - 7] = { ...cs[sig - 7]!, open: String(Number(cs[sig - 7]!.high) + 5) };
+    expect(read(cs)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_OHLC_INVALID', detail: { rule: 'OPEN_OUTSIDE_RANGE', failingCandleOpen: at(sig - 7).toISOString(), previousClose: cs[sig - 8]!.close } } });
+  });
+
+  it('Bitunix-style history (open = previous close after jumps) gives a valid reading', () => {
+    const r = read(bitunixLike(0, sig));
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.reading.openIsPreviousClose.length).toBeGreaterThan(0);
+  });
+
+  it("the window's first candle uses the candle before the window; without it an out-of-range open is not accepted", () => {
+    const cs = bitunixLike(0, sig);
+    const first = sig - bars + 1;
+    // Make the first window candle open at its predecessor's close but outside its own range.
+    cs[first] = { ...cs[first]!, open: String(Number(cs[first]!.high) + 2) };
+    cs[first - 1] = { ...cs[first - 1]!, close: cs[first]!.open, high: String(Number(cs[first]!.open) + 0.5) };
+    expect(read(cs).ok).toBe(true);
+    expect(read(cs.slice(first))).toMatchObject({ ok: false, problem: { cause: 'CANDLE_OHLC_INVALID', detail: { rule: 'OPEN_OUTSIDE_RANGE', failingCandleOpen: at(first).toISOString(), previousClose: null } } });
+  });
+
+  it('malformed OHLC: non-finite, zero/negative, high below low, close outside the range', () => {
+    const cases: [Partial<Candle>, string][] = [
+      [{ high: 'NaN' }, 'NON_FINITE'],
+      [{ close: 'Infinity' }, 'NON_FINITE'],
+      [{ low: '0' }, 'NON_POSITIVE'],
+      [{ low: '-1' }, 'NON_POSITIVE'],
+      [{ high: '2000', low: '3000' }, 'HIGH_BELOW_LOW'],
+      [{ close: '9999' }, 'CLOSE_OUTSIDE_RANGE']
+    ];
+    for (const [patch, rule] of cases) {
+      const cs = mk(0, sig);
+      cs[sig - 3] = { ...cs[sig - 3]!, ...patch };
+      expect(read(cs)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_OHLC_INVALID', detail: { rule, failingCandleOpen: at(sig - 3).toISOString() } } });
+    }
+  });
+
+  it('a valid flat candle inside valid history is kept and the reading is finite', () => {
+    const cs = mk(0, sig);
+    const c = cs[sig - 2]!.close;
+    cs[sig - 2] = { ...cs[sig - 2]!, open: c, high: c, low: c, close: c };
+    const r = read(cs);
+    expect(r.ok).toBe(true);
+    expect(r.ok && [r.reading.adx, r.reading.plusDi, r.reading.minusDi].every(Number.isFinite)).toBe(true);
+  });
+
+  it('all-flat history: zero true range → INDICATOR_ZERO_RANGE, never a trend; wilderAdx stays finite (DI 0, DX 0)', () => {
+    const flat = mk(0, sig, { open: '45.47', high: '45.47', low: '45.47', close: '45.47' });
+    expect(read(flat)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'INDICATOR_ZERO_RANGE' } });
+    const series = wilderAdx(flat, 14, 14);
+    expect(series.at(-1)).toMatchObject({ plusDi: 0, minusDi: 0, dx: 0, adx: 0, trRma: 0 });
+    // Zero directional movement but a range (inside bars): DI 0/0 sum → DX 0, no qualifying trend.
+    const inside = mk(0, sig, { open: '45.47', high: '45.5', low: '45.4', close: '45.47' });
+    const r = read(inside);
+    expect(r.ok && [r.reading.plusDi, r.reading.minusDi, r.reading.adx]).toEqual([0, 0, 0]);
+    expect(r.ok && evaluateDmiRules(v6, 'LONG', r.reading)).toMatchObject({ pass: false, reason: 'ADX_BELOW_CONDITIONAL_LOWER' });
+  });
+
+  it('out-of-order input gives the same window; identical duplicates collapse; conflicting duplicates are invalid', () => {
+    const cs = mk(0, sig);
+    const shuffled = [...cs].reverse();
+    shuffled.splice(10, 0, { ...cs[sig - 4]! }); // identical duplicate
+    const a = read(cs), b = read(shuffled);
+    expect(a.ok && b.ok && b.reading).toEqual(a.ok && a.reading);
+    const conflict = [...cs, { ...cs[sig - 4]!, close: String(Number(cs[sig - 4]!.close) + 0.1) }];
+    expect(sel(conflict)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_TIMESTAMP_INVALID', detail: { rule: 'CONFLICTING_DUPLICATE', failingCandleOpen: at(sig - 4).toISOString() } } });
+  });
+
+  it('timestamps in seconds (wrong units) are rejected, not read as 1970 candles', () => {
+    const cs = mk(0, sig);
+    cs.unshift({ ...cs[0]!, openTime: new Date(Math.floor(T0 / 1000 / 300) * 300) });
+    expect(sel(cs)).toMatchObject({ ok: false, problem: { cause: 'CANDLE_TIMESTAMP_INVALID', detail: { rule: 'IMPLAUSIBLE_TIME_UNITS' } } });
+  });
+
+  it('missing history: gap and warm-up are reported with the failing candle; nothing is filled', () => {
+    const gap = mk(0, sig).filter((c) => c.openTime.getTime() !== at(sig - 40).getTime());
+    expect(sel(gap)).toMatchObject({ ok: false, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'CANDLE_HISTORY_GAP', detail: { failingCandleOpen: at(sig - 40).toISOString(), available: 40, required: bars } } });
+    expect(sel(mk(sig - 50, sig))).toMatchObject({ ok: false, problem: { cause: 'INDICATOR_WARMUP_INSUFFICIENT', detail: { available: 51, required: bars } } });
+    expect(sel(mk(0, sig - 1))).toMatchObject({ ok: false, problem: { cause: 'SIGNAL_CANDLE_MISSING', detail: { failingCandleOpen: at(sig).toISOString() } } });
+  });
+
+  it('forming and future candles never influence the reading', () => {
+    const base = read(mk(0, sig));
+    const withFuture = [...mk(0, sig), ...mk(sig + 1, sig + 3, { high: '99999', low: '1', close: '50000', open: '50000' }), ...mk(sig + 4, sig + 4, { closed: false })];
+    const r = selectDmiWindow({ candles: withFuture, signalBarOpen: at(sig), intervalMs: M5, bars, now: after(sig + 4) });
+    expect(r.ok && computeDmiReading(r.window, v6, r.prior)).toEqual(base);
+    // The signal candle itself still forming → unavailable, not evaluated.
+    expect(sel(mk(0, sig), new Date(T0 + sig * M5 + 60_000))).toMatchObject({ ok: false, problem: { cause: 'SIGNAL_CANDLE_UNFINISHED' } });
+  });
+
+  it('readable text for a data failure names the cause, candle, rule and recovery, and is not an ADX threshold sentence', () => {
+    const cs = mk(0, sig);
+    cs[sig - 3] = { ...cs[sig - 3]!, close: '9999' };
+    const r = read(cs);
+    if (r.ok) throw new Error('expected failure');
+    const txt = dmiReadable({ side: 'LONG', settings: v6, reading: null, evaluation: null, problem: r.problem, recovery: { outcome: 'CANDLE_RECOVERY_EXHAUSTED', waits: 3, fetches: 1, persistent: true, lastFetchError: null, signalAgeSeconds: 12 } });
+    expect(txt).toContain('candle data invalid (not an ADX/DI threshold decision): CANDLE_OHLC_INVALID');
+    expect(txt).toContain(at(sig - 3).toISOString());
+    expect(txt).toContain('Close is outside the high–low range');
+    expect(txt).toContain('Recovery exhausted (3 waits, 1 refetch; the exchange returned the same data)');
+    expect(txt).not.toMatch(/ADX \d/);
+  });
+
+  it('old cause names map to the new codes', () => {
+    expect(DMI_LEGACY_CAUSES.INVALID_CANDLE).toBe('CANDLE_OHLC_INVALID');
+    expect(DMI_LEGACY_CAUSES.SIGNAL_CANDLE_NOT_AVAILABLE).toBe('SIGNAL_CANDLE_MISSING');
+  });
+});
+
+describe('bounded recovery policy', () => {
+  it('recoverable causes are the ones waiting or a refetch can fix', () => {
+    for (const c of ['SIGNAL_CANDLE_MISSING', 'SIGNAL_CANDLE_UNFINISHED', 'CANDLE_HISTORY_GAP', 'INDICATOR_WARMUP_INSUFFICIENT', 'CANDLE_OHLC_INVALID', 'NO_CANDLES']) expect(dmiCauseRecoverable(c)).toBe(true);
+    for (const c of ['CANDLE_TIMESTAMP_INVALID', 'CANDLE_SOURCE_CHANGED', 'INDICATOR_NON_FINITE', 'INDICATOR_ZERO_RANGE', 'SOURCE_UNRESOLVED']) expect(dmiCauseRecoverable(c)).toBe(false);
+  });
+
+  it('refetch backoff 3 s, 6 s, 12 s and at most 4 refetches', () => {
+    const t = 1_000_000;
+    expect(dmiRecoveryFetchDue(0, null, t)).toBe(true);
+    expect([dmiRecoveryFetchDue(1, t, t + 2_999), dmiRecoveryFetchDue(1, t, t + 3_000)]).toEqual([false, true]);
+    expect([dmiRecoveryFetchDue(2, t, t + 5_999), dmiRecoveryFetchDue(2, t, t + 6_000)]).toEqual([false, true]);
+    expect([dmiRecoveryFetchDue(3, t, t + 11_999), dmiRecoveryFetchDue(3, t, t + 12_000)]).toEqual([false, true]);
+    expect(dmiRecoveryFetchDue(DMI_RECOVERY_MAX_FETCHES, t, t + 600_000)).toBe(false);
+  });
+
+  it('final outcome: recovered, exhausted, signal expired (same max-age semantics as the wait), not recoverable', () => {
+    const close = new Date('2026-12-10T10:35:00Z');
+    const o = (p: Partial<Parameters<typeof dmiRecoveryOutcome>[0]>) => dmiRecoveryOutcome({ ok: false, cause: 'SIGNAL_CANDLE_MISSING', waits: 0, fetches: 0, persistent: false, barCloseAt: close, now: new Date(close.getTime() + 46_000), signalMaxAgeSeconds: 120, retryMs: 3_000, ...p });
+    expect(o({ ok: true })).toBe('NOT_NEEDED');
+    expect(o({ ok: true, waits: 2, fetches: 1 })).toBe('RECOVERED');
+    expect(o({})).toBe('CANDLE_RECOVERY_EXHAUSTED');
+    expect(o({ cause: 'CANDLE_OHLC_INVALID', persistent: true, now: new Date(close.getTime() + 5_000) })).toBe('CANDLE_RECOVERY_EXHAUSTED');
+    expect(o({ signalMaxAgeSeconds: 30, now: new Date(close.getTime() + 27_000) })).toBe('SIGNAL_EXPIRED_DURING_RECOVERY');
+    expect(o({ cause: 'INDICATOR_ZERO_RANGE' })).toBe('NOT_RECOVERABLE');
+  });
+});
+
+describe('v6 conditional ADX/DI boundaries are unchanged (18 / 25, rising ×2, DI gap ≥ 7)', () => {
+  const v6 = cond({ conditionalAdxLower: 18, conditionalAdxUpper: 25, requireAdxRising: true, adxRiseCount: 2, diConfirmationScope: 'CONDITIONAL_RANGE_ONLY', minimumDiDifference: 7 });
+  it('ADX below 18 skips, 18 to below 25 needs rising and the DI gap, 25 and above passes the ADX condition', () => {
+    expect(evaluateDmiRules(v6, 'LONG', rd([17, 17.5, 17.99], 30, 10))).toMatchObject({ pass: false, reason: 'ADX_BELOW_CONDITIONAL_LOWER' });
+    expect(evaluateDmiRules(v6, 'LONG', rd([16, 17, 18], 30, 23))).toMatchObject({ pass: true, range: 'CONDITIONAL_RANGE', diResult: 'PASSED' });
+    expect(evaluateDmiRules(v6, 'LONG', rd([16, 17, 18], 30, 23.0001))).toMatchObject({ pass: false, reason: 'DI_DIFFERENCE_BELOW_MINIMUM' });
+    expect(evaluateDmiRules(v6, 'LONG', rd([20, 19, 24.99], 30, 10))).toMatchObject({ pass: false, reason: 'ADX_NOT_RISING' });
+    expect(evaluateDmiRules(v6, 'SHORT', rd([20, 21, 24.99], 30, 10))).toMatchObject({ pass: false, reason: 'DI_DIRECTION_MISMATCH' });
+    expect(evaluateDmiRules(v6, 'SHORT', rd([30, 28, 25], 30, 10))).toMatchObject({ pass: true, range: 'AT_OR_ABOVE_UPPER', diRequired: false });
   });
 });

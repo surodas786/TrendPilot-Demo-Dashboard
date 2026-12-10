@@ -57,6 +57,8 @@ export * from './market/feed';
 export * from './market/health';
 export * from './market/adx';
 export * from './market/dmiFilter';
+export * from './market/dmiRecovery';
+export * from './market/dmiRecoveryState';
 export * from './market/adxObservation';
 export * from './market/mexcPublic';
 export * from './market/mexcWs';
