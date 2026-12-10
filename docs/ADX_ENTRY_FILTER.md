@@ -93,16 +93,36 @@ so a concurrent edit cannot mix thresholds of two versions.
 ### Candle validation (10 Dec 2026)
 
 Every window candle (`checkCandleOhlc`) must have finite, positive OHLC, high ≥ low and the close
-inside [low, high]. The open must be inside [low, high] too, with one documented exception,
-**open = previous close**: Bitunix Futures klines set each candle's open to the previous candle's close,
-while high and low cover only the trades inside the candle. After a jump between candles the open
-therefore lies outside [low, high]. On 10 Dec 2026, 84 of 3,000 public 5m candles
-(XAGUSDT/XAUUSDT/BTCUSDT) looked like this, every one with open = previous close exactly. Such a
-candle is accepted only when its open equals the previous consecutive candle's close (the candle
-before the window is loaded for the window's first candle). Wilder ADX/DI never reads the open, so
-nothing is widened, clamped or invented. The accepted candles are listed in the decision
-(`openIsPreviousClose`). Any other out-of-range open is still `CANDLE_OHLC_INVALID` /
-`OPEN_OUTSIDE_RANGE`.
+inside [low, high] (compared as exact decimals). The open must be inside [low, high] too. One
+exception applies, and only to **Bitunix** candles (source `BITUNIX_PUBLIC`,
+`candleOpenConventionFor`):
+
+- **Bitunix convention:** Bitunix Futures klines set each candle's open to the previous candle's
+  close, while high and low cover only the trades inside the candle. After a jump between candles the
+  open lies outside [low, high].
+- **When it is accepted:** only when the open equals the previous consecutive candle's close exactly.
+  - The comparison is exact decimal (`sameDecimal`, decimal.js), so "47.1" equals the stored
+    "47.100000000000", but two prices that only a 64-bit float would round together do not match.
+  - The candle exactly one interval earlier is used, including the one loaded before the window for
+    the window's first candle. A candle after a gap has no previous close and is rejected.
+- **What changes:** nothing. Nothing is widened, clamped or invented. The accepted candles are listed in
+  the decision (`openIsPreviousClose`).
+- **Every other case** is still `CANDLE_OHLC_INVALID` / `OPEN_OUTSIDE_RANGE`, with
+  `openConvention: STRICT` in the record. This covers MEXC, Lighter and FIXTURE candles, and any other
+  out-of-range open.
+
+Evidence for limiting it to Bitunix, from the public APIs, 1,000 5m candles each (500 for Lighter),
+10 Dec 2026 (`node scripts/ops/candle-open-convention.mjs`):
+
+| Exchange | Open outside [low, high] | …of which open = previous close |
+|---|---|---|
+| Bitunix XAGUSDT / XAUUSDT / BTCUSDT | 30 / 35 / 21 | all |
+| MEXC BTC_USDT / ETH_USDT / SILVER_USDT / XAUT_USDT | 0 / 0 / 0 / 0 (open = previous close, but high/low include it) | – |
+| Lighter markets 0 / 1 | 0 / 0 (open = first trade) | – |
+
+Wilder ADX/DI never reads the open. The true range is max(H − L, |H − previous C|, |L − previous C|),
+so the jump between candles still counts. Example from the incident: on 09 Dec 22:25 (open = previous
+close 47.1, high 47.09, low 47.03) TR is 0.07, not H − L = 0.06.
 
 Ordering and timestamps: input order does not matter; identical duplicates collapse, conflicting
 duplicates (same open time, different values) are `CANDLE_TIMESTAMP_INVALID` / `CONFLICTING_DUPLICATE`.
@@ -155,6 +175,25 @@ Only the original signal candle is evaluated, and recovery writes market data on
 (event, block, step) key still decides each entry exactly once, so duplicate jobs or retries cannot
 create a second intent.
 
+**Limits that are enforced, across worker restarts, duplicate jobs and several workers.** All three
+are stored in the database:
+- **The wait:** measured from the event's stored close time (`emaCandleWaitAllowed`).
+- **Four refetch attempts per (contract, timeframe, signal candle):** table
+  `market_candle_recovery_fetches` (migration 0047), primary key with attempt 1–4. A request is sent
+  only by the run whose `INSERT … ON CONFLICT DO NOTHING` created the attempt row. A concurrent run, or
+  a restarted worker, sees the row and the backoff and sends nothing.
+- **The persistent flag:** set when the exchange returned the same failing data.
+
+**Process-local and diagnostic only:** the `waits` count shown in the record (it limits nothing; it
+restarts from 0 after a worker restart) and the 150 ms spacing between one process's requests.
+
+**Freshness at approval:**
+- A retry run reuses the routing screen recorded by the first run, so the signal age is checked again
+  right before the entry is evaluated. If the signal has passed the version's max age (for example, the
+  retry ran late), the entry is skipped with `SIGNAL_STALE` and no order is placed.
+- After a refetch, the decision is taken at the time after the request (the request time is added to
+  the run's clock), not the time before it.
+
 | `recovery.outcome` | Meaning |
 |---|---|
 | `NOT_NEEDED` | The first reading was valid. |
@@ -163,7 +202,7 @@ create a second intent.
 | `CANDLE_RECOVERY_EXHAUSTED` | The same bad data came back, or the 45 s wait ended. |
 | `SIGNAL_EXPIRED_DURING_RECOVERY` | Another wait would pass the signal max age. |
 
-Counts (`waits`, `fetches`) are per worker process. Configuration: `DMI_CANDLE_RECOVERY=on|off` on the
+`fetches` is durable (all processes); `waits` is per worker process. Configuration: `DMI_CANDLE_RECOVERY=on|off` on the
 worker (default on; Bitunix and MEXC public klines, `BITUNIX_PUBLIC_BASE_URL` / `MEXC_PUBLIC_BASE_URL`).
 Lighter is not registered, so its entries rely on the feed's candle sync during the wait. Exits,
 stops, take profit, trailing and opposite-signal closes never wait.
@@ -190,6 +229,25 @@ deterministic 5m candles (generator `generate_dmi_reference.py`) and TA-Lib 0.8.
 TA-Lib seeds Wilder's sums slightly differently, so the first ≈ 100 values differ by design (up to
 0.8 points); that is why "14 candles" is not a usable warm-up.
 
+Independent check on the exact incident window: an independent Wilder DMI, written separately in the
+textbook sum form (in `dmiFilter.test.ts`, and once more in Python), uses the same 170 Bitunix XAGUSDT
+candles (09 Dec 20:25 → 10 Dec 10:30 UTC) and the same initialization. It agrees with `wilderAdx` to
+better than 1e-9 on every point: ADX 20.4538289429 / 21.3848533467 / 22.2493760074 (10:20 / 10:25 /
+10:30), +DI 27.6304880817, −DI 13.7671697905.
+
+**Minimum history: 170 completed candles for 14/14 with 2 rises.**
+- TR and ±DM need the previous close, so the first values come from the second candle.
+- **DI seed:** the mean of the first 14 values, so the first +DI/−DI is on candle index 14 (the 15th
+  candle).
+- **ADX seed:** the mean of the first 14 DX, so the first ADX is on index 27 (the 28th candle).
+- **Two rising comparisons:** these need ADX on the signal candle and the two candles before it
+  (indices 167–169).
+- **Warm-up:** the oldest of those (index 167) has 140 = 10 × 14 smoothing steps after the ADX seed,
+  which is the warm-up measured against TA-Lib above.
+- **Total:** 14 + 14 + 10 × 14 + 2 = 170 (`dmiWindowBars`).
+- One more candle before the window is loaded only to check the first candle's open (Bitunix
+  convention). It is not used in the calculation.
+
 ## Cache
 
 `packages/db/src/market/dmiFilter.ts`: an in-process cache of readings keyed by calculation version,
@@ -200,10 +258,18 @@ FIXTURE (test) readings are not.
 ## Exits and reversals
 
 - Signal entries: `assessEntry` → `evaluatePaperEntry` (Paper and Live, Supertrend and Hull Suite).
-- Close-and-reverse: the closing leg is an `EXIT_V1` decision and is processed by the existing exit
-  rules and reconciliation. Only after the close is confirmed does `paper.reverse` evaluate the opening
-  leg (`ENTRY_V1`, `reversal: true`) on the same signal candle. A rejected opening leg stays flat. The
-  two decisions are logged separately, so a successful close is never shown as a failed one.
+- Close-and-reverse: the closing leg is an `EXIT_V1` decision, processed by the existing exit rules and
+  reconciliation. It never waits for candle data. Only after the close is confirmed does
+  `paper.reverse` evaluate the opening leg (`ENTRY_V1`, `reversal: true`) on the same signal candle.
+  - Every entry rule is rechecked at that moment: the routing screen (including `SIGNAL_STALE`), then
+    the same `assessEntry` path, including this filter.
+  - A rejected opening leg stays flat. The two decisions are logged separately, so a successful close
+    is never shown as a failed one.
+  - Data recovery for the opening leg is one bounded recovery step before the evaluation, under the
+    same durable attempt limit. The leg does not wait or re-run for data. If the window is still
+    missing or invalid, the leg is skipped with `INDICATOR_DATA_UNAVAILABLE` /
+    `INDICATOR_DATA_INVALID`, with no ADX/DI values, and the account stays flat. Missing data never
+    lets an entry through.
 - FIXED / CONDITIONAL decide on the signal candle, which cannot change, so there is no recheck at
   submission and no cancellation of resting maker entries. Those rechecks remain for legacy versions.
 - Duplicate-signal protection (unique event/block/step) and account/symbol locks are unchanged.
@@ -314,8 +380,15 @@ chart, same timeframe, DI Length / ADX Smoothing).
 - A closed candle that the exchange revises after a reading was cached keeps the cached reading for
   that signal candle in that process (revisions of closed candles are rare; restart clears it).
 - Observation compares decisions only (no P&L).
-- Behaviour against live exchange candles was verified with fixtures and the TA-Lib reference, not
-  against a production incident (no incident timestamp was available).
+- The 10 Dec 2026 XAG incident was reproduced from Bitunix's PUBLIC candles (fixture), not from
+  production's stored rows. Run `scripts/ops/2026-12-10-xag-invalid-candle-trace.sql` and
+  `npm run ops:adx-trace` on production before treating the cause as confirmed there.
+- Lighter has no recovery source. A Lighter entry relies on the feed's candle sync during the wait.
+- The reversal opening leg gets one recovery step and no wait.
+- The feed stores candles without OHLC validation. Validation happens when the filter reads them, so
+  an invalid stored candle is reported, and refetched, at decision time.
+- The 150 ms spacing between recovery requests is per worker process. The four-attempt limit per
+  signal candle is global (database).
 
 ---
 

@@ -8,6 +8,7 @@ import {
   adxRulePreview,
   adxSettingsSchema,
   adxSummary,
+  candleOpenConventionFor,
   checkCandleOhlc,
   computeDmiReading,
   diAgreementOf,
@@ -22,6 +23,7 @@ import {
   evaluateDmiRules,
   fmtIndicator,
   observationCandidateSchema,
+  sameDecimal,
   selectDmiWindow,
   strictlyRising,
   wilderAdx,
@@ -484,8 +486,10 @@ describe('candle validation: Bitunix open = previous close, malformed data, orde
     const bad = candles.find((c) => c.openTime.toISOString() === '2026-12-09T22:25:00.000Z')!;
     const prev = candles.find((c) => c.openTime.toISOString() === '2026-12-09T22:20:00.000Z')!;
     expect([bad.open, bad.high, prev.close]).toEqual(['47.1', '47.09', '47.1']);
-    expect(checkCandleOhlc(bad, null)).toEqual({ ok: false, rule: 'OPEN_OUTSIDE_RANGE' });
-    expect(checkCandleOhlc(bad, prev.close)).toEqual({ ok: true, openIsPreviousClose: true });
+    expect(checkCandleOhlc(bad, null, 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE')).toEqual({ ok: false, rule: 'OPEN_OUTSIDE_RANGE' });
+    expect(checkCandleOhlc(bad, prev.close, 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE')).toEqual({ ok: true, openIsPreviousClose: true });
+    // The same candle under any other exchange's convention is rejected.
+    expect(checkCandleOhlc(bad, prev.close)).toEqual({ ok: false, rule: 'OPEN_OUTSIDE_RANGE' });
 
     const signal = new Date('2026-12-10T10:30:00Z');
     const w = selectDmiWindow({ candles, signalBarOpen: signal, intervalMs: M5, bars, now: new Date('2026-12-10T10:35:05Z') });
@@ -649,5 +653,145 @@ describe('v6 conditional ADX/DI boundaries are unchanged (18 / 25, rising ×2, D
     expect(evaluateDmiRules(v6, 'LONG', rd([20, 19, 24.99], 30, 10))).toMatchObject({ pass: false, reason: 'ADX_NOT_RISING' });
     expect(evaluateDmiRules(v6, 'SHORT', rd([20, 21, 24.99], 30, 10))).toMatchObject({ pass: false, reason: 'DI_DIRECTION_MISMATCH' });
     expect(evaluateDmiRules(v6, 'SHORT', rd([30, 28, 25], 30, 10))).toMatchObject({ pass: true, range: 'AT_OR_ABOVE_UPPER', diRequired: false });
+  });
+});
+
+/* ───────────────────────── review: convention scope, decimals, independent Wilder DMI ───────────────────────── */
+
+const XAG = JSON.parse(readFileSync(new URL('./fixtures/bitunix_xagusdt_5m_20261210.json', import.meta.url), 'utf8')) as { rows: { time: string; open: string; high: string; low: string; close: string }[] };
+const xagCandles = (source: string): Candle[] => XAG.rows.map((r) => ({ openTime: new Date(Number(r.time)), open: r.open, high: r.high, low: r.low, close: r.close, closed: true, source }));
+const V6 = cond({ conditionalAdxLower: 18, conditionalAdxUpper: 25, requireAdxRising: true, adxRiseCount: 2, diConfirmationScope: 'CONDITIONAL_RANGE_ONLY', minimumDiDifference: 7 });
+const XAG_SIGNAL = new Date('2026-12-10T10:30:00Z');
+const xagWindow = (source = 'BITUNIX_PUBLIC') => {
+  const w = selectDmiWindow({ candles: xagCandles(source), signalBarOpen: XAG_SIGNAL, intervalMs: 300_000, bars: dmiWindowBars(V6), now: new Date('2026-12-10T10:35:05Z') });
+  if (!w.ok) throw new Error(JSON.stringify(w.problem));
+  return w;
+};
+
+describe('open-is-previous-close is a Bitunix convention only', () => {
+  it('the convention follows the candle source: BITUNIX_PUBLIC only', () => {
+    expect(candleOpenConventionFor('BITUNIX_PUBLIC')).toBe('BITUNIX_OPEN_IS_PREVIOUS_CLOSE');
+    for (const s of ['MEXC_PUBLIC', 'LIGHTER_PUBLIC', 'FIXTURE', '', null, undefined]) expect(candleOpenConventionFor(s)).toBe('STRICT');
+  });
+
+  it('the incident window is valid as Bitunix candles and rejected at 22:25 as any other source', () => {
+    const w = xagWindow();
+    expect(computeDmiReading(w.window, V6, w.prior).ok).toBe(true);
+    for (const source of ['MEXC_PUBLIC', 'LIGHTER_PUBLIC', 'FIXTURE']) {
+      const o = xagWindow(source);
+      expect(computeDmiReading(o.window, V6, o.prior)).toMatchObject({
+        ok: false,
+        problem: { reason: 'INDICATOR_DATA_INVALID', cause: 'CANDLE_OHLC_INVALID', detail: { rule: 'OPEN_OUTSIDE_RANGE', failingCandleOpen: '2026-12-09T22:25:00.000Z', open: '47.1', high: '47.09', previousClose: '47.1', openConvention: 'STRICT' } }
+      });
+    }
+  });
+
+  it('only the CONSECUTIVE previous close counts: a gap before the candle, or no prior candle, rejects it', () => {
+    const w = xagWindow();
+    const k = w.window.findIndex((c) => c.openTime.toISOString() === '2026-12-09T22:25:00.000Z');
+    // The candle as the FIRST of a window with no prior candle: nothing to verify the open against.
+    expect(computeDmiReading(w.window.slice(k), { ...V6, adxRiseCount: 0 }, null)).toMatchObject({ ok: false, problem: { detail: { rule: 'OPEN_OUTSIDE_RANGE', failingCandleOpen: '2026-12-09T22:25:00.000Z', previousClose: null } } });
+    // selectDmiWindow never hands over a non-consecutive prior: with 22:20 missing, 22:15 is not used.
+    const cs = xagCandles('BITUNIX_PUBLIC').filter((c) => c.openTime.toISOString() !== '2026-12-09T22:20:00.000Z');
+    const sel = selectDmiWindow({ candles: cs, signalBarOpen: new Date('2026-12-09T22:25:00Z'), intervalMs: 300_000, bars: 1, now: new Date('2026-12-10T10:35:05Z') });
+    expect(sel.ok && sel.prior).toBeNull();
+    expect(sel.ok && computeDmiReading(sel.window, { ...V6, diLength: 1, adxSmoothing: 1, adxRiseCount: 0 }, sel.prior)).toMatchObject({ ok: false, problem: { detail: { rule: 'OPEN_OUTSIDE_RANGE', previousClose: null } } });
+  });
+
+  it('exact decimal comparison: equal values in different notation match; values a double cannot tell apart do not', () => {
+    expect(sameDecimal('47.1', '47.100000000000')).toBe(true);
+    expect(sameDecimal('047.10', '47.1')).toBe(true);
+    // Both parse to the same IEEE double, but they are different prices.
+    expect(Number('45.470000000000000001') === Number('45.47')).toBe(true);
+    expect(sameDecimal('45.470000000000000001', '45.47')).toBe(false);
+    for (const bad of ['', 'abc', 'NaN', 'Infinity']) expect(sameDecimal(bad, '1')).toBe(false);
+    expect(sameDecimal(null, '1')).toBe(false);
+    // In the candle check: an open that differs from the previous close in the 18th digit is rejected.
+    const c = { open: '45.470000000000000001', high: '45.46', low: '45.40', close: '45.41' };
+    expect(checkCandleOhlc(c, '45.47', 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE')).toEqual({ ok: false, rule: 'OPEN_OUTSIDE_RANGE' });
+    expect(checkCandleOhlc({ ...c, open: '45.4700' }, '45.47', 'BITUNIX_OPEN_IS_PREVIOUS_CLOSE')).toEqual({ ok: true, openIsPreviousClose: true });
+  });
+});
+
+/**
+ * Independent Wilder DMI (J. Welles Wilder, New Concepts in Technical Trading Systems, 1978), written
+ * separately from wilderAdx in the textbook SUM form: TR14 = Σ first 14 TR, then TR14 − TR14/14 + TR;
+ * +DI = 100·(+DM14 / TR14); DX = 100·|+DI − −DI| / (+DI + −DI); ADX seed = mean of the first 14 DX,
+ * then (ADX·13 + DX) / 14. Same initialization as wilderAdx (first TR uses the second candle and the
+ * first candle's close), but a different arithmetic path, so agreement is not by construction.
+ */
+function textbookDmi(cs: { high: string; low: string; close: string }[], n: number, m: number) {
+  const H = cs.map((c) => parseFloat(c.high)), L = cs.map((c) => parseFloat(c.low)), C = cs.map((c) => parseFloat(c.close));
+  const tr: number[] = [], pdm: number[] = [], mdm: number[] = [];
+  for (let t = 1; t < cs.length; t++) {
+    tr.push(Math.max(H[t]! - L[t]!, Math.abs(H[t]! - C[t - 1]!), Math.abs(L[t]! - C[t - 1]!)));
+    const up = H[t]! - H[t - 1]!, dn = L[t - 1]! - L[t]!;
+    pdm.push(up > dn && up > 0 ? up : 0);
+    mdm.push(dn > up && dn > 0 ? dn : 0);
+  }
+  let tr14 = tr.slice(0, n).reduce((a, b) => a + b, 0), p14 = pdm.slice(0, n).reduce((a, b) => a + b, 0), m14 = mdm.slice(0, n).reduce((a, b) => a + b, 0);
+  const out: { candle: number; tr: number; plusDi: number; minusDi: number; dx: number; adx: number | null }[] = [];
+  const dxs: number[] = [];
+  let adx: number | null = null;
+  for (let k = n - 1; k < tr.length; k++) {
+    if (k > n - 1) {
+      tr14 = tr14 - tr14 / n + tr[k]!;
+      p14 = p14 - p14 / n + pdm[k]!;
+      m14 = m14 - m14 / n + mdm[k]!;
+    }
+    const plusDi = (100 * p14) / tr14, minusDi = (100 * m14) / tr14;
+    const dx = (100 * Math.abs(plusDi - minusDi)) / (plusDi + minusDi);
+    dxs.push(dx);
+    if (dxs.length === m) adx = dxs.reduce((a, b) => a + b, 0) / m;
+    else if (dxs.length > m) adx = (adx! * (m - 1) + dx) / m;
+    out.push({ candle: k + 1, tr: tr[k]!, plusDi, minusDi, dx, adx: dxs.length >= m ? adx : null });
+  }
+  return out;
+}
+
+describe('ADX/DI against an independent Wilder DMI on the exact incident window', () => {
+  const w = xagWindow();
+  const r = computeDmiReading(w.window, V6, w.prior);
+  const ref = textbookDmi(w.window, 14, 14);
+
+  it('same 170 candles, same initialization: ADX (signal, −1, −2), +DI and −DI agree to 1e-9', () => {
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const tail = ref.slice(-3);
+    for (const [k, v] of r.reading.adxSeries.entries()) expect(Math.abs(v - tail[k]!.adx!)).toBeLessThan(1e-9);
+    expect(Math.abs(r.reading.plusDi - tail[2]!.plusDi)).toBeLessThan(1e-9);
+    expect(Math.abs(r.reading.minusDi - tail[2]!.minusDi)).toBeLessThan(1e-9);
+    // And every point of the series, not only the tail.
+    const ours = wilderAdx(w.window, 14, 14);
+    for (const p of ref) {
+      expect(Math.abs(ours[p.candle]!.plusDi! - p.plusDi)).toBeLessThan(1e-9);
+      if (p.adx !== null) expect(Math.abs(ours[p.candle]!.adx! - p.adx)).toBeLessThan(1e-9);
+    }
+    // Recorded values (docs/ADX_ENTRY_FILTER.md): v6 Long passes on these candles.
+    expect([r.reading.adx.toFixed(2), r.reading.plusDi.toFixed(2), r.reading.minusDi.toFixed(2)]).toEqual(['22.25', '27.63', '13.77']);
+    expect(r.reading.adxSeries[0]! < r.reading.adxSeries[1]! && r.reading.adxSeries[1]! < r.reading.adxSeries[2]!).toBe(true);
+    expect(evaluateDmiRules(V6, 'LONG', r.reading)).toMatchObject({ pass: true, range: 'CONDITIONAL_RANGE', risingPassed: true, diResult: 'PASSED' });
+  });
+
+  it('first values: DI on the 15th candle (index 14), ADX on the 28th (index 27); the oldest compared ADX has 140 smoothing steps', () => {
+    const ours = wilderAdx(w.window, 14, 14);
+    expect(ours.findIndex((p) => p.plusDi !== null)).toBe(14);
+    expect(ours.findIndex((p) => p.adx !== null)).toBe(27);
+    expect(ref[0]!.candle).toBe(14);
+    expect(ref.find((p) => p.adx !== null)!.candle).toBe(27);
+    // 170 = 14 (DI seed after the first candle) + 14 (ADX seed) + 10 × 14 (stability) + 2 (rises)
+    expect(dmiWindowBars(V6)).toBe(170);
+    expect(169 - V6.adxRiseCount - 27).toBe(10 * 14);
+  });
+
+  it('true range keeps the jump between candles: 09 Dec 22:25 (open = previous close 47.1 above high 47.09) has TR 0.07, not H − L 0.06', () => {
+    const k = w.window.findIndex((c) => c.openTime.toISOString() === '2026-12-09T22:25:00.000Z');
+    const c = w.window[k]!;
+    expect([c.high, c.low, w.window[k - 1]!.close]).toEqual(['47.09', '47.03', '47.1']);
+    const p = ref.find((x) => x.candle === k)!;
+    expect(p.tr).toBeCloseTo(0.07, 12);
+    expect(Number(c.high) - Number(c.low)).toBeCloseTo(0.06, 12);
+    // wilderAdx uses the same TR: with a 1-candle DI length its smoothed TR is that candle's TR.
+    expect(wilderAdx([w.window[k - 1]!, c], 1, 1)[1]!.trRma).toBeCloseTo(0.07, 12);
   });
 });

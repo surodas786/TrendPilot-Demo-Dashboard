@@ -19,7 +19,7 @@ import {
 import type { Executor } from '../client';
 import { loadClosedCandles } from '../paper/market';
 import { adxSourceFor } from './adx';
-import { dmiRecoveryKey, dmiRecoveryStateOf } from './dmiRecoveryState';
+import { dmiRecoveryFetchState, dmiRecoveryKey, dmiRecoveryWaitsOf, type DmiRecoveryFetchState } from './dmiRecoveryState';
 
 /**
  * Trend strength and direction filter, FIXED / CONDITIONAL modes: candle loading, the shared market
@@ -133,23 +133,27 @@ export async function dmiGateFor(
   } catch (e) {
     res = { ok: false, reading: null, problem: { reason: 'INDICATOR_DATA_UNAVAILABLE', cause: 'NO_CANDLES', detail: { error: (e instanceof Error ? e.message : String(e)).slice(0, 200) } }, source: adxSourceFor(i.instrument.exchange) ?? 'UNRESOLVED', candleSource: null, cached: false };
   }
-  const rs = dmiRecoveryStateOf(dmiRecoveryKey({ instrumentId: i.instrument.id, interval: i.interval, signalBarOpen: i.signalBarOpen }));
+  const target = { instrumentId: i.instrument.id, interval: i.interval, signalBarOpen: i.signalBarOpen };
+  // Refetches: the durable record (all processes). Waits: this process's diagnostic count.
+  let rs: DmiRecoveryFetchState = { fetches: 0, lastFetchAtMs: null, persistent: false, lastFetchError: null };
+  rs = await dmiRecoveryFetchState(db, target).catch(() => rs);
+  const waits = dmiRecoveryWaitsOf(dmiRecoveryKey(target));
   const recovery: DmiRecoveryRecord = {
     outcome: dmiRecoveryOutcome({
       ok: res.ok,
       cause: res.problem?.cause ?? null,
-      waits: rs?.waits ?? 0,
-      fetches: rs?.fetches ?? 0,
-      persistent: rs?.persistent ?? false,
+      waits,
+      fetches: rs.fetches,
+      persistent: rs.persistent,
       barCloseAt: i.recovery?.barCloseAt ?? null,
       now: i.now,
       signalMaxAgeSeconds: i.recovery?.signalMaxAgeSeconds ?? null,
       retryMs: EMA_CANDLE_RETRY_MS
     }),
-    waits: rs?.waits ?? 0,
-    fetches: rs?.fetches ?? 0,
-    persistent: rs?.persistent ?? false,
-    lastFetchError: rs?.lastFetchError ?? null,
+    waits,
+    fetches: rs.fetches,
+    persistent: rs.persistent,
+    lastFetchError: rs.lastFetchError,
     signalAgeSeconds: i.recovery?.barCloseAt ? Math.round((i.now.getTime() - i.recovery.barCloseAt.getTime()) / 1000) : null
   };
   const base: Record<string, unknown> = {

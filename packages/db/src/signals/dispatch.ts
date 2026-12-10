@@ -1,5 +1,5 @@
 import { and, eq, inArray, lte, ne, or, isNull, sql } from 'drizzle-orm';
-import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, ENTRY_REASON_TEXT, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { claimNextJob, completeJob, enqueueJob, failJob, FenceLostError, type JobRow } from '../jobs';
 import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, strategyPackages, strategyVersions, users } from '../schema';
@@ -224,6 +224,29 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
           summary.entriesWaitingForCandle += 1;
           continue;
         }
+        // Freshness at approval. A retry run (the candle wait above) reuses the routing screen recorded by
+        // the first run, so the signal age is checked again here, at this run's time, against the pinned
+        // version's max age: an entry is never approved after the signal expired while it waited.
+        if (result.failed.includes('SIGNAL_STALE')) {
+          const ins = await tx
+            .insert(signalDecisions)
+            .values({
+              eventId: event.id,
+              ownerId: c.block.ownerId,
+              orderBlockId: c.block.id,
+              strategyVersionId: c.block.strategyVersionId,
+              step: ENTRY_STEP,
+              status: 'SKIPPED',
+              reason: 'SIGNAL_STALE',
+              detail: { side: result.side, reasonText: ENTRY_REASON_TEXT.SIGNAL_STALE, signalAgeSeconds: result.signalAgeSeconds, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds, strategyVersion: c.version.version, blockRevision: c.block.revision },
+              evaluatedAt: now,
+              correlationId: event.correlationId
+            })
+            .onConflictDoNothing({ target: [signalDecisions.eventId, signalDecisions.orderBlockId, signalDecisions.step] })
+            .returning({ id: signalDecisions.id });
+          if (ins.length) summary.entriesSkipped += 1;
+          continue;
+        }
         const entry = await evaluateAndReserveEntry(tx, { event, block: c.block, version: c.version, side: result.side, now });
         if (entry.status === 'ENTRY_APPROVED') summary.entriesApproved += 1;
         else summary.entriesSkipped += 1;
@@ -324,9 +347,13 @@ export async function processNextJob(
     const { eventId } = job.payload as { eventId: string };
     await refreshAdxForEvent(db, eventId, now);
     // Bounded candle recovery for pending ADX entries (market data only; never throws).
-    await recoverDmiForEvent(db, eventId, now);
+    const startedMs = Date.now();
+    const recovered = await recoverDmiForEvent(db, eventId, now);
+    // A refetch is a network call (up to the client's timeout): decide with the time it actually is
+    // now, so signal age, the candle wait and the max age are judged after the request, not before it.
+    const decideAt = recovered.some((r) => r.action === 'FETCHED' || r.action === 'FETCH_FAILED') ? new Date(now.getTime() + Math.max(0, Date.now() - startedMs)) : now;
     const summary = await db.transaction(async (tx) => {
-      const s = await dispatchSignalEvent(tx, eventId, now, opts.hooks);
+      const s = await dispatchSignalEvent(tx, eventId, decideAt, opts.hooks);
       // Fenced: if the lease expired and another worker reclaimed the job, this rolls back.
       await completeJob(tx, job);
       return s;
