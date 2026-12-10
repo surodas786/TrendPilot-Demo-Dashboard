@@ -29,6 +29,7 @@ export const DMI_FILTER_REASONS = [
   'ADX_NOT_RISING',
   'DI_DIRECTION_MISMATCH',
   'DI_EQUAL',
+  'DI_DIFFERENCE_BELOW_MINIMUM',
   'INDICATOR_DATA_UNAVAILABLE',
   'INDICATOR_DATA_INVALID'
 ] as const;
@@ -43,6 +44,7 @@ export const DMI_REASON_TEXT: Record<DmiFilterReason, string> = {
   ADX_NOT_RISING: 'ADX is in the conditional range but did not rise strictly on the required consecutive completed candles. New entry skipped; exits are unaffected.',
   DI_DIRECTION_MISMATCH: 'DI direction does not agree with the signal (Long needs +DI > −DI, Short needs −DI > +DI). New entry skipped; exits are unaffected.',
   DI_EQUAL: '+DI equals −DI on the signal candle, which confirms neither direction. New entry skipped; exits are unaffected.',
+  DI_DIFFERENCE_BELOW_MINIMUM: 'DI direction agrees with the signal, but the gap between +DI and −DI is smaller than the configured minimum DI difference. New entry skipped; exits are unaffected.',
   INDICATOR_DATA_UNAVAILABLE: 'The completed candles needed for ADX/DI on the signal candle were not available (missing signal candle, gap or not enough history). New entry skipped; exits are unaffected.',
   INDICATOR_DATA_INVALID: 'The candle data or indicator values for the signal candle were invalid (non-finite values, impossible OHLC or zero range). New entry skipped; exits are unaffected.'
 };
@@ -179,7 +181,22 @@ export interface DmiEvaluation {
   /** null when not required (still recorded as diAgreement for information). */
   diPassed: boolean | null;
   diAgreement: 'AGREES' | 'MISMATCH' | 'EQUAL';
+  /**
+   * Directional difference in the signal's favour: Long +DI − −DI, Short −DI − +DI (negative when DI
+   * points the other way). Always recorded; only compared with the minimum when DI is required.
+   */
+  diDifference: number;
+  /** The configured minimum DI difference (DI points). */
+  minimumDiDifference: number;
+  /**
+   * Outcome of the DI check: NOT_REQUIRED, PASSED, DIRECTION_MISMATCH, EQUAL, or INSUFFICIENT_GAP
+   * (direction agrees but the gap is below the minimum).
+   */
+  diResult: 'NOT_REQUIRED' | 'PASSED' | 'DIRECTION_MISMATCH' | 'EQUAL' | 'INSUFFICIENT_GAP';
 }
+
+/** Long: +DI − −DI; Short: −DI − +DI. Never an absolute value, so a wrong-direction DI is never accepted. */
+export const directionalDiDifference = (side: 'LONG' | 'SHORT', plusDi: number, minusDi: number) => (side === 'LONG' ? plusDi - minusDi : minusDi - plusDi);
 
 export function diAgreementOf(side: 'LONG' | 'SHORT', plusDi: number, minusDi: number): DmiEvaluation['diAgreement'] {
   if (plusDi === minusDi) return 'EQUAL';
@@ -190,7 +207,7 @@ export function diAgreementOf(side: 'LONG' | 'SHORT', plusDi: number, minusDi: n
 export const strictlyRising = (series: number[]) => series.length >= 2 && series.every((v, k) => k === 0 || v > series[k - 1]!);
 
 /** The rules of FIXED and CONDITIONAL mode on a valid reading. */
-export function evaluateDmiRules(s: Pick<AdxSettings, 'mode' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'requireAdxRising' | 'adxRiseCount' | 'diConfirmationScope'>, side: 'LONG' | 'SHORT', r: Pick<DmiReading, 'adx' | 'adxSeries' | 'plusDi' | 'minusDi'>): DmiEvaluation {
+export function evaluateDmiRules(s: Pick<AdxSettings, 'mode' | 'fixedAdxMinimum' | 'conditionalAdxLower' | 'conditionalAdxUpper' | 'requireAdxRising' | 'adxRiseCount' | 'diConfirmationScope'> & Partial<Pick<AdxSettings, 'minimumDiDifference'>>, side: 'LONG' | 'SHORT', r: Pick<DmiReading, 'adx' | 'adxSeries' | 'plusDi' | 'minusDi'>): DmiEvaluation {
   if (s.mode !== 'FIXED' && s.mode !== 'CONDITIONAL') throw new Error(`evaluateDmiRules: mode ${s.mode} is not a signal-candle mode.`);
   const failed: DmiBlockReason[] = [];
   const diAgreement = diAgreementOf(side, r.plusDi, r.minusDi);
@@ -219,13 +236,25 @@ export function evaluateDmiRules(s: Pick<AdxSettings, 'mode' | 'fixedAdxMinimum'
     range = 'AT_OR_ABOVE_UPPER';
     diRequired = scope === 'ALL_ENTRIES';
   }
+  const minimumDiDifference = s.minimumDiDifference ?? 0;
+  const diDifference = directionalDiDifference(side, r.plusDi, r.minusDi);
   let diPassed: boolean | null = null;
+  let diResult: DmiEvaluation['diResult'] = 'NOT_REQUIRED';
   if (diRequired) {
-    diPassed = diAgreement === 'AGREES';
-    if (diAgreement === 'EQUAL') failed.push('DI_EQUAL');
-    else if (diAgreement === 'MISMATCH') failed.push('DI_DIRECTION_MISMATCH');
+    // Direction first (strict), then the gap. Full precision: no rounding or tolerance.
+    if (diAgreement === 'EQUAL') {
+      diResult = 'EQUAL';
+      failed.push('DI_EQUAL');
+    } else if (diAgreement === 'MISMATCH') {
+      diResult = 'DIRECTION_MISMATCH';
+      failed.push('DI_DIRECTION_MISMATCH');
+    } else if (!(diDifference >= minimumDiDifference)) {
+      diResult = 'INSUFFICIENT_GAP';
+      failed.push('DI_DIFFERENCE_BELOW_MINIMUM');
+    } else diResult = 'PASSED';
+    diPassed = diResult === 'PASSED';
   }
-  return { pass: failed.length === 0, reason: failed[0] ?? 'FILTER_PASSED', failed, range, risingRequired, risingPassed, diRequired, diPassed, diAgreement };
+  return { pass: failed.length === 0, reason: failed[0] ?? 'FILTER_PASSED', failed, range, risingRequired, risingPassed, diRequired, diPassed, diAgreement, diDifference, minimumDiDifference, diResult };
 }
 
 /* ───────────────────────── readable explanation ───────────────────────── */
@@ -265,7 +294,18 @@ export function dmiReadable(i: { side: 'LONG' | 'SHORT'; settings: Pick<AdxSetti
             : `${adx} is at or above the fixed minimum ${s.fixedAdxMinimum}`;
   const parts: string[] = [];
   if (e.risingRequired) parts.push(e.risingPassed ? `ADX rose on ${riseWords(s.adxRiseCount)}` : `ADX did not rise for ${riseWords(s.adxRiseCount)}`);
-  if (e.diRequired) parts.push(e.diPassed ? di : `${di}${e.diAgreement === 'EQUAL' ? ' (equal DI confirms neither direction)' : ` (does not confirm ${who})`}`);
+  if (e.diRequired) {
+    const gapTh = e.minimumDiDifference > 0 ? ` (difference ${fmtIndicator(e.diDifference, [e.minimumDiDifference])}, minimum ${e.minimumDiDifference})` : '';
+    parts.push(
+      e.diResult === 'PASSED'
+        ? `${di}${gapTh}`
+        : e.diResult === 'EQUAL'
+          ? `${di} (equal DI confirms neither direction)`
+          : e.diResult === 'INSUFFICIENT_GAP'
+            ? `${di} agrees with ${who}, but the DI difference ${fmtIndicator(e.diDifference, [e.minimumDiDifference])} is below the minimum ${e.minimumDiDifference}`
+            : `${di} (does not confirm ${who})`
+    );
+  }
   if (e.pass) return `${who} entry passed filter: ${[where, ...parts].join(', ')}. Other entry checks still apply.`;
   return `${who} entry skipped: ${where}.${parts.length ? ` ${parts.join('. ')}.` : ''}`;
 }

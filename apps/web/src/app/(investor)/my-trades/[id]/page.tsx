@@ -52,7 +52,7 @@ export default async function TradeDetailPage({ params }: { params: Promise<{ id
         </p>
       )}
       <p className="text-xs text-muted" data-testid="exit-plan-version">
-        Exit plan: {t.exitPlan.source === 'ADMIN' ? `admin Common Exit Definition version ${t.exitPlan.adminVersion}` : "this order block's own plan"}
+        Exit plan: {t.exitPlan.label}
         {t.exitPlan.appliedAt ? ` (applied to this open position ${fmt(t.exitPlan.appliedAt)})` : ' (saved at entry)'}
       </p>
       {t.status !== 'CLOSED' && t.exitNotice && (

@@ -6,6 +6,7 @@ import {
   pgSequence,
   primaryKey,
   check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -192,6 +193,8 @@ export const strategyVersions = pgTable(
     adxRequireRising: boolean('adx_require_rising').notNull().default(true),
     adxRiseCount: integer('adx_rise_count').notNull().default(2),
     adxDiScope: text('adx_di_scope').$type<DiConfirmationScope>().notNull().default('OFF'),
+    /** Minimum directional DI difference in DI points (migration 0045). 0 = direction check only. */
+    adxMinDiDifference: numeric('adx_min_di_difference', { precision: 5, scale: 2 }).notNull().default('0'),
     oppositePolicy: oppositePolicy('opposite_policy').notNull().default('KEEP_OPEN'),
     signalMaxAgeSeconds: integer('signal_max_age_seconds').notNull().default(120),
     maxPriceDeviationPct: numeric('max_price_deviation_pct', { precision: 10, scale: 4 }).notNull().default('0.5'),
@@ -960,6 +963,13 @@ export const positions = pgTable(
     /** Which exit plan the position uses: its block's own (CUSTOM) or an admin Common Exit Definition version. */
     exitPlanSource: text('exit_plan_source').notNull().default('CUSTOM'),
     exitPlanAdminVersion: integer('exit_plan_admin_version'),
+    /**
+     * Source ADMIN: GLOBAL or PAIR (migration 0046). NULL on CUSTOM positions and on ADMIN positions
+     * opened before 0046, which came from the global definition (read as GLOBAL).
+     */
+    exitPlanAdminScope: text('exit_plan_admin_scope').$type<'GLOBAL' | 'PAIR'>(),
+    /** Pair override version (scope PAIR), else NULL. The pair is the position's own instrument. */
+    exitPlanPairVersion: integer('exit_plan_pair_version'),
     /** Set when an admin revision was applied to this open position ("Apply to existing linked positions"). */
     exitPlanAppliedAt: timestamp('exit_plan_applied_at', { withTimezone: true }),
     realizedPnlUsdt: money('realized_pnl_usdt').notNull().default('0'),
@@ -1011,6 +1021,10 @@ export const positions = pgTable(
     check('positions_trailing_target_status_valid', sql`${t.trailingTargetStatus} IS NULL OR ${t.trailingTargetStatus} IN ('PENDING', 'REQUESTED', 'DONE', 'SKIPPED', 'CANCELLED')`),
     check('positions_trailing_cycle_valid', sql`${t.trailingCycle} >= 0 AND ${t.trailingCycleFilled} >= 0 AND (${t.trailingCycleContracts} IS NULL OR ${t.trailingCycleFilled} <= ${t.trailingCycleContracts})`),
     check('positions_exit_plan_source_valid', sql`${t.exitPlanSource} IN ('CUSTOM', 'ADMIN')`),
+    check(
+      'positions_exit_plan_admin_scope_valid',
+      sql`(${t.exitPlanAdminScope} IS NULL OR (${t.exitPlanSource} = 'ADMIN' AND ${t.exitPlanAdminScope} IN ('GLOBAL', 'PAIR'))) AND ((coalesce(${t.exitPlanAdminScope}, '') = 'PAIR') = (${t.exitPlanPairVersion} IS NOT NULL))`
+    ),
     check('positions_trailing_kind_valid', sql`${t.trailingKind} IN ('TAKE_PROFIT', 'STOP')`),
     check('positions_exchange_close_state_valid', sql`${t.exchangeCloseState} IS NULL OR ${t.exchangeCloseState} IN ('FILLS_PENDING')`),
     check('positions_trailing_alloc_valid', sql`${t.trailingFilledContracts} >= 0 AND (${t.trailingPlannedContracts} IS NULL OR ${t.trailingFilledContracts} <= ${t.trailingPlannedContracts})`)
@@ -1751,6 +1765,39 @@ export const commonExitDefinitions = pgTable(
     uniqueIndex('common_exit_definitions_version_key').on(t.version),
     check('common_exit_definitions_scope_valid', sql`${t.scope} IN ('FUTURE_ENTRIES', 'EXISTING_POSITIONS')`),
     check('common_exit_definitions_version_positive', sql`${t.version} > 0`)
+  ]
+);
+
+/**
+ * Admin → Common Exit Definition, pair-specific overrides (migration 0046): append-only revisions per
+ * (exchange, symbol) — the instruments' unique contract key. The latest revision of a pair decides:
+ * enabled → its plan, otherwise the global definition. plan is kept (for review) when disabled.
+ */
+export const commonExitPairOverrides = pgTable(
+  'common_exit_pair_overrides',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    exchange: text('exchange').notNull(),
+    symbol: text('symbol').notNull(),
+    version: integer('version').notNull(),
+    enabled: boolean('enabled').notNull(),
+    /** commonExitDefinitionSchema; required when enabled. */
+    plan: jsonb('plan'),
+    changes: jsonb('changes').notNull(),
+    scope: text('scope').notNull(),
+    note: text('note'),
+    applyResult: jsonb('apply_result'),
+    authorId: uuid('author_id')
+      .notNull()
+      .references(() => users.id),
+    publishedAt: timestamp('published_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [
+    uniqueIndex('common_exit_pair_overrides_pair_version_key').on(t.exchange, t.symbol, t.version),
+    foreignKey({ name: 'common_exit_pair_overrides_instrument_fk', columns: [t.exchange, t.symbol], foreignColumns: [instruments.exchange, instruments.symbol] }),
+    check('common_exit_pair_overrides_version_positive', sql`${t.version} > 0`),
+    check('common_exit_pair_overrides_scope_valid', sql`${t.scope} IN ('FUTURE_ENTRIES', 'EXISTING_POSITIONS')`),
+    check('common_exit_pair_overrides_plan_when_enabled', sql`NOT ${t.enabled} OR ${t.plan} IS NOT NULL`)
   ]
 );
 

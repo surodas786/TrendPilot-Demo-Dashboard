@@ -40,7 +40,7 @@ import type { SimFill, SimResult, VenueDiagnostics } from './simulator';
 import { lighterLiveRefusalFor, liveEntryEligibility, resolveAccountVenue, type LiveEligibility } from '../live/liveMode';
 import type { ExecutionVenue } from '../venue/types';
 import { requestExit } from './exits';
-import { effectiveExitPlan, latestCommonExit } from '../repos/commonExit';
+import { effectiveExitPlan, resolveAdminExit } from '../repos/commonExit';
 import type { EffectiveExitPlanDto } from '@trendpilot/domain';
 import { newClientOrderId } from './clientOrderId';
 import { makerSupportForAccount } from '../live/makerAvailability';
@@ -89,9 +89,15 @@ const UNRESOLVED = ['INTENT', 'SUBMITTING', 'ACKNOWLEDGED', 'PARTIALLY_FILLED', 
 export const EXIT_RULES_VERSION = 'V3';
 export const EXIT_RULES_V2 = 'V2';
 
-/** The exit plan an entry of this block uses now: its own, or the latest admin rule while synced. */
+/**
+ * The exit plan an entry of this block uses now: its own, or — while synced — the admin definition
+ * of the block's OWN exchange and trading pair (its enabled pair override, else the global rule).
+ * The pair is the block's instrument row (exchange, symbol), never a text match on the symbol.
+ */
 export async function effectiveExitFor(tx: Executor, block: BlockRow): Promise<EffectiveExitPlanDto> {
-  return effectiveExitPlan(block, block.syncAdminExit ? await latestCommonExit(tx) : null);
+  if (!block.syncAdminExit) return effectiveExitPlan(block, null);
+  const [inst] = await tx.select({ exchange: instruments.exchange, symbol: instruments.symbol }).from(instruments).where(eq(instruments.id, block.instrumentId));
+  return effectiveExitPlan(block, inst ? await resolveAdminExit(tx, inst) : null);
 }
 
 export const windowOf = (b: Pick<BlockRow, 'tradingWindowStart' | 'tradingWindowEnd'>): TradingWindow | null =>
@@ -106,7 +112,7 @@ function snapshotOf(block: BlockRow, version: VersionRow, side: 'LONG' | 'SHORT'
   return {
     exitRules: EXIT_RULES_VERSION,
     takeProfitSide: side,
-    exitPlan: { source: exit.source, adminVersion: exit.adminVersion },
+    exitPlan: { source: exit.source, adminScope: exit.adminScope, adminVersion: exit.adminVersion, pairVersion: exit.pairVersion, pair: exit.pair },
     block: {
       id: block.id,
       revision: block.revision,
@@ -649,7 +655,7 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
     const sizing = cur!.sizing as { liquidationEstimate: string };
     const snap = cur!.settingsSnapshot as {
       exitRules?: string;
-      exitPlan?: { source: 'CUSTOM' | 'ADMIN'; adminVersion: number | null };
+      exitPlan?: { source: 'CUSTOM' | 'ADMIN'; adminScope?: 'GLOBAL' | 'PAIR' | null; adminVersion: number | null; pairVersion?: number | null };
       block: { takeProfit: ExitPlanTp & { allocationPct?: string }; trailing?: ExitPlanTrailing; trailingSide?: ExitPlanTrailingSide };
       strategyVersion: { id: string };
     };
@@ -675,7 +681,18 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
       : tr?.enabled && tr.distancePct
         ? trailingAtEntry(side, f.price, tr, inst!.priceTick, now, plan.trailingContracts)
         : {};
-    const exitPlanCols = v3 && snap.exitPlan ? { exitPlanSource: snap.exitPlan.source, exitPlanAdminVersion: snap.exitPlan.adminVersion } : {};
+    // The admin definition the entry resolved (global or this pair's override) is recorded with the
+    // position; snapshots taken before 0046 carry no scope and came from the global definition.
+    const adminScope = snap.exitPlan?.source === 'ADMIN' ? (snap.exitPlan.adminScope ?? 'GLOBAL') : null;
+    const exitPlanCols =
+      v3 && snap.exitPlan
+        ? {
+            exitPlanSource: snap.exitPlan.source,
+            exitPlanAdminScope: adminScope,
+            exitPlanAdminVersion: adminScope === 'PAIR' ? null : snap.exitPlan.adminVersion,
+            exitPlanPairVersion: adminScope === 'PAIR' ? (snap.exitPlan.pairVersion ?? null) : null
+          }
+        : {};
 
     // EXE-03: verify the venue's resting stop against the filled exposure. Never trust the ack alone.
     const prot = await venue.inspectProtection(sim.stop.orderId, cur!.instrumentId);

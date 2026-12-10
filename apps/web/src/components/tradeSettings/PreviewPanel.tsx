@@ -7,7 +7,7 @@ import { StatusPill } from '../ui/StatusPill';
 
 export type PreviewResult = OrderPreview & {
   instrument: { symbol: string; exchangeSymbol: string; fixtureLabel: string | null; exchange?: string; quoteCurrency?: string };
-  exitPlan?: { source: 'CUSTOM' | 'ADMIN'; adminVersion: number | null };
+  exitPlan?: { source: 'CUSTOM' | 'ADMIN'; adminScope?: 'GLOBAL' | 'PAIR' | null; adminVersion: number | null; pairVersion?: number | null; pair?: { exchange: string; symbol: string } | null; label?: string };
   partialExitProtection?: { verified: boolean; limitation: string | null };
 };
 
@@ -102,7 +102,11 @@ export function PreviewPanel({ preview }: { preview: PreviewResult }) {
           </div>
         ))}
       </div>
-      {preview.exitPlan?.source === 'ADMIN' && <p className="text-xs text-muted">Exits from the admin Common Exit Definition version {preview.exitPlan.adminVersion}.</p>}
+      {preview.exitPlan?.source === 'ADMIN' && (
+        <p className="text-xs text-muted" data-testid="preview-exit-source">
+          Exits from the {preview.exitPlan.label ?? `admin Common Exit Definition version ${preview.exitPlan.adminVersion}`}.
+        </p>
+      )}
       {preview.partialExitProtection && !preview.partialExitProtection.verified && (
         <p className="text-xs text-warn" data-testid="preview-protection">
           Partial exits not verified as protected: {preview.partialExitProtection.limitation}

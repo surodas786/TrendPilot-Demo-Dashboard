@@ -183,6 +183,7 @@ type AdxVersionColumns = Pick<
   | 'adxRequireRising'
   | 'adxRiseCount'
   | 'adxDiScope'
+  | 'adxMinDiDifference'
 >;
 
 /**
@@ -203,6 +204,7 @@ export function adxSettingsOfVersion(v: AdxVersionColumns): AdxSettings {
     requireAdxRising: v.adxRequireRising,
     adxRiseCount: v.adxRiseCount,
     diConfirmationScope: v.adxDiScope,
+    minimumDiDifference: Number(v.adxMinDiDifference),
     activationThreshold: Number(v.adxActivationThreshold),
     blockingThreshold: Number(v.adxBlockingThreshold),
     confirmationBars: v.adxConfirmationBars,
@@ -229,7 +231,8 @@ const adxColumns = (a: AdxSettings | undefined) => {
     adxConditionalUpper: String(s.conditionalAdxUpper),
     adxRequireRising: s.requireAdxRising,
     adxRiseCount: s.adxRiseCount,
-    adxDiScope: s.diConfirmationScope
+    adxDiScope: s.diConfirmationScope,
+    adxMinDiDifference: String(s.minimumDiDifference)
   };
 };
 

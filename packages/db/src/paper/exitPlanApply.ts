@@ -47,7 +47,17 @@ export interface ExitPlanApplyOutcome {
   warnings: string[];
 }
 
-export async function applyExitPlanToPosition(tx: Executor, positionId: string, plan: ExitPlanSettings, o: { version: number; now: Date; dryRun?: boolean; lastPrice?: string | null }): Promise<ExitPlanApplyOutcome> {
+/**
+ * `version` + `scope` identify the admin definition applied: GLOBAL (the global Common Exit
+ * Definition version) or PAIR (the version of the position's own pair override, migration 0046).
+ */
+export async function applyExitPlanToPosition(
+  tx: Executor,
+  positionId: string,
+  plan: ExitPlanSettings,
+  o: { version: number; scope?: 'GLOBAL' | 'PAIR'; now: Date; dryRun?: boolean; lastPrice?: string | null }
+): Promise<ExitPlanApplyOutcome> {
+  const scope = o.scope ?? 'GLOBAL';
   const [p] = await tx.select().from(positions).where(eq(positions.id, positionId)).for(o.dryRun ? 'share' : 'update');
   const side = (p?.side ?? 'LONG') as 'LONG' | 'SHORT';
   const out: ExitPlanApplyOutcome = { positionId, ownerId: p?.ownerId ?? '', orderBlockId: p?.orderBlockId ?? '', side, status: o.dryRun ? 'WOULD_APPLY' : 'APPLIED', changes: [], kept: [], warnings: [] };
@@ -199,9 +209,11 @@ export async function applyExitPlanToPosition(tx: Executor, positionId: string, 
     .set({
       ...trailingSet,
       exitPlanSource: 'ADMIN',
-      exitPlanAdminVersion: o.version,
+      exitPlanAdminScope: scope,
+      exitPlanAdminVersion: scope === 'GLOBAL' ? o.version : null,
+      exitPlanPairVersion: scope === 'PAIR' ? o.version : null,
       exitPlanAppliedAt: o.now,
-      settingsSnapshot: sql`${positions.settingsSnapshot} || ${JSON.stringify({ exitPlanApplied: { version: o.version, appliedAt: o.now.toISOString(), takeProfit: tp, trailingSide: tr } })}::jsonb`,
+      settingsSnapshot: sql`${positions.settingsSnapshot} || ${JSON.stringify({ exitPlanApplied: { scope, version: o.version, appliedAt: o.now.toISOString(), takeProfit: tp, trailingSide: tr } })}::jsonb`,
       updatedAt: sql`now()`
     })
     .where(eq(positions.id, p.id));

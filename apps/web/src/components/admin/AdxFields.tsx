@@ -31,6 +31,8 @@ export interface AdxFormValues {
   requireAdxRising: boolean;
   adxRiseCount: string;
   diConfirmationScope: DiConfirmationScope;
+  /** DI points; shown only while DI confirmation is on (kept and validated while hidden). */
+  minimumDiDifference: string;
   /** LEGACY_HYSTERESIS only (shown read-only-ish for versions that already use it). */
   activationThreshold: string;
   blockingThreshold: string;
@@ -49,6 +51,7 @@ export const adxFormFrom = (s?: AdxSettings | null): AdxFormValues => {
     requireAdxRising: d.requireAdxRising,
     adxRiseCount: String(d.adxRiseCount),
     diConfirmationScope: d.diConfirmationScope,
+    minimumDiDifference: String(d.minimumDiDifference),
     activationThreshold: String(d.activationThreshold),
     blockingThreshold: String(d.blockingThreshold),
     confirmationBars: String(d.confirmationBars)
@@ -69,6 +72,7 @@ export const adxBodyOf = (f: AdxFormValues) => ({
   requireAdxRising: f.requireAdxRising,
   adxRiseCount: num(f.adxRiseCount),
   diConfirmationScope: f.diConfirmationScope,
+  minimumDiDifference: num(f.minimumDiDifference),
   activationThreshold: num(f.activationThreshold),
   blockingThreshold: num(f.blockingThreshold),
   confirmationBars: num(f.confirmationBars),
@@ -182,6 +186,18 @@ export function AdxFields({
               hint={m === 'FIXED' ? '"Only in the conditional range" does not apply to Fixed mode, which has no conditional range.' : undefined}
               error={err('diConfirmationScope')}
             />
+          )}
+          {(m === 'FIXED' || m === 'CONDITIONAL') && value.diConfirmationScope !== 'OFF' && (
+            <div className="grid gap-3 sm:grid-cols-2 sm:items-start">
+              <TextField
+                label="Minimum DI difference"
+                inputMode="decimal"
+                value={value.minimumDiDifference}
+                onChange={(v) => set({ minimumDiDifference: v })}
+                error={err('minimumDiDifference')}
+                hint="DI points (not %), 0–100. Long needs +DI − −DI ≥ this; Short needs −DI − +DI ≥ this. 0 = direction only."
+              />
+            </div>
           )}
           <ul className="list-disc space-y-0.5 pl-5 text-xs text-muted" data-testid="adx-help">
             {DMI_HELP_TEXT.map((t) => (

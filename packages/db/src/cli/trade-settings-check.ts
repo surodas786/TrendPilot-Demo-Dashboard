@@ -14,7 +14,7 @@ import { isPaperExchange, liveUnavailableReason } from '@trendpilot/domain';
 import { createDb } from '../client';
 import { loadRootEnv, requireEnv } from '../env';
 import { listPublishedInstruments, listPublishedVersions } from '../repos/catalog';
-import { latestCommonExit } from '../repos/commonExit';
+import { latestCommonExit, latestPairOverrides } from '../repos/commonExit';
 import { exchangeConnections, orderBlocks, users } from '../schema';
 
 loadRootEnv();
@@ -89,6 +89,12 @@ try {
         );
       }
       console.log(`\n## Common Exit Definition: ${admin ? `version ${admin.version} published ${admin.publishedAt}` : 'none published (Sync Admin Setting cannot be turned on)'}`);
+      const pairOverrides = await latestPairOverrides(tx);
+      console.log(
+        pairOverrides.length
+          ? `Pair overrides (latest revision each):\n${pairOverrides.map((o) => `  ${o.exchange} ${o.symbol}: v${o.version} ${o.enabled ? 'CUSTOMIZED (used by synced blocks of this pair)' : 'use global defaults'} · ${o.publishedAt}`).join('\n')}`
+          : 'Pair overrides: none (every pair follows the global definition).'
+      );
     },
     { accessMode: 'read only' }
   );

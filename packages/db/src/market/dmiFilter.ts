@@ -112,6 +112,7 @@ export async function dmiGateFor(
     adxSmoothing: s.adxSmoothing,
     ...(s.mode === 'FIXED' ? { fixedAdxMinimum: s.fixedAdxMinimum } : { conditionalAdxLower: s.conditionalAdxLower, conditionalAdxUpper: s.conditionalAdxUpper, requireAdxRising: s.requireAdxRising, adxRiseCount: s.adxRiseCount }),
     diConfirmationScope: s.diConfirmationScope,
+    minimumDiDifference: s.minimumDiDifference,
     timeframeMode: s.timeframeMode
   };
   // FIXED mode does not use the rising check, but the window includes adxRiseCount anyway so one
@@ -181,6 +182,11 @@ export async function dmiGateFor(
     diRequired: e.diRequired,
     diPassed: e.diPassed,
     diAgreement: e.diAgreement,
+    // DI confirmation evidence: directional difference (Long +DI − −DI, Short −DI − +DI), the configured
+    // minimum (DI points) and the outcome, so a direction mismatch is distinguishable from a too-small gap.
+    diDifference: round(e.diDifference),
+    minimumDiDifference: e.minimumDiDifference,
+    diResult: e.diResult,
     windowStart: r.windowStart,
     windowEnd: r.windowEnd,
     cachedReading: res.cached,

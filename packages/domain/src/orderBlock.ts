@@ -463,8 +463,17 @@ export function assertModeAllowed(mode: Mode): void {
  */
 export interface EffectiveExitPlanDto extends ExitPlanSettings {
   source: 'CUSTOM' | 'ADMIN';
-  /** Admin rule version in use (source ADMIN), else null. */
+  /**
+   * Source ADMIN only: GLOBAL = the global Common Exit Definition; PAIR = the pair-specific override
+   * of this block's exchange and trading pair (migration 0046). null for CUSTOM.
+   */
+  adminScope: AdminExitScope | null;
+  /** Global admin rule version in use (source ADMIN, scope GLOBAL), else null. */
   adminVersion: number | null;
+  /** Pair override version in use (source ADMIN, scope PAIR), else null. */
+  pairVersion: number | null;
+  /** The exchange and trading pair whose override is in use (scope PAIR), else null. */
+  pair: { exchange: string; symbol: string } | null;
   adminPublishedAt: string | null;
   /** Sync is on but no Common Exit Definition is published: the custom plan applies meanwhile. */
   adminUnavailable?: boolean;
@@ -612,6 +621,54 @@ export const commonExitDefinitionSchema = z
   .superRefine((s, ctx) => refineExitPlan(s, (path, message) => ctx.addIssue({ code: 'custom', path, message })));
 
 export type CommonExitDefinition = z.output<typeof commonExitDefinitionSchema>;
+
+/* ───────────────────────── pair-specific overrides (migration 0046) ───────────────────────── */
+
+/** Which admin definition an ADMIN exit plan came from. */
+export const ADMIN_EXIT_SCOPES = ['GLOBAL', 'PAIR'] as const;
+export type AdminExitScope = (typeof ADMIN_EXIT_SCOPES)[number];
+
+/**
+ * Publishes a revision of one pair's override. The pair is identified by exchange and canonical
+ * trading pair (instruments.exchange + instruments.symbol, the platform's unique contract key), never
+ * by matching text inside a symbol. enabled = false means "Use global defaults": the pair follows the
+ * global Common Exit Definition; a plan may still be stored for review and later re-enabling.
+ */
+export const commonExitPairPublishSchema = z
+  .object({
+    exchange: z.string().trim().min(1, 'Choose the exchange.').max(32),
+    symbol: z.string().trim().min(1, 'Choose the trading pair.').max(64),
+    enabled: z.boolean({ error: 'Choose Use global defaults or Customize this pair.' }),
+    /** Required when enabled; optional (kept for review) when not. */
+    plan: z.unknown().optional(),
+    scope: z.enum(['FUTURE_ENTRIES', 'EXISTING_POSITIONS']).default('FUTURE_ENTRIES'),
+    /** The pair revision the admin edited (optimistic concurrency, per pair). null = first publish for this pair. */
+    expectedVersion: z.number().int().nonnegative().nullable(),
+    note: z.string().trim().max(500).optional()
+  })
+  .strict();
+
+/** The admin definition a pair resolves to (its enabled override, else the global rule), as shown to investors. */
+export interface AdminExitView {
+  scope: AdminExitScope;
+  plan: CommonExitDefinition;
+  /** Global version (scope GLOBAL), else null. */
+  version: number | null;
+  /** Pair override version (scope PAIR), else null. */
+  pairVersion: number | null;
+  pair: { exchange: string; symbol: string } | null;
+  publishedAt: string;
+}
+
+/** "Exchange PAIR" (e.g. "BITUNIX XAUUSDT"), the identity shown to administrators and investors. */
+export const pairKeyLabel = (p: { exchange: string; symbol: string }) => `${p.exchange} ${p.symbol}`;
+
+/** Human-readable source of an exit plan, shared by investor and admin screens. */
+export function exitPlanSourceLabel(e: { source: 'CUSTOM' | 'ADMIN'; adminScope?: AdminExitScope | null; adminVersion: number | null; pairVersion?: number | null; pair?: { exchange: string; symbol: string } | null }): string {
+  if (e.source === 'CUSTOM') return "this order block's own exit plan";
+  if (e.adminScope === 'PAIR') return `admin Common Exit Definition for ${e.pair ? pairKeyLabel(e.pair) : 'this pair'} (pair version ${e.pairVersion ?? '?'})`;
+  return `admin Common Exit Definition (global version ${e.adminVersion ?? '?'})`;
+}
 
 /** Where a published admin revision applies. */
 export const EXIT_APPLY_SCOPES = ['FUTURE_ENTRIES', 'EXISTING_POSITIONS'] as const;

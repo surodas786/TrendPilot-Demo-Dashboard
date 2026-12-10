@@ -316,6 +316,20 @@
       "when": 1796428800000,
       "tag": "0044_m34_adx_di_modes",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1796515200000,
+      "tag": "0045_m35_adx_min_di_difference",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1796601600000,
+      "tag": "0046_m36_common_exit_pair_overrides",
+      "breakpoints": true
     }
   ]
 }

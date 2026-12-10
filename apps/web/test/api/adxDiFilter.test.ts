@@ -13,6 +13,7 @@ import * as resume from '@/app/v1/me/order-blocks/[id]/resume/route';
 import * as packagesApi from '@/app/v1/admin/strategy-packages/route';
 import * as versionsApi from '@/app/v1/admin/strategy-packages/[id]/versions/route';
 import * as publishApi from '@/app/v1/admin/strategy-versions/[id]/publish/route';
+import * as versionApi from '@/app/v1/admin/strategy-versions/[id]/route';
 import * as observationApi from '@/app/v1/admin/strategy-versions/[id]/adx-observation/route';
 import * as signalsApi from '@/app/v1/me/signals/route';
 import { setTestClock } from '@/server/clock';
@@ -102,6 +103,14 @@ const decisionOf = async (eventId: string, blockId: string, step: 'ENTRY_V1' | '
   (await direct.db.select().from(schema.signalDecisions).where(and(eq(schema.signalDecisions.eventId, eventId), eq(schema.signalDecisions.orderBlockId, blockId), eq(schema.signalDecisions.step, step))))[0];
 const positionsOf = async (email: string) => direct.db.select().from(schema.positions).where(eq(schema.positions.ownerId, await userId(email))).orderBy(schema.positions.openedAt);
 const intents = () => direct.db.select().from(schema.orderIntents);
+/** Deletes the package's open draft, if any (one draft per package). */
+async function discardDraft() {
+  const pkg = (await call(packagesApi.GET, { path: '/x', cookie: cookies.admin })).body.items.find((p: any) => p.versions.some((v: any) => v.id === VERSION));
+  for (const v of pkg.versions.filter((x: any) => !x.publishedAt)) {
+    const r = await call(versionApi.DELETE, { method: 'DELETE', path: '/x', cookie: cookies.admin, params: { id: v.id }, ifMatch: v.revision });
+    expect(r.status, JSON.stringify(r.body)).toBe(204);
+  }
+}
 const pkgIdOf = async () => (await call(packagesApi.GET, { path: '/x', cookie: cookies.admin })).body.items.find((p: any) => p.versions.some((v: any) => v.id === VERSION)).id as string;
 
 beforeAll(() => {
@@ -191,6 +200,55 @@ describe('settings: save, reload, publish, assign; migration compatibility', () 
     await expect(direct.db.execute(sql`UPDATE strategy_versions SET adx_conditional_lower = 30 WHERE id = ${ok.body.id}`)).rejects.toThrow();
     await expect(direct.db.execute(sql`UPDATE strategy_versions SET adx_mode = 'OFF' WHERE id = ${ok.body.id}`)).rejects.toThrow(); // adx_enabled must match
     await expect(direct.db.execute(sql`UPDATE strategy_versions SET adx_smoothing = 30 WHERE id = ${ok.body.id}`)).rejects.toThrow(); // > 20 in FIXED
+  });
+
+  it('minimum DI difference: existing rows migrate to 0; save, edit, reload and publish keep the value', async () => {
+    const [v] = await direct.db.select().from(schema.strategyVersions).where(eq(schema.strategyVersions.id, VERSION));
+    expect(Number(v!.adxMinDiDifference)).toBe(0);
+    const dto = (await call(packagesApi.GET, { path: '/x', cookie: cookies.admin })).body.items.flatMap((p: any) => p.versions).find((x: any) => x.id === VERSION);
+    expect(dto.adxFilter.minimumDiDifference).toBe(0);
+    // Re-running 0045 is a no-op (constant default, constraint replaced).
+    const file = readFileSync(new URL('../../../../packages/db/migrations/0045_m35_adx_min_di_difference.sql', import.meta.url), 'utf8');
+    for (let i = 0; i < 2; i++) for (const stmt of file.split('--> statement-breakpoint')) if (stmt.replace(/--.*$/gm, '').trim()) await direct.db.execute(sql.raw(stmt));
+
+    const pkgId = await pkgIdOf();
+    await discardDraft();
+    // An older client that does not send the field gets 0 (unchanged behaviour).
+    const old = await call(versionsApi.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: pkgId }, body: { ...PAPER_TEMPLATE, instrumentIds: [BTC], adxFilter: CONDITIONAL } });
+    expect(old.status, JSON.stringify(old.body)).toBe(201);
+    expect(old.body.adxFilter.minimumDiDifference).toBe(0);
+    await discardDraft();
+
+    const d = await call(versionsApi.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: pkgId }, body: { ...PAPER_TEMPLATE, instrumentIds: [BTC], adxFilter: { ...CONDITIONAL, diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 2.75 } } });
+    expect(d.status, JSON.stringify(d.body)).toBe(201);
+    expect(d.body.adxFilter).toMatchObject({ diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 2.75 });
+    const [row] = await direct.db.select().from(schema.strategyVersions).where(eq(schema.strategyVersions.id, d.body.id));
+    expect(Number(row!.adxMinDiDifference)).toBe(2.75);
+    // Edit the draft, then reload it from the list.
+    const e = await call(versionApi.PATCH, { method: 'PATCH', path: '/x', cookie: cookies.admin, params: { id: d.body.id }, ifMatch: d.body.revision, body: { ...PAPER_TEMPLATE, instrumentIds: [BTC], adxFilter: { ...FIXED, diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 0.5 } } });
+    expect(e.status, JSON.stringify(e.body)).toBe(200);
+    const reloaded = (await call(packagesApi.GET, { path: '/x', cookie: cookies.admin })).body.items.flatMap((p: any) => p.versions).find((x: any) => x.id === d.body.id);
+    expect(reloaded.adxFilter).toMatchObject({ mode: 'FIXED', diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: 0.5 });
+    const pub = await call(publishApi.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: d.body.id }, ifMatch: e.body.revision });
+    expect(pub.status, JSON.stringify(pub.body)).toBe(200);
+    expect(pub.body.adxFilter.minimumDiDifference).toBe(0.5);
+    // Published = immutable, including this column.
+    await expect(direct.db.execute(sql`UPDATE strategy_versions SET adx_min_di_difference = 1 WHERE id = ${d.body.id}`)).rejects.toThrow();
+  });
+
+  it('minimum DI difference: invalid values are rejected by the API and the database', async () => {
+    const pkgId = await pkgIdOf();
+    const draft = (adxFilter: unknown) => call(versionsApi.POST, { method: 'POST', path: '/x', cookie: cookies.admin, params: { id: pkgId }, body: { ...PAPER_TEMPLATE, instrumentIds: [BTC], adxFilter } });
+    for (const bad of [-1, -0.01, 100.01, 1.234, '3', null, true]) {
+      const r = await draft({ ...CONDITIONAL, minimumDiDifference: bad });
+      expect(r.status, JSON.stringify(bad)).toBe(400);
+      expect(JSON.stringify(r.body), JSON.stringify(bad)).toContain('minimumDiDifference');
+    }
+    await discardDraft();
+    const ok = await draft({ ...CONDITIONAL, minimumDiDifference: 100 });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+    await expect(direct.db.execute(sql`UPDATE strategy_versions SET adx_min_di_difference = 100.01 WHERE id = ${ok.body.id}`)).rejects.toThrow();
+    await expect(direct.db.execute(sql`UPDATE strategy_versions SET adx_min_di_difference = -1 WHERE id = ${ok.body.id}`)).rejects.toThrow();
   });
 
   it('investors can never edit strategy or observation settings (admin only)', async () => {
@@ -402,6 +460,88 @@ describe('exits never depend on the filter; reversal opening leg is evaluated in
     }
     const [p] = await direct.db.select().from(schema.positions).where(eq(schema.positions.id, open!.id));
     expect(p!.status).toBe('CLOSED');
+  });
+});
+
+/* ═════════════════════════ minimum DI difference on real signals ═════════════════════════ */
+
+describe('minimum DI difference on real signals: insufficient gap vs direction mismatch; exits unaffected', () => {
+  const MIN = 5;
+  // FIXED minimum 0: the strength check always passes, so only DI decides.
+  const GAP = { mode: 'FIXED', diLength: 14, adxSmoothing: 14, fixedAdxMinimum: 0, diConfirmationScope: 'ALL_ENTRIES', minimumDiDifference: MIN, timeframeMode: 'STRATEGY' };
+  const gapSettings = adxSettingsSchema.parse(GAP);
+  const x = (k: number, side: 'LONG' | 'SHORT') => expected(k, side, gapSettings);
+  let v: string;
+  let blkA: { id: string };
+  let kOpen: number;
+  let kGap: number;
+  let kMis: number;
+
+  beforeAll(async () => {
+    await fresh();
+    v = await publishVersion({ adxFilter: GAP, oppositePolicy: 'CLOSE_AND_REVERSE' });
+    blkA = await makeBlock('a', v);
+    await writeCandles(FIRST, LAST);
+    kOpen = findBar(0, (k) => x(k, 'LONG').e.pass);
+    // Short agrees with DI but by less than MIN.
+    kGap = findBar(kOpen + 1, (k) => x(k, 'SHORT').e.diResult === 'INSUFFICIENT_GAP');
+    kMis = findBar(kGap + 1, (k) => x(k, 'LONG').e.diResult === 'DIRECTION_MISMATCH');
+  }, 180_000);
+
+  it('a Long whose DI gap reaches the minimum opens; the record carries +DI, −DI, the directional difference and the minimum', async () => {
+    await atCloseOf(kOpen);
+    expect(await deliver('BULLISH_FLIP', bar(kOpen), priceAt(kOpen))).toBe(202);
+    await drain();
+    const ev = await lastEvent();
+    const d = (await decisionOf(ev.id, blkA.id, 'ENTRY_V1'))!;
+    expect(d.status).toBe('ENTRY_APPROVED');
+    const adx = (d.detail as any).checks.adx;
+    const e = x(kOpen, 'LONG');
+    expect(adx).toMatchObject({ filterReason: 'FILTER_PASSED', diRequired: true, diPassed: true, diResult: 'PASSED', minimumDiDifference: MIN, settings: { minimumDiDifference: MIN, diConfirmationScope: 'ALL_ENTRIES' } });
+    expect(adx.diDifference).toBeCloseTo(e.reading.plusDi - e.reading.minusDi, 9);
+    expect(adx.diDifference).toBeGreaterThanOrEqual(MIN);
+    expect((await positionsOf(A)).filter((p) => p.status === 'OPEN' && p.side === 'LONG')).toHaveLength(1);
+  });
+
+  it('opposite signal with an insufficient DI gap: the close still happens; only the Short opening leg is skipped (DI_DIFFERENCE_BELOW_MINIMUM)', async () => {
+    await atCloseOf(kGap);
+    const open = (await positionsOf(A)).find((p) => p.status === 'OPEN')!;
+    expect(await deliver('BEARISH_FLIP', bar(kGap), priceAt(kGap))).toBe(202);
+    await drain();
+    for (let i = 0; i < 5; i++) {
+      await tick(priceAt(kGap));
+      await drain();
+    }
+    const ev = await lastEvent();
+    expect(await decisionOf(ev.id, blkA.id, 'EXIT_V1')).toMatchObject({ status: 'EXIT_REQUESTED', reason: 'REVERSAL_CLOSE' });
+    const [closed] = await direct.db.select().from(schema.positions).where(eq(schema.positions.id, open.id));
+    expect(closed!.status).toBe('CLOSED');
+    const entry = (await decisionOf(ev.id, blkA.id, 'ENTRY_V1'))!;
+    expect(entry).toMatchObject({ status: 'SKIPPED', reason: 'DI_DIFFERENCE_BELOW_MINIMUM' });
+    const adx = (entry.detail as any).adx;
+    const e = x(kGap, 'SHORT');
+    expect(adx).toMatchObject({ signalDirection: 'SHORT', diResult: 'INSUFFICIENT_GAP', diAgreement: 'AGREES', minimumDiDifference: MIN, failedConditions: ['DI_DIFFERENCE_BELOW_MINIMUM'] });
+    expect(adx.plusDi).toBeCloseTo(e.reading.plusDi, 9);
+    expect(adx.minusDi).toBeCloseTo(e.reading.minusDi, 9);
+    expect(adx.diDifference).toBeCloseTo(e.reading.minusDi - e.reading.plusDi, 9);
+    expect(adx.diDifference).toBeGreaterThan(0);
+    expect(adx.diDifference).toBeLessThan(MIN);
+    expect(adx.readable).toMatch(/agrees with Short, but the DI difference \d+\.\d+ is below the minimum 5/);
+    expect((await positionsOf(A)).filter((p) => p.status === 'OPEN')).toHaveLength(0);
+    const out = (await call(signalsApi.GET, { path: '/x', cookie: cookies.a })).body.items.find((o: any) => o.signal.eventId === ev.id);
+    expect(out.entry).toMatchObject({ status: 'SKIPPED' });
+  });
+
+  it('a Long against DI is skipped as a direction mismatch (not as an insufficient gap), with a negative directional difference', async () => {
+    await atCloseOf(kMis);
+    expect(await deliver('BULLISH_FLIP', bar(kMis), priceAt(kMis))).toBe(202);
+    await drain();
+    const ev = await lastEvent();
+    const entry = (await decisionOf(ev.id, blkA.id, 'ENTRY_V1'))!;
+    expect(entry).toMatchObject({ status: 'SKIPPED', reason: 'DI_DIRECTION_MISMATCH' });
+    const adx = (entry.detail as any).adx;
+    expect(adx).toMatchObject({ diResult: 'DIRECTION_MISMATCH', diAgreement: 'MISMATCH', minimumDiDifference: MIN });
+    expect(adx.diDifference).toBeLessThan(0);
   });
 });
 
