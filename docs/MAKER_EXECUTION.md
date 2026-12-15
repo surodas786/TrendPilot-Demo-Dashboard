@@ -187,6 +187,21 @@ One-way mode: TrendPilot's Bitunix entries require Hedge mode (`POSITION_MODE_MI
 one-way closing mapping is used. Bitunix documents `tradeSide` as "only required in hedge-mode" and
 does not document `reduceOnly` semantics for limit orders. This stays unverified.
 
+## 15 Dec 2026 (later): independent feature gating, exchange-aware labels
+
+- `makerSupportFor` judges each feature on its own switch and capabilities. Limit take profit no longer
+  reports `MAKER_EXECUTION_OFF`; when blocked it reports `LIMIT_TAKE_PROFIT_OFF` or
+  `CAPABILITY_UNVERIFIED:<id>` for its own capabilities (BITUNIX_HEDGE_CLOSE_BY_POSITION,
+  BITUNIX_ORDER_CANCEL, BITUNIX_LIMIT_TP_COEXISTENCE). Market entry never depends on either.
+- Trade Settings → Order execution lists Market entry, Maker-first entry, Limit take profit, Market
+  fallback and Stop loss, each Active / Blocked with the reason. MEXC and Paper blocks show a
+  MEXC/Paper description and no Bitunix controls.
+- Admin → Live Trading → Live readiness shows the same features per exchange at platform level.
+- `MODE_LABELS.LIVE` is now plain "Live"; `modeLabel(mode, exchange)` gives "Live (Bitunix)" /
+  "Live (MEXC)" (the editor header used to say "Live (MEXC)" for every block).
+- Evidence test: `makerExecution.test.ts` "evidence chain …" (run with `TP_EVIDENCE_OUT=<file>` to
+  write the sanitized chain). The mock now lists resting orders in `trade/get_pending_orders`.
+
 ## UI and audit
 
 - Trade Settings → **Order execution**: shown for Bitunix Live pairs, with live availability and the reason when unavailable.

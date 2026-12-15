@@ -6,6 +6,7 @@
 // opposite signal and stop-out during a pending entry, restart / duplicate nudges, split TP legs with
 // partial fills and a refused child, already-executable targets, urgent exits while legs rest,
 // cleanup, investor isolation, and the unchanged market path with the flag off.
+import { writeFileSync } from 'node:fs';
 import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import {
@@ -16,6 +17,7 @@ import {
   installLiveTestSeam,
   listMakerEntries,
   nudgeMakerEntry,
+  readPendingOrders,
   releaseIntent,
   reviveMakerJobs,
   requestExit,
@@ -801,6 +803,76 @@ describe('maker take profit (resting Post Only closing legs)', () => {
     }
   });
 
+  it('evidence chain (LIMIT_TAKE_PROFIT on, MAKER_EXECUTION off, fallback off): market entry fill → positionId + quantity → separate Post Only CLOSE limits → accepted orderIds → listed in Bitunix pending orders; stop kept', async () => {
+    process.env.MAKER_EXECUTION = 'off';
+    process.env.LIMIT_TAKE_PROFIT = 'on';
+    try {
+      const MARKET_ENTRY = { mode: 'MARKET', makerWaitSeconds: null, maxAdverseDeviationPct: null, repricing: { enabled: false, intervalSeconds: null, maxAttempts: null } };
+      await setExecution(idA, MARKET_ENTRY, 'MAKER_LIMIT', SPLIT);
+      // Availability as the editor shows it: entry blocked on its own switch, limit take profit active.
+      const sup = await call(support.GET, { path: `/x?instrumentId=${bxInstrument}&mode=LIVE`, cookie: cookies.a });
+      expect(sup.body).toMatchObject({ exchange: 'BITUNIX', entry: { available: false, reason: 'MAKER_EXECUTION_OFF' }, takeProfit: { available: true, reason: null } });
+      const x = exOf(idA);
+      const intent = await enter(idA);
+      // 1. Entry: one MARKET OPEN with the stop attached; fill confirmed from Bitunix trades.
+      const entryReq = market(x).filter((o) => o.tradeSide === 'OPEN');
+      expect(entryReq).toHaveLength(1);
+      expect(entryReq[0]).toMatchObject({ side: 'BUY', orderType: 'MARKET' });
+      expect(entryReq[0]!.slPrice).toBeTruthy();
+      expect(await ordersOf(intent.id)).toHaveLength(0); // no maker entry order
+      await step(1);
+      const fills = await direct.db.select().from(schema.fills).where(eq(schema.fills.intentId, intent.id));
+      expect(fills.length).toBeGreaterThan(0);
+      // 2. Position: confirmed Bitunix positionId and filled quantity.
+      const p = (await openPos(idA))!;
+      expect(p.exchangePositionRef).toBeTruthy();
+      expect(p.protectionStatus).toBe('PROTECTED');
+      const filled = fills.reduce((sum, f) => sum.plus(f.contracts), D(0));
+      expect(D(p.contracts).eq(filled)).toBe(true);
+      // 3. Separate closing-limit request(s): BUY + CLOSE + positionId, LIMIT, POST_ONLY, never above the position.
+      const closeReqs: Record<string, unknown>[] = [...x.batches.flatMap((b) => (b.orderList as Record<string, unknown>[]).map((c) => ({ ...c, symbol: b.symbol }))), ...x.limitPosts.filter((o) => o.tradeSide === 'CLOSE')];
+      expect(closeReqs).toHaveLength(2);
+      for (const c of closeReqs) expect(c).toMatchObject({ side: 'BUY', tradeSide: 'CLOSE', positionId: p.exchangePositionRef, orderType: 'LIMIT', effect: 'POST_ONLY' });
+      expect(closeReqs.reduce((sum, c) => sum.plus(String(c.qty)), D(0)).lte(p.contracts)).toBe(true);
+      expect(closeReqs.every((c) => D(String(c.price)).gt(p.avgEntryPrice))).toBe(true); // Long targets above entry
+      // 4. Accepted: each leg stored with the orderId Bitunix returned.
+      const legs = (await legsOf(p.id)).filter((l) => l.purpose === 'TP_LIMIT');
+      expect(legs.map((l) => l.status)).toEqual(['OPEN', 'OPEN']);
+      expect(legs.every((l) => !!l.exchangeOrderId && l.postOnly)).toBe(true);
+      expect((await targets(p.id)).map((t) => t.limitState)).toEqual(['RESTING', 'RESTING']);
+      // 5. Found in Bitunix pending orders (production parser), resting NEW.
+      const pending = (await readPendingOrders(x)).items;
+      for (const l of legs) expect(pending.find((o) => o.orderId === l.exchangeOrderId)).toMatchObject({ clientId: l.clientOrderId, orderType: 'LIMIT', status: 'NEW' });
+      // Stop protection unchanged; no market close, no fallback.
+      expect(market(x).filter((o) => o.tradeSide === 'CLOSE')).toHaveLength(0);
+      expect((await openPos(idA))!.protectionStatus).toBe('PROTECTED');
+      if (process.env.TP_EVIDENCE_OUT) {
+        const raw = (await x.get<{ orderList: Record<string, unknown>[] }>('/api/v1/futures/trade/get_pending_orders', { symbol: 'BTCUSDT' })).orderList;
+        writeFileSync(
+          process.env.TP_EVIDENCE_OUT,
+          JSON.stringify(
+            {
+              environment: 'MOCK Bitunix exchange (apps/web/test/bitunixMakerMock.ts); no real order sent',
+              flags: { MAKER_EXECUTION: 'off', LIMIT_TAKE_PROFIT: 'on', marketFallback: false },
+              availability: sup.body,
+              entryRequest: entryReq.map(({ clientId: _c, ...o }) => o),
+              entryFills: fills.map((f) => ({ exchangeFillId: f.exchangeFillId, side: f.side, contracts: f.contracts, price: f.price, fee: f.fee, takerContracts: f.takerContracts })),
+              position: { positionId: p.exchangePositionRef, contracts: p.contracts, avgEntryPrice: p.avgEntryPrice, stopPrice: p.stopPrice, protectionStatus: p.protectionStatus },
+              closingLimitRequests: closeReqs,
+              acceptedLegs: legs.map((l) => ({ target: l.targetLevelId, clientOrderId: l.clientOrderId, exchangeOrderId: l.exchangeOrderId, price: l.price, qty: l.requestedContracts, status: l.status })),
+              pendingOrdersOnExchange: raw.filter((o) => legs.some((l) => l.exchangeOrderId === o.orderId))
+            },
+            null,
+            2
+          )
+        );
+      }
+    } finally {
+      process.env.MAKER_EXECUTION = 'on';
+      delete process.env.LIMIT_TAKE_PROFIT;
+    }
+  });
+
   it('a partial close needing reserved quantity first cancels the legs (racing fills booked); the legs are then re-sized so they never exceed the remaining position', async () => {
     const { x, p } = await openWithLegs();
     const part = D(p.contracts).div(3).toDecimalPlaces(4, Decimal.ROUND_DOWN).toFixed();
@@ -948,7 +1020,7 @@ describe('execution evidence and investor display', () => {
       const x = exOf(idA);
       const intent = await enter(idA);
       expect(x.limitPosts).toHaveLength(0);
-      expect(await latestIntent(idA)).toMatchObject({ executionDecision: { used: 'MARKET', reason: 'MAKER_EXECUTION_OFF', takeProfitAvailable: false, takeProfitReason: 'MAKER_EXECUTION_OFF' } });
+      expect(await latestIntent(idA)).toMatchObject({ executionDecision: { used: 'MARKET', reason: 'MAKER_EXECUTION_OFF', takeProfitAvailable: false, takeProfitReason: 'LIMIT_TAKE_PROFIT_OFF' } });
       const [f] = await direct.db.select().from(schema.fills).where(eq(schema.fills.intentId, intent.id));
       expect(f).toMatchObject({ feeSource: 'EXCHANGE_TRADES', makerContracts: '0.000000000000', takerContracts: D(intent.contracts).toFixed(12) });
       const p = (await openPos(idA))!;

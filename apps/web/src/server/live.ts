@@ -12,6 +12,12 @@ import {
   listConnections,
   liveControlDto,
   BITUNIX_CAPABILITIES,
+  limitTakeProfitFlag,
+  livePilotVerified,
+  MAKER_ENTRY_CAPABILITIES,
+  MAKER_TP_CAPABILITIES,
+  makerExecutionFlag,
+  capabilityStateOf,
   MEXC_CAPABILITIES,
   schema,
   type ConnectionRow
@@ -189,6 +195,7 @@ export async function adminLiveData() {
     return {
       exchange: ex,
       label: exchangeLabel(ex),
+      features: executionFeatures(ex, control),
       capabilities,
       pilotAccepted: capabilities.filter((c) => c.state === 'PILOT_ACCEPTED').map((c) => c.id),
       allowlisted,
@@ -209,3 +216,23 @@ export async function adminLiveData() {
 
 const LIVE_EXCHANGES = ['MEXC', 'BITUNIX'] as const;
 const capabilityExchange = (id: string) => (id.startsWith('BITUNIX_') ? 'BITUNIX' : 'MEXC');
+
+/**
+ * Platform-level state of each execution feature on one exchange: effectively active, or blocked with
+ * the reason (switch off, capability not recorded, not offered on this exchange). Per-account checks
+ * (Hedge mode, approval) are shown with each account.
+ */
+export function executionFeatures(ex: string, control: Awaited<ReturnType<typeof getLiveControl>>) {
+  const caps = capabilityStateOf(control);
+  const feature = (name: string, on: boolean, flag: string, ids: readonly string[]) => {
+    if (ex !== 'BITUNIX') return { name, active: false, reason: `Not offered on ${exchangeLabel(ex)} (Bitunix-only feature).` };
+    if (!on) return { name, active: false, reason: `Switched off: set ${flag}=on in the web and worker .env and restart.` };
+    const missing = ids.filter((id) => !livePilotVerified(id as never, caps));
+    return missing.length ? { name, active: false, reason: `Waiting for capability record${missing.length > 1 ? 's' : ''}: ${missing.join(', ')} (VERIFIED or PILOT_ACCEPTED, below).` } : { name, active: true, reason: null };
+  };
+  return [
+    { name: 'Market entry with attached stop loss', active: true, reason: null },
+    feature('Maker-first entry (Post Only)', makerExecutionFlag(process.env), 'MAKER_EXECUTION', MAKER_ENTRY_CAPABILITIES),
+    feature('Limit take profit (Post Only closing limits)', limitTakeProfitFlag(process.env), 'LIMIT_TAKE_PROFIT', MAKER_TP_CAPABILITIES)
+  ];
+}
