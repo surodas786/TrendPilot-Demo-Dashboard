@@ -5,12 +5,13 @@
  *   npm run ops:lighter-exposure
  */
 import { createDb } from '../client';
+import { loadRootEnv, requireEnv } from '../env';
 import { lighterExposure } from '../live/lighterLegacy';
 
 async function main() {
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error('DATABASE_URL is required');
-  const h = createDb(url, 1);
+  // Same as the other ops CLIs: the repository's .env (DATABASE_URL), unless already set in the shell.
+  loadRootEnv();
+  const h = createDb(requireEnv('DATABASE_URL'), 1);
   try {
     const x = await lighterExposure(h.db);
     console.log(JSON.stringify(x, null, 2));
