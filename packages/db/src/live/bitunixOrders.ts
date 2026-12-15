@@ -581,7 +581,9 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
           continue;
         }
         const prep = await prepareLimit(c, req, { mode, open });
-        if ('refused' in prep) out.push({ clientOrderId: req.clientOrderId, result: { status: 'REJECTED', reason: prep.refused, postOnly: false } });
+        // Refused before transmission: nothing was sent (evidence says so, so the caller can tell a
+        // local check from an exchange refusal).
+        if ('refused' in prep) out.push({ clientOrderId: req.clientOrderId, result: { status: 'REJECTED', reason: prep.refused, postOnly: false, diagnostics: { request: null, response: { code: 'NOT_SENT', message: prep.refused.slice(0, 200) } } } });
         else {
           const { symbol: _symbol, ...child } = prep.body;
           void _symbol;
@@ -615,7 +617,7 @@ export function bitunixVenue(o: BitunixVenueOptions): ExecutionVenue & { reconci
           const msg = String(bad.errorMsg ?? 'rejected');
           const code = Number(bad.errorCode);
           const err = new BitunixPrivateError(`batch child: ${msg}`, 'API', Number.isFinite(code) ? code : undefined);
-          out.push({ clientOrderId: cid, result: { status: 'REJECTED', reason: `BITUNIX_${bad.errorCode ?? 'REJECTED'}`, postOnly: isPostOnlyRefusal(err), diagnostics: { ...diagnostics, response: { code: Number.isFinite(code) ? code : String(bad.errorCode ?? ''), message: msg.slice(0, 200) } } } });
+          out.push({ clientOrderId: cid, result: { status: 'REJECTED', reason: `BITUNIX_${bad.errorCode ?? 'REJECTED'}: ${msg}`.slice(0, 200), postOnly: isPostOnlyRefusal(err), diagnostics: { ...diagnostics, response: { code: Number.isFinite(code) ? code : String(bad.errorCode ?? ''), message: msg.slice(0, 200) } } } });
         } else {
           // Neither listed nor refused (or the whole request is in doubt): look the child up, never resend.
           const found = await getOrder(cid).catch(() => null);

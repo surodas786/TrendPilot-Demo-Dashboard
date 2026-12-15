@@ -12,7 +12,7 @@ export interface InstrumentDto {
   exchange: string;
   symbol: string;
   exchangeSymbol: string;
-  /** The exchange's numeric market ID (Lighter); null for exchanges addressed by symbol. */
+  /** A numeric exchange market ID (legacy Lighter rows only); null for exchanges addressed by symbol. */
   marketId: number | null;
   base: string;
   quote: string;

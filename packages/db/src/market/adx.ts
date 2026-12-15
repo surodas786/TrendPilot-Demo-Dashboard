@@ -43,7 +43,7 @@ import { adxModeOfVersion, adxSettingsOfVersion } from '../repos/catalog';
 export const ADX_MAX_WINDOW = 1000;
 const HISTORY_KEEP = 40;
 
-const KNOWN_SOURCES: Record<string, string> = { MEXC: 'MEXC_PUBLIC', BITUNIX: 'BITUNIX_PUBLIC', LIGHTER: 'LIGHTER_PUBLIC' };
+const KNOWN_SOURCES: Record<string, string> = { MEXC: 'MEXC_PUBLIC', BITUNIX: 'BITUNIX_PUBLIC' };
 
 /** The configured analysis feed of a contract: its own exchange's public candles; null = unresolved (entries blocked). */
 export const adxSourceFor = (exchange: string | null | undefined): string | null => (exchange ? (KNOWN_SOURCES[exchange] ?? null) : null);

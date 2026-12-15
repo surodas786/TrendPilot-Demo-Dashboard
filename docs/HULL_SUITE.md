@@ -89,7 +89,7 @@ state. TrendPilot refuses `hullUseHigherTimeframe: true` and stores `hull_use_ht
 3. **TradingView Webhook & Routes** (`/admin/signals`): **Add a route** for each action
    (`BULLISH_FLIP`, `BEARISH_FLIP`): source exchange/ticker of the chart, interval, signal contract,
    Strategy lineage = the Hull package (shown as "name (Hull Suite by InSilico) — current vN: 15m").
-   Optional Bitunix/Lighter targets work as for Supertrend.
+   Optional Bitunix targets work as for Supertrend.
    In the route form choose **Indicator → Hull Suite by InSilico** first; the Strategy lineage list then shows only
    Hull packages (and only Supertrend packages for Supertrend).
 4. Under **TradingView alert messages** choose **Indicator → Hull Suite by InSilico** (and the package, when there

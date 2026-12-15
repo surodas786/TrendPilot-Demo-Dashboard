@@ -48,7 +48,7 @@ function ViewModeBadge() {
   return (
     <span data-testid="view-mode-badge" data-mode="PAPER" data-exchange={exchange} className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-accent/40 bg-accent/10 px-2.5 text-xs font-semibold text-accent">
       <FlaskConicalIcon className="h-3.5 w-3.5" aria-hidden />
-      Paper{exchange === 'LIGHTER' ? ' · Lighter' : ''}
+      Paper{exchange === 'LIGHTER' ? ' · Lighter (history)' : ''}
     </span>
   );
 }

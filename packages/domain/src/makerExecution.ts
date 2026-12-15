@@ -89,7 +89,13 @@ export const entryExecutionSchema = z
   })
   .strict();
 
-export const takeProfitExecutionSchema = z.object({ mode: z.enum(TP_EXECUTION_MODES) }).strict();
+/**
+ * Take-profit execution. MAKER_LIMIT is maker-only by default: a target that cannot rest as a Post
+ * Only limit (price already crossed, below the exchange minimum, refused) is recorded and shown, and
+ * is NOT closed at market. `marketFallback: true` is a separate, explicit opt-in that restores the
+ * earlier behaviour for those targets (market close, taker fees). Absent = false.
+ */
+export const takeProfitExecutionSchema = z.object({ mode: z.enum(TP_EXECUTION_MODES), marketFallback: z.boolean().optional() }).strict();
 
 const executionStrict = z.object({ entry: entryExecutionSchema, takeProfit: takeProfitExecutionSchema }).strict();
 
@@ -122,6 +128,7 @@ export function refineExecution(s: ExecutionSettings, add: (path: (string | numb
   } else if (e.makerWaitSeconds !== null || e.maxAdverseDeviationPct !== null || e.repricing.enabled || e.repricing.intervalSeconds !== null || e.repricing.maxAttempts !== null) {
     add(['entry'], 'Clear the maker entry values while entry execution is Market.');
   }
+  if (s.takeProfit.marketFallback && s.takeProfit.mode !== 'MAKER_LIMIT') add(['takeProfit', 'marketFallback'], 'The market fallback applies to limit take profit only.');
 }
 
 export const executionSettingsSchema = executionStrict.superRefine((s, ctx) => refineExecution(s, (path, message) => ctx.addIssue({ code: 'custom', path, message })));
@@ -134,6 +141,9 @@ export function executionOf(raw: unknown): ExecutionSettings {
 }
 
 export const isMakerExecution = (s: ExecutionSettings): boolean => s.entry.mode === 'MAKER_FIRST' || s.takeProfit.mode === 'MAKER_LIMIT';
+
+/** The investor explicitly allowed unplaceable limit targets to close at market (taker). */
+export const takeProfitMarketFallback = (s: ExecutionSettings): boolean => s.takeProfit.mode === 'MAKER_LIMIT' && s.takeProfit.marketFallback === true;
 
 /* ───────────────────────── Order book ───────────────────────── */
 
@@ -330,6 +340,58 @@ export const LEG_SKIP_TEXT: Record<LegSkipReason, string> = {
   LEG_BELOW_STEP: 'The target’s unfilled share rounds down to less than one quantity step.',
   LEG_BELOW_MINIMUM: 'The target’s unfilled share is below the exchange minimum order quantity; it is never enlarged to the minimum, so it stays with the software take-profit path.',
   POSITION_EXHAUSTED: 'Earlier targets already account for the whole remaining position.'
+};
+
+/**
+ * Per-target state of limit take profit (position_targets.limit_state, migration 0048). Only an
+ * exchange-confirmed order is RESTING: a saved setting or a request in flight never is.
+ *  - PLACEMENT_PENDING: the leg is about to be (or is being) sent.
+ *  - AWAITING_POSITION_LINK: the entry is booked but its Bitunix positionId is not linked yet; a CLOSE
+ *    needs it, so nothing is sent until the position sync links it.
+ *  - SUBMIT_UNCONFIRMED: sent, the answer was lost (timeout); looked up by client ID, never resent blind.
+ *  - RESTING / PARTIALLY_FILLED / FILLED: from the exchange's order status and trade records.
+ *  - CROSSED: the book is already at or through the target, so a Post Only order would take
+ *    liquidity. Maker-only: not placed, not closed at market; re-checked and placed if the price
+ *    moves back.
+ *  - BELOW_MINIMUM: the target's share is below the exchange minimum (never enlarged).
+ *  - REJECTED: the exchange (or a pre-send check) refused the leg; the reason is shown.
+ *  - CANCELLED: cancelled (urgent exit, resize, position closed) or cancelled by the exchange.
+ *  - RECOVERY_REQUIRED: the exchange state of a leg could not be confirmed within the bounds.
+ *  - MARKET_FALLBACK: closed at market because the investor enabled the fallback (taker fees).
+ *  - UNAVAILABLE: limit take profit is not available (platform flag / capability / mode); the
+ *    target uses the existing software trigger and market close, with the reason shown.
+ */
+export const TARGET_LIMIT_STATES = [
+  'PLACEMENT_PENDING',
+  'AWAITING_POSITION_LINK',
+  'SUBMIT_UNCONFIRMED',
+  'RESTING',
+  'PARTIALLY_FILLED',
+  'FILLED',
+  'CROSSED',
+  'BELOW_MINIMUM',
+  'REJECTED',
+  'CANCELLED',
+  'RECOVERY_REQUIRED',
+  'MARKET_FALLBACK',
+  'UNAVAILABLE'
+] as const;
+export type TargetLimitState = (typeof TARGET_LIMIT_STATES)[number];
+
+export const TARGET_LIMIT_STATE_TEXT: Record<TargetLimitState, string> = {
+  PLACEMENT_PENDING: 'Placement pending',
+  AWAITING_POSITION_LINK: 'Waiting for the Bitunix position to be confirmed',
+  SUBMIT_UNCONFIRMED: 'Submitted — waiting for Bitunix to confirm',
+  RESTING: 'Resting on Bitunix',
+  PARTIALLY_FILLED: 'Partially filled',
+  FILLED: 'Filled',
+  CROSSED: 'Not placed: the price is already at or through the target (maker-only, no market close)',
+  BELOW_MINIMUM: 'Not placed: below the exchange minimum order quantity',
+  REJECTED: 'Rejected',
+  CANCELLED: 'Cancelled',
+  RECOVERY_REQUIRED: 'Recovery required: exchange state not confirmed',
+  MARKET_FALLBACK: 'Closed at market (fallback enabled — taker fee)',
+  UNAVAILABLE: 'Limit take profit unavailable — market close when triggered'
 };
 
 export interface TargetLeg {

@@ -13,7 +13,7 @@ import {
   type PublicUser,
   type SignalRouteRow
 } from '@trendpilot/db';
-import { DomainError, ErrorCode, notFound, signalContractIssue, type SignalRouteCreate } from '@trendpilot/domain';
+import { DomainError, ErrorCode, exchangeUnavailableReason, isLegacyExchange, notFound, signalContractIssue, type SignalRouteCreate } from '@trendpilot/domain';
 import { validationError } from './http';
 import { assertPackageActive } from './strategyPackages';
 
@@ -59,7 +59,7 @@ export async function checkRouteTarget(input: SignalRouteCreate): Promise<void> 
   // same contract as {{ticker}}. A BITUNIX:XAUUSDT.P route can never name MEXC BTC_USDT.
   const mismatch = signalContractIssue(inst, await listAllInstruments(db), input.sourceExchange, input.sourceSymbol);
   if (mismatch) throw validationError([{ path: 'instrumentId', message: mismatch }]);
-  if (!inst || inst.exchange === 'LIGHTER') throw validationError([{ path: 'instrumentId', message: 'A Lighter market cannot be a signal contract; add it as the route’s Lighter target instead.' }]);
+  if (!inst || isLegacyExchange(inst.exchange)) throw validationError([{ path: 'instrumentId', message: inst ? (exchangeUnavailableReason(inst.exchange) ?? 'Exchange not supported.') : 'Instrument not found.' }]);
   await assertPackageActive(input.packageId);
   const issues = await routeStrategyIssues(db, input);
   if (issues.length) throw validationError(issues);

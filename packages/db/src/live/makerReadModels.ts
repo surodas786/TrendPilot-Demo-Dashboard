@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
-import { Decimal, ENTRY_INTERRUPTION_TEXT, ENTRY_PHASE_TEXT, FALLBACK_SKIP_TEXT, type EntryPhase } from '@trendpilot/domain';
+import { Decimal, ENTRY_INTERRUPTION_TEXT, ENTRY_PHASE_TEXT, executionOf, FALLBACK_SKIP_TEXT, TARGET_LIMIT_STATE_TEXT, takeProfitMarketFallback, type EntryPhase, type TargetLimitState } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { entryExecutions, fills, instruments, orderIntents, positions, positionTargets, venueOrders } from '../schema';
 
@@ -186,7 +186,11 @@ export interface TakeProfitTargetDto {
   /** SOFTWARE (TrendPilot watches the price) or EXCHANGE_LIMIT (a resting limit owns the target). */
   execution: string;
   executionNote: string | null;
+  /** Limit take profit state (migration 0048); null = not managed by limit take profit (or before 0048). */
+  limitState: TargetLimitState | null;
   exchange: { state: TargetExchangeState; orderId: string | null; clientOrderId: string | null; price: string | null; contracts: string | null; filled: string | null; reason: string | null };
+  /** True only when Bitunix accepted the current leg (it has an exchange order ID). */
+  exchangeConfirmed: boolean;
   label: string;
 }
 
@@ -194,6 +198,8 @@ export interface TakeProfitLegsDto {
   positionId: string;
   /** The position's saved take-profit execution (MAKER_LIMIT = resting limits requested). */
   requested: 'MARKET' | 'MAKER_LIMIT';
+  /** Maker-only (false) or the investor's explicit market fallback for unplaceable targets (true, taker fees). */
+  marketFallback: boolean;
   /** Limit TP availability recorded when the entry was submitted (null = not recorded / not requested). */
   availableAtEntry: boolean | null;
   unavailableReason: string | null;
@@ -205,7 +211,7 @@ const ACTIVE_LEG = ['PENDING_SUBMIT', 'SUBMIT_UNCERTAIN', 'OPEN', 'PARTIALLY_FIL
 
 /** Pure: exchange state and investor label of one target from its legs (oldest first). */
 export function takeProfitTargetView(
-  t: { status: string; execution: string; executionNote: string | null; triggerRule: string; armedAt: Date | null; filledContracts: string; plannedContracts: string },
+  t: { status: string; execution: string; executionNote: string | null; triggerRule: string; armedAt: Date | null; filledContracts: string; plannedContracts: string; limitState?: string | null },
   legs: Pick<VenueOrderDto, 'status' | 'exchangeOrderId' | 'clientOrderId' | 'price' | 'requestedContracts' | 'filledContracts' | 'reason'>[]
 ): { exchange: TakeProfitTargetDto['exchange']; label: string } {
   const live = [...legs].reverse().find((l) => ACTIVE_LEG.includes(l.status));
@@ -225,8 +231,15 @@ export function takeProfitTargetView(
   const id = exchange.orderId ? ` · order ${exchange.orderId}` : '';
   const software = t.triggerRule === 'ARM_PULLBACK' ? (t.armedAt ? 'Software target · armed, closes at market on a pullback' : 'Software target · arms when reached, then closes at market') : 'Software target · closes at market when reached';
   let label: string;
-  if (t.status === 'DONE') label = 'Filled';
-  else if (live && state === 'PENDING') label = `Limit close pending${id}`;
+  const ls = (t.limitState ?? null) as TargetLimitState | null;
+  if (t.status === 'DONE') label = ls === 'MARKET_FALLBACK' ? 'Filled at market (fallback — taker fee)' : 'Filled';
+  else if (ls && ls !== 'UNAVAILABLE' && !(live && ls === 'PLACEMENT_PENDING')) {
+    // Persisted limit take profit state (exchange-confirmed for RESTING / PARTIALLY_FILLED).
+    const base = TARGET_LIMIT_STATE_TEXT[ls];
+    const why = ['CROSSED', 'BELOW_MINIMUM', 'REJECTED', 'RECOVERY_REQUIRED', 'AWAITING_POSITION_LINK', 'CANCELLED'].includes(ls) && t.executionNote ? ` — ${t.executionNote}` : '';
+    label = ls === 'RESTING' || ls === 'PARTIALLY_FILLED' ? `${base}${ls === 'PARTIALLY_FILLED' && exchange.filled ? ` (${exchange.filled}/${exchange.contracts})` : ''}${id}` : `${base}${why}`;
+  } else if (ls === 'UNAVAILABLE') label = `${software} (${TARGET_LIMIT_STATE_TEXT.UNAVAILABLE}${t.executionNote ? `: ${t.executionNote}` : ''})`;
+  else if (live && state === 'PENDING') label = `Resting on Bitunix${id}`;
   else if (live && state === 'PARTIALLY_FILLED') label = `Limit close partly filled (${exchange.filled}/${exchange.contracts})${id}`;
   else if (live && state === 'CANCEL_PENDING') label = `Limit close cancellation pending${id}`;
   else if (live && state === 'SUBMITTING') label = 'Limit close submitted — waiting for the exchange to confirm';
@@ -250,11 +263,13 @@ export async function takeProfitLegsFor(db: Executor, ownerId: string, positionI
   return {
     positionId,
     requested,
+    marketFallback: requested === 'MAKER_LIMIT' && takeProfitMarketFallback(executionOf((p.snap as { block?: { execution?: unknown } } | null)?.block?.execution)),
     availableAtEntry: decision?.takeProfitAvailable ?? null,
     unavailableReason: decision?.takeProfitAvailable === false ? (decision.takeProfitReason ?? null) : null,
     targets: targets.map((t) => {
       const v = takeProfitTargetView(t, orders.filter((o) => o.targetLevelId === t.levelId));
-      return { levelId: t.levelId, ordinal: t.ordinal, triggerPrice: D(t.triggerPrice).toFixed(), plannedContracts: D(t.plannedContracts).toFixed(), filledContracts: D(t.filledContracts).toFixed(), status: t.status, execution: t.execution, executionNote: t.executionNote, ...v };
+      const live = orders.filter((o) => o.targetLevelId === t.levelId && ACTIVE_LEG.includes(o.status)).at(-1);
+      return { levelId: t.levelId, ordinal: t.ordinal, triggerPrice: D(t.triggerPrice).toFixed(), plannedContracts: D(t.plannedContracts).toFixed(), filledContracts: D(t.filledContracts).toFixed(), status: t.status, execution: t.execution, executionNote: t.executionNote, limitState: (t.limitState ?? null) as TargetLimitState | null, exchangeConfirmed: !!live?.exchangeOrderId && ['OPEN', 'PARTIALLY_FILLED', 'CANCEL_PENDING'].includes(live.status), ...v };
     }),
     orders
   };

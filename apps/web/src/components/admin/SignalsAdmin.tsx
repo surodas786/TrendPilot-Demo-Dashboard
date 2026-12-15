@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import type { InstrumentDto, PackageDto, SignalEventOpsDto, SignalRouteDto } from '@trendpilot/db';
 import {
   contractMatchesSource,
+  isLegacyExchange,
   exchangeLabel,
   HULL_CONDITION_TITLES,
   normalizeSource,
@@ -173,9 +174,9 @@ function TimeframeTag({ latest, interval }: { latest: { version: number; timefra
   );
 }
 
-/** Signal contracts for the form's source: only the chart's own contract (same exchange and ticker). Lighter is never a source. */
+/** Signal contracts for the form's source: only the chart's own contract (same exchange and ticker). A removed exchange (Lighter) is never a source. */
 const contractsForSource = (instruments: InstrumentDto[], f: Pick<RouteForm, 'sourceExchange' | 'sourceSymbol'>) =>
-  instruments.filter((i) => i.exchange !== 'LIGHTER' && contractMatchesSource(i, f.sourceExchange, f.sourceSymbol));
+  instruments.filter((i) => !isLegacyExchange(i.exchange) && contractMatchesSource(i, f.sourceExchange, f.sourceSymbol));
 
 /** Client-side copy of the server rule, so a wrong or missing contract is explained before saving. */
 const contractError = (instruments: InstrumentDto[], f: RouteForm) =>
@@ -300,49 +301,6 @@ function BitunixTargetControl({ route, instruments, onSet }: { route: SignalRout
   );
 }
 
-/**
- * Link, pause or remove an EXPLICITLY chosen Lighter market as a target of a route. Paper blocks on it
- * trade at once; Live blocks only inside the Lighter Live scope (server settings + approvals). The
- * administrator picks the Lighter market by name and market ID: nothing is matched from the
- * TradingView ticker (Lighter XAU is not "XAUUSDT"), so no market is pre-selected.
- */
-function LighterTargetControl({ route, instruments, onSet }: { route: SignalRouteDto; instruments: InstrumentDto[]; onSet: (instrumentId: string | null, enabled: boolean) => void }) {
-  const current = route.targets.find((t) => t.exchange === 'LIGHTER');
-  const candidates = instruments.filter((i) => i.exchange === 'LIGHTER' && i.status === 'PUBLISHED');
-  const [choice, setChoice] = useState('');
-  if (!current && !candidates.length) return null;
-  return (
-    <div className="mt-1 flex flex-wrap items-center gap-1.5" data-testid={`route-lighter-${route.sourceSymbol}-${route.interval}-${route.action}`}>
-      {!current ? (
-        <>
-          <select aria-label="Lighter market for this route" value={choice} onChange={(e) => setChoice(e.target.value)} className="h-8 rounded-md border border-line bg-inset px-2 text-xs text-ink">
-            <option value="">Route to a Lighter market…</option>
-            {candidates.map((i) => (
-              <option key={i.id} value={i.id}>
-                Lighter {i.exchangeSymbol} (market {i.marketId}) · {i.base}/{i.quote}
-              </option>
-            ))}
-          </select>
-          <Button size="sm" variant="ghost" disabled={!choice} onClick={() => onSet(choice, true)}>
-            Add Lighter target
-          </Button>
-        </>
-      ) : (
-        <>
-          <span className="text-[11px] text-subtle">
-            Lighter {current.exchangeSymbol} · target saved{current.enabled ? '' : ' · paused'} · Live only within the Lighter Live scope
-          </span>
-          <Button size="sm" variant="ghost" onClick={() => onSet(current.instrumentId, !current.enabled)}>
-            {current.enabled ? 'Pause Lighter routing' : 'Resume Lighter routing'}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => onSet(null, false)}>
-            Remove Lighter
-          </Button>
-        </>
-      )}
-    </div>
-  );
-}
 
 export function SignalsAdmin({ ingress, routes, instruments, packages, events, rejections, timezone }: Props) {
   const router = useRouter();
@@ -411,13 +369,6 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
     router.refresh();
   };
 
-  /** An explicitly chosen Lighter market as a target of this route (Paper, and Live within the Lighter Live scope). */
-  const setLighterTarget = async (route: SignalRouteDto, instrumentId: string | null, enabled = true) => {
-    const r = await request('PUT', `/v1/admin/signal-routes/${route.id}/lighter-target`, { body: { instrumentId, enabled } });
-    if (!r.ok) toast.error(r.message, { duration: 10_000 });
-    else toast.success(instrumentId ? (enabled ? 'Lighter target saved for this route' : 'Lighter routing paused for this route') : 'Lighter routing removed from this route');
-    router.refresh();
-  };
 
   const toggle = async (route: SignalRouteDto) => {
     const r = await request('PATCH', `/v1/admin/signal-routes/${route.id}`, { body: { enabled: !route.enabled }, revision: route.revision });
@@ -529,7 +480,6 @@ export function SignalsAdmin({ ingress, routes, instruments, packages, events, r
                       ))}
                     </div>
                     <BitunixTargetControl route={r} instruments={instruments} onSet={(id, enabled) => setBitunixTarget(r, id, enabled)} />
-                    <LighterTargetControl route={r} instruments={instruments} onSet={(id, enabled) => setLighterTarget(r, id, enabled)} />
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
                       <TimeframeTag latest={r.package.latest} interval={r.interval} />
                       {r.openPositions > 0 && <span className="text-[11px] text-subtle">{r.openPositions} open position(s)</span>}

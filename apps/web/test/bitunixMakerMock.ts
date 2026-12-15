@@ -44,6 +44,8 @@ export class MockBitunixMakerExchange extends MockBitunixExchange {
   batches: Record<string, unknown>[] = [];
   cancels: Record<string, unknown>[] = [];
   resting = new Map<string, RestingOrder>(); // by clientId
+  /** While true, get_order_detail by client ID answers "not found" (20007) for resting orders: an order Bitunix accepted but does not show yet. */
+  lookupHidden = false;
 
   override reset(): void {
     super.reset();
@@ -57,6 +59,7 @@ export class MockBitunixMakerExchange extends MockBitunixExchange {
     this.batches = [];
     this.cancels = [];
     this.resting.clear();
+    this.lookupHidden = false;
   }
 
   setBook(symbol: string, bids: [string, string][], asks: [string, string][]): void {
@@ -151,6 +154,7 @@ export class MockBitunixMakerExchange extends MockBitunixExchange {
   override async get<T>(path: string, params: Record<string, unknown> = {}): Promise<T> {
     if (path === '/api/v1/futures/trade/get_order_detail' && params.clientId && this.resting.has(String(params.clientId))) {
       this.calls.push({ path, params });
+      if (this.lookupHidden) throw new BitunixPrivateError('GET get_order_detail: Order not found, please try it later (code 20007)', 'API', 20007);
       const o = this.resting.get(String(params.clientId))!;
       const { tradeSide: _t, positionId: _p, cancelRequested: _c, ...rest } = o;
       return { ...rest, positionMode: this.mode, marginMode: 'ISOLATION', leverage: 10, reduceOnly: false, fee: '0' } as T;

@@ -26,9 +26,6 @@ interface Props {
   liveConnectionStatus: string | null;
   /** The investor's Bitunix connection (Live on Bitunix contracts needs it verified). */
   bitunixConnectionStatus?: string | null;
-  /** The investor's Lighter connection, and the Lighter markets in their Lighter Live scope (server-decided). */
-  lighterConnectionStatus?: string | null;
-  lighterLiveIds?: string[];
   /** Server-decided: which blocks can be removed now (and how), and why the others are kept. Rechecked when applied. */
   removal?: RemovalPreview;
   /** Per instrument ID: the admin exit definition a synced block of that pair follows (pair override, else global). */
@@ -48,7 +45,7 @@ interface RemovalPreview {
 const actionText = (a: 'DELETE' | 'ARCHIVE') => (a === 'ARCHIVE' ? 'archived: its trade and signal history stays' : 'deleted: it has no trade or signal history');
 
 /** UI-03 Trade Settings for the signed-in investor only. All data arrives owner-scoped from the server. */
-export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, versions, liveConnectionStatus, bitunixConnectionStatus = null, lighterConnectionStatus = null, lighterLiveIds = [], removal = { removable: [], excluded: [] }, adminExits = {}, protectionLimitations = {}, notifications = [] }: Props) {
+export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, versions, liveConnectionStatus, bitunixConnectionStatus = null, removal = { removable: [], excluded: [] }, adminExits = {}, protectionLimitations = {}, notifications = [] }: Props) {
   const router = useRouter();
   /** One block to remove (row action) or the bulk "Remove unused tokens" preview. */
   const [removing, setRemoving] = useState<OrderBlockDto | 'bulk' | null>(null);
@@ -89,7 +86,7 @@ export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, 
   const takenByMode = { PAPER: blocks.filter((b) => b.mode === 'PAPER').map((b) => b.instrumentId), LIVE: blocks.filter((b) => b.mode === 'LIVE').map((b) => b.instrumentId) };
   const tradable = (i: InstrumentDto) => versions.some((v) => v.isLatest && v.instrumentIds.includes(i.id));
   const liveFor = (i: InstrumentDto) =>
-    liveUnavailableReason(i.exchange === 'BITUNIX' ? bitunixConnectionStatus : i.exchange === 'MEXC' ? liveConnectionStatus : i.exchange === 'LIGHTER' ? lighterConnectionStatus : null, i.exchange, { lighterLive: lighterLiveIds.includes(i.id) }) === null;
+    liveUnavailableReason(i.exchange === 'BITUNIX' ? bitunixConnectionStatus : i.exchange === 'MEXC' ? liveConnectionStatus : null, i.exchange) === null;
   const canAdd = instruments.some((i) => tradable(i) && ((supportsMode(i, 'PAPER') && !takenByMode.PAPER.includes(i.id)) || (liveFor(i) && !takenByMode.LIVE.includes(i.id))));
   const contractOf = (b: OrderBlockDto) => {
     const i = instruments.find((x) => x.id === b.instrumentId);
@@ -275,8 +272,6 @@ export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, 
             takenByMode={takenByMode}
             liveConnectionStatus={liveConnectionStatus}
             bitunixConnectionStatus={bitunixConnectionStatus}
-            lighterConnectionStatus={lighterConnectionStatus}
-            lighterLiveIds={lighterLiveIds}
             adminExits={adminExits}
             protectionLimitations={protectionLimitations}
             timezone={timezone}

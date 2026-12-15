@@ -22,7 +22,7 @@ export function takeProfitPlanLabel(plan: { side: 'LONG' | 'SHORT' | null; mode:
 
 export const signedUsdt = (v: string, currency = 'USDT') => `${Number(v) > 0 ? '+' : ''}${Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 })} ${currency}`;
 
-/** Settlement currency of a position or account by exchange: Lighter is USDC; MEXC and Bitunix are USDT. */
+/** Settlement currency of a position or account by exchange: legacy Lighter history is USDC; MEXC and Bitunix are USDT. */
 export const currencyOfExchange = (exchange: string | null | undefined) => (exchange === 'LIGHTER' ? 'USDC' : 'USDT');
 
 export const TARGET_STATUS_LABEL: Record<string, string> = {

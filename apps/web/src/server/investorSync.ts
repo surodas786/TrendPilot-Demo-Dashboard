@@ -4,9 +4,7 @@ import type { ExchangeId } from '@trendpilot/domain';
 /* Investor "Sync with <exchange>" (My Trades / My Holdings → Live): per-exchange availability and result wording. */
 
 /** Why an exchange has no investor-triggered sync (shown instead of the button). Null = it has one. */
-export function manualSyncUnavailable(exchange: ExchangeId): string | null {
-  if (exchange === 'LIGHTER')
-    return 'Lighter accounts are reconciled automatically by TrendPilot every minute (balance, positions, stop coverage). That run may renew stop orders, so it is not started from this page.';
+export function manualSyncUnavailable(_exchange: ExchangeId): string | null {
   return null;
 }
 

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Decimal } from './decimal';
-import { exchangeLabel } from './exchange';
+import { exchangeLabel, isLegacyExchange } from './exchange';
 import { directionPermitted, type BlockStatus, type Direction, type Mode } from './orderBlock';
 import { SIGNAL_GENERATORS, type SignalGenerator } from './strategy';
 import { entryGate, OUTSIDE_WINDOW_TEXT, type TradingWindow } from './tradingWindow';
@@ -100,7 +100,7 @@ export function signalContractIssue(chosen: ContractLike | null | undefined, ins
   const sym = normalizeSource(sourceSymbol);
   if (!ex || !sym) return 'Enter the source exchange and ticker first; the signal contract must be that chart’s contract.';
   if (chosen && contractMatchesSource(chosen, ex, sym)) return null;
-  const matching = instruments.filter((i) => i.exchange !== 'LIGHTER' && contractMatchesSource(i, ex, sym));
+  const matching = instruments.filter((i) => !isLegacyExchange(i.exchange) && contractMatchesSource(i, ex, sym));
   if (!matching.length) {
     return `No ${exchangeLabel(ex)} contract ${contractKey(sym)} exists for ${ex}:${sym}. Import and publish the ${exchangeLabel(ex)} ${contractKey(sym)} perpetual in Admin → Trading Pairs, then select it here.`;
   }

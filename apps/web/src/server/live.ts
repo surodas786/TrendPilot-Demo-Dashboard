@@ -1,26 +1,22 @@
 import { asc, eq, ne } from 'drizzle-orm';
 import {
   bitunixAccountView,
-  capabilityStateOf,
   connectionDto,
   connectionFor,
   connectionState,
   controlState,
   getDb,
   getLiveControl,
-  lighterLiveRefusalFor,
-  LIGHTER_ACCOUNT_CAPABILITIES,
+  hasLegacyLighter,
   ORDER_CAPABILITIES,
-  lighterTradePermission,
   listConnections,
   liveControlDto,
   BITUNIX_CAPABILITIES,
-  LIGHTER_CAPABILITIES,
   MEXC_CAPABILITIES,
   schema,
   type ConnectionRow
 } from '@trendpilot/db';
-import { exchangeLabel, liveAccountBlockers, liveRefusalText } from '@trendpilot/domain';
+import { exchangeLabel, LIGHTER_REMOVED_TEXT, liveAccountBlockers, liveRefusalText } from '@trendpilot/domain';
 
 export type EntryBlocker = { reason: string; text: string; next: string | null };
 
@@ -55,19 +51,18 @@ function nextActionFor(reason: string, ex: string): string | null {
   }
 }
 
-/** The capability the exchange's adapter checks before it sends an OPENING order (Lighter: its own scope check). */
+/** The capability the exchange's adapter checks before it sends an OPENING order. */
 const OPEN_CAPABILITY: Record<string, string> = { MEXC: 'OPEN_WITH_ATTACHED_STOP', BITUNIX: 'BITUNIX_OPEN_WITH_ATTACHED_STOP' };
 
 /**
  * Every condition that blocks a regular (signal-driven) Live entry for this investor on ONE exchange,
  * in the worker's gate order, worded for that exchange, with the next action. The same checks the
  * order path applies: liveAccountBlockers (liveEntryEligibility, at evaluation and before submission),
- * Bitunix Hedge mode (the Live guard), the adapter's opening-order capability, and the Lighter Live
- * scope. Shared by Admin → Live Trading and the investor's My Account / Live Trading pages.
+ * Bitunix Hedge mode (the Live guard) and the adapter's opening-order capability. Shared by Admin → Live Trading and the investor's My Account / Live Trading pages.
  */
 export async function entryBlockersFor(
   db: ReturnType<typeof getDb>,
-  ex: 'MEXC' | 'BITUNIX' | 'LIGHTER',
+  ex: 'MEXC' | 'BITUNIX',
   ownerId: string,
   row: ConnectionRow | null,
   ctx: { state: ReturnType<typeof controlState>; evidence: Record<string, { state: string } | undefined>; allowlisted: boolean }
@@ -80,15 +75,11 @@ export async function entryBlockersFor(
   const cap = OPEN_CAPABILITY[ex];
   if (cap && !['VERIFIED', 'PILOT_ACCEPTED'].includes(ctx.evidence[cap]?.state ?? ''))
     out.push({ reason: 'LIVE_CAPABILITY_PENDING', text: `${exchangeLabel(ex)} opening orders are not enabled yet: the operator has not recorded ${cap}, so the ${exchangeLabel(ex)} adapter refuses them.`, next: nextActionFor('LIVE_CAPABILITY_PENDING', ex) });
-  if (ex === 'LIGHTER' && conn) {
-    const refusal = await lighterLiveRefusalFor(db, { ownerId }, 'ACCOUNT');
-    if (refusal) out.push({ reason: 'LIGHTER_LIVE_SCOPE', text: refusal, next: null });
-  }
   return out;
 }
 
 export interface ExchangeEligibility {
-  exchange: 'MEXC' | 'BITUNIX' | 'LIGHTER';
+  exchange: 'MEXC' | 'BITUNIX';
   label: string;
   /** Connection verification (read-only key check): separate from permission to enter. */
   connection: { status: string | null; text: string; accountRef: string | null; positionMode: string | null };
@@ -107,8 +98,9 @@ export async function liveStatusFor(ownerId: string) {
   const conn = await connectionFor(db, ownerId);
   const active = conn && conn.status !== 'REVOKED' ? conn : null;
   const bx = await connectionFor(db, ownerId, 'BITUNIX');
-  const lt = await connectionFor(db, ownerId, 'LIGHTER');
-  const lighter = lt && lt.status !== 'REVOKED' ? lt : null;
+  // Lighter support was removed: an investor who used it sees a notice (and keeps the history),
+  // never a Lighter connection, and nothing is switched to another exchange for them.
+  const lt = await hasLegacyLighter(db, ownerId);
   const allowed = await db
     .select({ id: schema.instruments.id, exchange: schema.instruments.exchange, symbol: schema.instruments.symbol, exchangeSymbol: schema.instruments.exchangeSymbol, status: schema.instruments.status })
     .from(schema.instruments)
@@ -118,11 +110,11 @@ export async function liveStatusFor(ownerId: string) {
   const contractsOf = (ex: string) => allowed.filter((x) => x.exchange === ex && x.status === 'PUBLISHED');
 
   // Per exchange: verification and entry permission, from the gates that govern order submission.
-  const rows = { MEXC: active, BITUNIX: bx && bx.status !== 'REVOKED' ? bx : null, LIGHTER: lighter } as const;
+  const rows = { MEXC: active, BITUNIX: bx && bx.status !== 'REVOKED' ? bx : null } as const;
   const exchanges: ExchangeEligibility[] = [];
   for (const ex of LIVE_EXCHANGES) {
     const row = rows[ex];
-    // MEXC is always listed (the default Live exchange); Bitunix and Lighter once connected.
+    // MEXC is always listed (the default Live exchange); Bitunix once connected.
     if (ex !== 'MEXC' && !row) continue;
     const blockers = await entryBlockersFor(db, ex, ownerId, row, { state, evidence, allowlisted: contractsOf(ex).length > 0 });
     exchanges.push({
@@ -141,9 +133,8 @@ export async function liveStatusFor(ownerId: string) {
     connection: active ? connectionDto(active) : null,
     bitunix: bx && bx.status !== 'REVOKED' ? connectionDto(bx) : null,
     bitunixAccount: bx && bx.status !== 'REVOKED' ? await bitunixAccountView(db, bx) : null,
-    lighter: lighter ? connectionDto(lighter) : null,
-    lighterAccount: lighter ? lighterAccountView(lighter) : null,
-    lighterTrade: lighterTradePermission(lighter, capabilityStateOf(control)),
+    /** Shown when the investor had a Lighter connection: Lighter is removed, configure MEXC or Bitunix. */
+    legacyLighter: lt ? { notice: LIGHTER_REMOVED_TEXT, hasOtherExchange: !!active || !!(bx && bx.status !== 'REVOKED') } : null,
     liveContracts: contractsOf('MEXC').map(({ id, symbol, exchangeSymbol }) => ({ id, symbol, exchangeSymbol })),
     entries: { allowed: !first, reason: first?.reason ?? null, reasonText: first?.text ?? null, blockers: mexc.entries.blockers },
     exchanges
@@ -159,15 +150,16 @@ export async function adminLiveData() {
     .orderBy(asc(schema.instruments.symbol), asc(schema.instruments.exchange));
   const control = await getLiveControl(db);
   const connections = await listConnections(db);
-  const rows = await db.select().from(schema.exchangeConnections).where(ne(schema.exchangeConnections.status, 'REVOKED'));
+  // A connection of a removed exchange (Lighter) is never listed as a Live account.
+  const rows = (await db.select().from(schema.exchangeConnections).where(ne(schema.exchangeConnections.status, 'REVOKED'))).filter((r) => r.exchange === 'MEXC' || r.exchange === 'BITUNIX');
   const state = controlState(control);
   const evidence = liveControlDto(control).capabilities as Record<string, { state: string } | undefined>;
-  const caps = [...MEXC_CAPABILITIES, ...BITUNIX_CAPABILITIES, ...LIGHTER_CAPABILITIES].map((c) => ({ id: c.id, exchange: capabilityExchange(c.id), summary: c.summary, documented: c.documented, mock: c.mock, readOnly: c.readOnly, gaps: c.gaps, docs: c.docs }));
+  const caps = [...MEXC_CAPABILITIES, ...BITUNIX_CAPABILITIES].map((c) => ({ id: c.id, exchange: capabilityExchange(c.id), summary: c.summary, documented: c.documented, mock: c.mock, readOnly: c.readOnly, gaps: c.gaps, docs: c.docs }));
 
   // Per connection: every condition that blocks a regular (signal-driven) Live entry on THAT
   // exchange — the same function the investor's own pages use.
   const blockersOf = (row: ConnectionRow) => {
-    const ex = (row.exchange === 'BITUNIX' || row.exchange === 'LIGHTER' ? row.exchange : 'MEXC') as 'MEXC' | 'BITUNIX' | 'LIGHTER';
+    const ex = (row.exchange === 'BITUNIX' ? 'BITUNIX' : 'MEXC') as 'MEXC' | 'BITUNIX';
     const allowlisted = contracts.some((x) => x.exchange === ex && x.status === 'PUBLISHED' && x.liveAllowed);
     return entryBlockersFor(db, ex, row.ownerId, row, { state, evidence, allowlisted });
   };
@@ -186,7 +178,7 @@ export async function adminLiveData() {
     // Only the capabilities the order path actually checks (MEXC read-only rows are evidence, not gates).
     // Maker-execution capabilities gate only that opt-in feature (market orders do not need them).
     const MAKER_ONLY = new Set<string>(['BITUNIX_POST_ONLY_ENTRY', 'BITUNIX_ORDER_CANCEL', 'BITUNIX_LIMIT_TP_COEXISTENCE']);
-    const gating = new Set<string>(ex === 'MEXC' ? ORDER_CAPABILITIES : ex === 'BITUNIX' ? BITUNIX_CAPABILITIES.map((c) => c.id).filter((id) => !MAKER_ONLY.has(id)) : [...LIGHTER_ACCOUNT_CAPABILITIES, 'LIGHTER_OPEN_WITH_LINKED_STOP', 'LIGHTER_REDUCE_ONLY_CLOSE']);
+    const gating = new Set<string>(ex === 'MEXC' ? ORDER_CAPABILITIES : ex === 'BITUNIX' ? BITUNIX_CAPABILITIES.map((c) => c.id).filter((id) => !MAKER_ONLY.has(id)) : []);
     const pending = capabilities.filter((x) => x.state === 'PENDING' && gating.has(x.id)).map((x) => x.id);
     if (pending.length)
       blocking.push({ reason: 'CAPABILITY_PENDING', text: `No operator record (VERIFIED or PILOT_ACCEPTED) for ${pending.join(', ')}: the ${exchangeLabel(ex)} adapter refuses ${pending.length === 1 ? 'that order type' : 'those order types'} (CAPABILITY_UNVERIFIED).` });
@@ -215,24 +207,5 @@ export async function adminLiveData() {
   };
 }
 
-const LIVE_EXCHANGES = ['MEXC', 'BITUNIX', 'LIGHTER'] as const;
-const capabilityExchange = (id: string) => (id.startsWith('BITUNIX_') ? 'BITUNIX' : id.startsWith('LIGHTER_') ? 'LIGHTER' : 'MEXC');
-
-/** The Lighter account as last reconciled (USDC; never mixed with USDT), for the investor's own view. */
-export function lighterAccountView(c: ConnectionRow) {
-  const st = (c.accountState ?? {}) as {
-    currency?: string;
-    balance?: { collateral: string; available: string; totalAssetValue: string | null; atMs: number };
-    tradingMode?: string | null;
-    positions?: { marketId: number; symbol: string; side: string | null; size: string; avgEntryPrice: string | null; liquidationPrice: string | null; unrealizedPnl: string | null; fundingPaidOutUsdc: string | null; openOrders: number }[];
-  };
-  return {
-    currency: 'USDC' as const,
-    balance: st.balance ?? null,
-    tradingMode: st.tradingMode ?? null,
-    positions: st.positions ?? [],
-    lastSyncAt: c.lastSyncAt?.toISOString() ?? null,
-    lastSyncOkAt: c.lastSyncOkAt?.toISOString() ?? null,
-    lastSyncError: c.lastSyncError
-  };
-}
+const LIVE_EXCHANGES = ['MEXC', 'BITUNIX'] as const;
+const capabilityExchange = (id: string) => (id.startsWith('BITUNIX_') ? 'BITUNIX' : 'MEXC');

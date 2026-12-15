@@ -1176,12 +1176,19 @@ export const positionTargets = pgTable(
     execution: text('execution').notNull().default('SOFTWARE'),
     /** Why the target is (back) on the software path, or the last exchange-limit event. */
     executionNote: text('execution_note'),
+    /** Limit take profit state of this target (migration 0048; TARGET_LIMIT_STATES). NULL = never managed by limit TP. */
+    limitState: text('limit_state'),
+    limitStateAt: timestamp('limit_state_at', { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: updatedAt()
   },
   (t) => [
     uniqueIndex('position_targets_level_key').on(t.positionId, t.levelId),
     check('position_targets_execution_valid', sql`${t.execution} IN ('SOFTWARE', 'EXCHANGE_LIMIT')`),
+    check(
+      'position_targets_limit_state_valid',
+      sql`${t.limitState} IS NULL OR ${t.limitState} IN ('PLACEMENT_PENDING', 'AWAITING_POSITION_LINK', 'SUBMIT_UNCONFIRMED', 'RESTING', 'PARTIALLY_FILLED', 'FILLED', 'CROSSED', 'BELOW_MINIMUM', 'REJECTED', 'CANCELLED', 'RECOVERY_REQUIRED', 'MARKET_FALLBACK', 'UNAVAILABLE')`
+    ),
     check('position_targets_trigger_rule_valid', sql`${t.triggerRule} IN ('TOUCH', 'ARM_PULLBACK')`),
     check('position_targets_status_valid', sql`${t.status} IN ('PENDING', 'REQUESTED', 'PARTIAL', 'DONE', 'CANCELLED')`),
     check('position_targets_quantities', sql`${t.plannedContracts} >= 0 AND ${t.requestedContracts} >= 0 AND ${t.filledContracts} >= 0 AND ${t.filledContracts} <= ${t.plannedContracts}`)
@@ -1969,6 +1976,10 @@ export const venueOrders = pgTable(
     submittedAt: timestamp('submitted_at', { withTimezone: true }),
     cancelRequestedAt: timestamp('cancel_requested_at', { withTimezone: true }),
     finalAt: timestamp('final_at', { withTimezone: true }),
+    /** Last read of this order from the exchange (migration 0048). */
+    lastReconciledAt: timestamp('last_reconciled_at', { withTimezone: true }),
+    /** Order-block revision the position was opened with (target configuration version). */
+    configRevision: integer('config_revision'),
     createdAt: createdAt(),
     updatedAt: updatedAt()
   },

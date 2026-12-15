@@ -1,6 +1,5 @@
 import { PageContainer } from '@/components/layout/PageContainer';
 import { BitunixConnectionCard } from '@/components/live/BitunixConnectionCard';
-import { LighterConnectionCard } from '@/components/live/LighterConnectionCard';
 import { LiveTradingClient } from '@/components/live/LiveTradingClient';
 import { MakerExecutionsCard } from '@/components/live/MakerExecutionsCard';
 import { liveStatusFor } from '@/server/live';
@@ -22,9 +21,13 @@ export default async function LiveTradingPage() {
       <div className="mt-4">
         <BitunixConnectionCard initial={status.bitunix} account={status.bitunixAccount} />
       </div>
-      <div className="mt-4">
-        <LighterConnectionCard initial={status.lighter} account={status.lighterAccount} trade={status.lighterTrade} />
-      </div>
+      {status.legacyLighter && (
+        <div className="mt-4 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-sm text-warn" data-testid="lighter-removed">
+          <p className="font-semibold">Lighter is no longer supported</p>
+          <p className="mt-1 text-xs">{status.legacyLighter.notice}</p>
+          {!status.legacyLighter.hasOtherExchange && <p className="mt-1 text-xs">You have no active exchange: connect MEXC or Bitunix above to trade. Nothing was switched for you.</p>}
+        </div>
+      )}
       <div className="mt-4">
         <MakerExecutionsCard />
       </div>

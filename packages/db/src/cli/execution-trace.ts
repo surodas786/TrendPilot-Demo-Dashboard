@@ -20,7 +20,7 @@ import { entryExecutions, exchangeConnections, fills, instruments, jobs, liveCon
 import { readHistoryTrades, readPendingPositions, readPendingTpsl } from '../live/bitunixAccount';
 import { bitunixRequesterFor } from '../live/bitunixConnection';
 import { capabilityStateOf } from '../live/liveMode';
-import { makerExecutionFlag, makerSupportFor } from '../live/makerAvailability';
+import { limitTakeProfitFlag, makerExecutionFlag, makerSupportFor } from '../live/makerAvailability';
 import { MAKER_ENTRY_CAPABILITIES, MAKER_TP_CAPABILITIES } from '../live/capabilities';
 import { codeRevision } from '../revision';
 import { entryOutcomeOf, takeProfitTargetView, venueOrderDto } from '../live/makerReadModels';
@@ -100,7 +100,7 @@ try {
 
   show('Deployment as seen from this checkout and the running worker', {
     checkoutRevision: codeRevision(process.env),
-    thisProcessEnv: { MAKER_EXECUTION: makerExecutionFlag(process.env) ? 'on' : 'off (or unset)', LIVE_ORDER_TRANSPORT: process.env.LIVE_ORDER_TRANSPORT ?? 'unset' },
+    thisProcessEnv: { MAKER_EXECUTION: makerExecutionFlag(process.env) ? 'on' : 'off (or unset)', LIMIT_TAKE_PROFIT: limitTakeProfitFlag(process.env) ? 'on' : 'off (or unset)', LIVE_ORDER_TRANSPORT: process.env.LIVE_ORDER_TRANSPORT ?? 'unset' },
     workerHeartbeats: beats.map((b) => ({ service: b.service, instance: b.instance, revision: (b.detail as { revision?: string })?.revision ?? null, flags: (b.detail as { flags?: unknown })?.flags ?? 'not reported (worker revision predates flag reporting)', lastSeenAt: b.lastSeenAt, stoppedAt: b.stoppedAt })),
     latestMigrations: migrations
   });

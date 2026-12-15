@@ -1,5 +1,5 @@
 import { bitunixRequesterFor, connectionDto, connectionFor, getDb, recordAudit, syncBitunixConnection, syncLiveAccount } from '@trendpilot/db';
-import { DomainError, ErrorCode, exchangeLabel, isExchangeId } from '@trendpilot/domain';
+import { DomainError, ErrorCode, exchangeLabel, exchangeUnavailableReason, isExchangeId } from '@trendpilot/domain';
 import { bitunixLines, manualSyncUnavailable, mexcLines, type InvestorSyncResult } from '@/server/investorSync';
 import { now } from '@/server/clock';
 import { json, route } from '@/server/http';
@@ -13,14 +13,15 @@ export const dynamic = 'force-dynamic';
  * never another investor) through that exchange's own sync path:
  *   MEXC    → syncLiveAccount (balances, positions, manual closes, fills, stop coverage, drift)
  *   BITUNIX → syncBitunixConnection (read-only Bitunix mirror: wallet, positions, closes, fills)
- *   LIGHTER → refused with the reason (the worker reconciles Lighter on its schedule)
+ *   LIGHTER → refused: Lighter support was removed (history stays readable)
  * Read-only towards the exchange: no order is placed, cancelled or retried, no signal replayed.
  * Without `exchange` it syncs MEXC (older clients).
  */
 export const POST = route(async (req, { correlationId }) => {
   const { user } = await requireInvestor(req);
   const raw = (new URL(req.url).searchParams.get('exchange') ?? 'MEXC').toUpperCase();
-  if (!isExchangeId(raw)) throw new DomainError(400, ErrorCode.VALIDATION_FAILED, 'exchange must be MEXC, BITUNIX or LIGHTER.');
+  if (raw === 'LIGHTER') throw new DomainError(400, ErrorCode.VALIDATION_FAILED, exchangeUnavailableReason(raw) ?? 'Exchange not supported.');
+  if (!isExchangeId(raw)) throw new DomainError(400, ErrorCode.VALIDATION_FAILED, 'exchange must be MEXC or BITUNIX.');
   const exchange = raw;
   const db = getDb();
   const c = await connectionFor(db, user.id, exchange);

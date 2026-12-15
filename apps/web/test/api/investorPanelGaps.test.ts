@@ -105,8 +105,9 @@ describe('1. My Trades sync is exchange-aware', () => {
 
   it('an exchange without a connection, Lighter, another investor and a bad value are refused with the reason', async () => {
     const lighter = await sync('LIGHTER');
-    expect(lighter.status).toBe(404);
-    expect(lighter.body.message).toBe('No Lighter connection is set up.');
+    // Lighter support was removed: refused before any connection lookup, with the removal reason.
+    expect(lighter.status).toBe(400);
+    expect(lighter.body.message).toMatch(/Lighter is no longer supported/);
     const b = await sync('BITUNIX', cookies.b); // B has no Bitunix connection; A's is never used for B
     expect(b.status).toBe(404);
     expect(b.body.message).toBe('No Bitunix connection is set up.');
@@ -122,7 +123,7 @@ describe('2. Live eligibility per exchange', () => {
     const s = await status();
     const mx = s.exchanges.find((e: { exchange: string }) => e.exchange === 'MEXC');
     const bu = s.exchanges.find((e: { exchange: string }) => e.exchange === 'BITUNIX');
-    expect(s.exchanges.map((e: { exchange: string }) => e.exchange)).toEqual(['MEXC', 'BITUNIX']); // Lighter not connected: not listed
+    expect(s.exchanges.map((e: { exchange: string }) => e.exchange)).toEqual(['MEXC', 'BITUNIX']); // Lighter removed: never listed
     expect(mx.connection.text).toBe('Verified');
     expect(bu.connection.text).toBe('Verified');
     expect(bu.entries.allowed).toBe(false);

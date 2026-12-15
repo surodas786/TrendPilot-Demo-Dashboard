@@ -56,7 +56,6 @@ execution and the intent records why (`EXECUTION: maker-first requested, market 
 | Bitunix, Hedge mode | Implemented (gated) | Implemented (gated) | Documented `effect: POST_ONLY`, `batch_order` (≤ 5), `cancel_orders`, depth, `roleType` |
 | Bitunix, One-Way | No | No | TrendPilot's Bitunix path is Hedge-only and never changes the mode |
 | MEXC | No | No | Adapter unchanged; no Post Only / cancel / batch implemented or verified |
-| Lighter | No | No | Adapter unchanged |
 | Paper | No | No | Simulator unchanged |
 
 Availability = `MAKER_EXECUTION=on` + Live + Bitunix + connection in HEDGE + capabilities. The
@@ -122,10 +121,8 @@ Interruptions checked before every replacement and the fallback, and during the 
   - legs are taken nearest target first, and all legs together never exceed the position;
   - a share below the exchange minimum is never inflated (`LEG_BELOW_MINIMUM`, software path);
   - legs are sent in `batch_order` requests of at most 5, and each child's result is handled on its own.
-- A target with a live leg is `EXCHANGE_LIMIT`, and the software trigger skips it. A refused leg goes back to `SOFTWARE`, with the reason shown.
-- **Already executable** target (best bid ≥ target for a Long, best ask ≤ target for a Short):
-  only that target's share closes at market through the existing close path
-  (`ALREADY_EXECUTABLE_TARGET`). If the price comes back, the leg is placed again.
+- An owned target is `EXCHANGE_LIMIT`, and the software trigger skips it. See the 15 Dec section for
+  maker-only handling of refused, crossed and below-minimum targets.
 - Fills are booked per trade (`bitunix-trade:<tradeId>`) through the existing exit recording: the
   target advances, the stop follows the remainder, and P&L and fees are as reported. The position
   sync books the same trades under the same keys, so each is booked once.
@@ -137,6 +134,58 @@ Interruptions checked before every replacement and the fallback, and during the 
   Hedge CLOSE cannot open the other side.
 - **Position closed** (any reason): legs are cancelled by client ID and confirmed, and failures are
   retried. `cancel_all_orders` is never called, so manual or other orders are never touched.
+
+## 15 Dec 2026: fixed / split take profit as resting maker limits (migration 0048)
+
+Why it never rested on Bitunix before: on production the feature was never on (no `MAKER_EXECUTION`,
+the three TP capabilities PENDING, no block opted in), so every target used the software trigger
+(arm, then market close). The code had six defects on top of that, each fixed here:
+
+1. When Bitunix had not yet listed the leg at booking time, `exchangePositionRef` was missing. The
+   first placement then got `REDUCE_ONLY_NO_POSITION`, was treated as permanent ("not resent"), and
+   nothing woke the job again once the position sync linked the ref. Now the target waits in
+   `AWAITING_POSITION_LINK`. The sync wakes `tp.limit` as soon as it links the position, and after
+   10 min the target goes to `RECOVERY_REQUIRED`.
+2. An already-executable target closed at market (taker), and refused, below-minimum and
+   retry-exhausted targets fell back to the software market close without saying so. Now the
+   default is **maker only**:
+   - crossed → `CROSSED` (checked every 5 s; placed when the book allows; never sent as GTC);
+   - below minimum → `BELOW_MINIMUM`;
+   - refused → `REJECTED` with Bitunix's code and message.
+   A market fallback exists only as a separate per-block option
+   (`execution.takeProfit.marketFallback`, labelled "taker fees" in the editor).
+3. Targets were created `SOFTWARE`, so the software trigger could race the first placement. They are
+   now created `EXCHANGE_LIMIT` / `PLACEMENT_PENDING` when the entry is booked.
+4. The worker revives open positions with owned targets on restart, not only those with live legs.
+5. A leg not visible at the venue is looked up again by clientId before any replacement, so late
+   visibility never produces a duplicate.
+6. Any close larger than the free quantity (not only a full close) clears this position's resting
+   legs first. A cancel error never blocks the close: it is recorded as `TP_LEG_CANCEL_FAILED` and
+   the TP sync is re-run.
+
+Flag: `LIMIT_TAKE_PROFIT=on` enables only the take-profit limits (`MAKER_EXECUTION=on` covers both).
+The capabilities `BITUNIX_HEDGE_CLOSE_BY_POSITION`, `BITUNIX_ORDER_CANCEL` and
+`BITUNIX_LIMIT_TP_COEXISTENCE` must still be recorded first.
+
+Per-target state (`position_targets.limit_state`, shown on My Trades / holding detail):
+
+| State | Meaning |
+|---|---|
+| `PLACEMENT_PENDING` | Entry fill confirmed; Post Only limit being placed |
+| `AWAITING_POSITION_LINK` | Waiting for Bitunix to list the position (positionId) |
+| `SUBMIT_UNCONFIRMED` | Sent; waiting for Bitunix to confirm (looked up by clientId) |
+| `RESTING` | Accepted by Bitunix (shown only after acceptance) |
+| `PARTIALLY_FILLED` / `FILLED` | From Bitunix trades (`roleType` and fees as reported) |
+| `CROSSED` / `BELOW_MINIMUM` / `REJECTED` / `CANCELLED` | Unplaceable or ended, with reason |
+| `RECOVERY_REQUIRED` | Unconfirmed after the wait or an unconfirmed cancel; operator check |
+| `MARKET_FALLBACK` | Closed at market by the opt-in fallback (taker) |
+| `UNAVAILABLE` | Feature off for this block or account; software trigger |
+
+`venue_orders` also stores `last_reconciled_at` and `config_revision`.
+
+One-way mode: TrendPilot's Bitunix entries require Hedge mode (`POSITION_MODE_MISMATCH`), so no
+one-way closing mapping is used. Bitunix documents `tradeSide` as "only required in hedge-mode" and
+does not document `reduceOnly` semantics for limit orders. This stays unverified.
 
 ## UI and audit
 
@@ -207,8 +256,9 @@ reached / Waiting". Code-level findings:
 
 ## Enable / roll back
 
-Enable (after the pilot): set `MAKER_EXECUTION=on` in the worker's and web's `.env`, restart both, and
-record the capabilities. Investors then opt in per block.
+Enable (after the pilot): set `MAKER_EXECUTION=on` (or only `LIMIT_TAKE_PROFIT=on` for the take-profit
+limits) in the worker's and web's `.env`, restart both, and record the capabilities. Investors then
+opt in per block.
 
 Roll back:
 - Set `MAKER_EXECUTION=off` (or remove it) and restart. New intents use market. Running maker

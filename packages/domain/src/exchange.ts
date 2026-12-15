@@ -8,41 +8,51 @@
  *  - the exchange EXECUTION symbol the exchange API takes (MEXC `BTC_USDT`, Bitunix `BTCUSDT`).
  */
 
-export const EXCHANGES = ['MEXC', 'BITUNIX', 'LIGHTER'] as const;
+export const EXCHANGES = ['MEXC', 'BITUNIX'] as const;
 export type ExchangeId = (typeof EXCHANGES)[number];
 
-export const EXCHANGE_LABEL: Record<ExchangeId, string> = { MEXC: 'MEXC', BITUNIX: 'Bitunix', LIGHTER: 'Lighter' };
-
-/** Display name for any stored exchange value ("Bitunix", "Lighter"); unknown values are shown as stored. */
-export const exchangeLabel = (exchange: string | null | undefined): string => (exchange && isExchangeId(exchange) ? EXCHANGE_LABEL[exchange] : (exchange ?? ''));
-
 /**
- * Exchanges TrendPilot can trade Live on. Lighter is not listed: its pairs trade in Paper, and an
- * investor can connect and verify a Lighter account (Lighter plan Step 4), but every Live ENTRY path
- * refuses an exchange that is not listed here, instead of treating it as MEXC.
+ * Exchanges TrendPilot no longer supports (15 Dec 2026: Lighter removed, migration 0049). Their
+ * value stays valid in historical records (accounts, trades, fills, fees, P&L, audit) so reports stay
+ * accurate, but it is never offered, accepted as input, connected, routed or traded.
  */
+export const LEGACY_EXCHANGES = ['LIGHTER'] as const;
+export type LegacyExchangeId = (typeof LEGACY_EXCHANGES)[number];
+export const isLegacyExchange = (v: unknown): v is LegacyExchangeId => typeof v === 'string' && (LEGACY_EXCHANGES as readonly string[]).includes(v);
+
+export const EXCHANGE_LABEL: Record<ExchangeId, string> = { MEXC: 'MEXC', BITUNIX: 'Bitunix' };
+const LEGACY_LABEL: Record<LegacyExchangeId, string> = { LIGHTER: 'Lighter (removed)' };
+
+/** Display name for any stored exchange value; a removed exchange is labelled as such, unknown values are shown as stored. */
+export const exchangeLabel = (exchange: string | null | undefined): string =>
+  exchange && isExchangeId(exchange) ? EXCHANGE_LABEL[exchange] : exchange && isLegacyExchange(exchange) ? LEGACY_LABEL[exchange] : (exchange ?? '');
+
+/** Exchanges TrendPilot can trade Live on. */
 export const TRADABLE_EXCHANGES = ['MEXC', 'BITUNIX'] as const satisfies readonly ExchangeId[];
 export type TradableExchangeId = (typeof TRADABLE_EXCHANGES)[number];
 export const isTradableExchange = (v: unknown): v is TradableExchangeId => typeof v === 'string' && (TRADABLE_EXCHANGES as readonly string[]).includes(v);
 
-/**
- * Exchanges with a Paper simulator account: MEXC (USDT) and Lighter (USDC, isolated balance; Lighter
- * plan Step 3). Bitunix is Live only. Paper never reaches an exchange.
- */
-export const PAPER_EXCHANGES = ['MEXC', 'LIGHTER'] as const satisfies readonly ExchangeId[];
+/** Exchanges with a Paper simulator account: MEXC (USDT). Bitunix is Live only. Paper never reaches an exchange. */
+export const PAPER_EXCHANGES = ['MEXC'] as const satisfies readonly ExchangeId[];
 export type PaperExchangeId = (typeof PAPER_EXCHANGES)[number];
 export const isPaperExchange = (v: unknown): v is PaperExchangeId => typeof v === 'string' && (PAPER_EXCHANGES as readonly string[]).includes(v);
 
-/** Why an exchange cannot be connected or traded LIVE yet, or null when it can. */
+/** Shown wherever a removed exchange is met in configuration (an old block, connection or route target). */
+export const LIGHTER_REMOVED_TEXT = 'Lighter is no longer supported by TrendPilot. Trading on Lighter is disabled; configure MEXC or Bitunix to trade. Your Lighter history stays available.';
+
+/** Why an exchange cannot be connected or traded LIVE, or null when it can. */
 export function exchangeUnavailableReason(exchange: string | null | undefined): string | null {
   if (isTradableExchange(exchange)) return null;
-  if (exchange === 'LIGHTER') return 'Lighter Live is not enabled for this account yet: it needs a verified Lighter connection approved by an administrator, the Lighter contract on the Live allowlist and the deployment\'s Lighter Live settings. Lighter Paper is available.';
+  if (exchange === 'LIGHTER') return LIGHTER_REMOVED_TEXT;
   return `Exchange ${exchange ?? '(none)'} is not supported.`;
 }
 
 export const isExchangeId = (v: unknown): v is ExchangeId => typeof v === 'string' && (EXCHANGES as readonly string[]).includes(v);
 
-/** Request input → exchange. Missing means MEXC (every record and client from before Bitunix). */
+/**
+ * Request input → exchange. Missing means MEXC (every record and client from before Bitunix). A
+ * removed exchange (Lighter) is not accepted: new configuration on it is refused.
+ */
 export function parseExchangeId(v: unknown): ExchangeId | null {
   if (v === undefined || v === null || v === '') return 'MEXC';
   const s = typeof v === 'string' ? v.trim().toUpperCase() : '';
@@ -64,9 +74,6 @@ export function bitunixSymbolFor(raw: string): string | null {
   s = s.replace(/\.P$/, '').replace(/PERP$/, '').replace(/_/g, '');
   return isBitunixFuturesSymbol(s) ? s : null;
 }
-
-/** Lighter market IDs are non-negative integers from the official catalog; never derived from a ticker. */
-export const isLighterMarketId = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 2 ** 31 - 1;
 
 /** Key of the in-memory market-data cache: exchange first, so equal symbols never collide. */
 export const marketKey = (exchange: ExchangeId, exchangeSymbol: string) => `${exchange}:${exchangeSymbol}`;

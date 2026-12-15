@@ -137,7 +137,7 @@ export function LiveAdmin({ initial }: { initial: LiveAdminData }) {
               <p className="mt-1 text-xs text-subtle">
                 Allowlisted: {x.allowlisted.length ? x.allowlisted.join(', ') : 'none'} · accounts ready {x.readyAccounts}/{x.accounts}
               </p>
-              <p className="mt-1 text-xs text-subtle">Capabilities: {x.capabilities.map((cap) => `${cap.id.replace(/^(BITUNIX|LIGHTER)_/, '')} ${cap.state}`).join(' · ')}</p>
+              <p className="mt-1 text-xs text-subtle">Capabilities: {x.capabilities.map((cap) => `${cap.id.replace(/^BITUNIX_/, '')} ${cap.state}`).join(' · ')}</p>
               {x.pilotAccepted.length > 0 && (
                 <p className="mt-1 text-xs text-warn" data-testid={`live-pilot-${x.exchange}`}>
                   {x.pilotAccepted.length} {x.pilotAccepted.length === 1 ? 'capability is' : 'capabilities are'} PILOT_ACCEPTED, not VERIFIED. The adapter sends these order types, so this status alone does not block entries.
@@ -206,7 +206,7 @@ export function LiveAdmin({ initial }: { initial: LiveAdminData }) {
             </div>
             <p className="mt-2 text-xs text-subtle">
               VERIFIED: observed on a real {ex.label} account
-              {ex.exchange === 'BITUNIX' ? ' (cite bitunix-pilot:<sha256> from ops:bitunix-pilot --execute)' : ex.exchange === 'LIGHTER' ? ' (cite lighter-tx:<hash>)' : ' (record the order IDs)'}. Pilot: accepted for the supervised first trades, which are themselves
+              {ex.exchange === 'BITUNIX' ? ' (cite bitunix-pilot:<sha256> from ops:bitunix-pilot --execute)' : ' (record the order IDs)'}. Pilot: accepted for the supervised first trades, which are themselves
               the evidence.
             </p>
           </Card>

@@ -91,10 +91,14 @@ export function TakeProfitExecutionNote({ t }: { t: Pick<TradeDetailDto, 'execut
   const software = tp.targets.filter((x) => x.status !== 'DONE' && x.execution === 'SOFTWARE');
   const fromJob = software.map((x) => x.executionNote?.match(/^limit take profit unavailable \((.*)\)$/)?.[1] ?? x.executionNote).filter(Boolean) as string[];
   const notes = [...new Set(fromJob.length ? fromJob : tp.unavailableReason ? [tp.unavailableReason] : [])];
+  const policy = tp.marketFallback
+    ? ' Market fallback is ON: a target that cannot rest closes at market (taker fee).'
+    : ' Maker-only: a target that cannot rest is shown as not placed and is not closed at market.';
+  const ownedNotResting = tp.targets.filter((x) => x.status !== 'DONE' && x.execution === 'EXCHANGE_LIMIT' && !x.exchangeConfirmed).length;
   const text =
     tp.requested === 'MAKER_LIMIT'
-      ? anyLimit
-        ? 'Limit take profit requested: each target rests as a Post Only closing limit at Bitunix once the exchange accepts it.'
+      ? anyLimit || ownedNotResting
+        ? `Limit take profit requested: each target rests as a Post Only closing limit at Bitunix; "Resting on Bitunix" appears only after Bitunix accepted it.${policy}`
         : `Limit take profit was requested, but no closing limit has been placed at the exchange for this position.${notes.length ? ` Reason: ${notes.map((n) => executionReasonText(n)).join('; ')}.` : ''} The targets run on TrendPilot’s software trigger (market close).`
       : t.mode === 'LIVE'
         ? 'Market take profit (the saved setting): TrendPilot watches each target and closes its share with a reduce-only market order. No take-profit order rests at the exchange.'

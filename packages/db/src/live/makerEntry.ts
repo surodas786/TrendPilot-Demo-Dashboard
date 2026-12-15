@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import {
   bestAsk,
   bestBid,
@@ -22,7 +22,7 @@ import {
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { completeJob, scheduleEntityJob, type JobRow } from '../jobs';
-import { entryExecutions, instruments, jobs, orderBlocks, orderIntents, positions, signalEvents, venueOrders } from '../schema';
+import { entryExecutions, instruments, jobs, orderBlocks, orderIntents, positions, positionTargets, signalEvents, venueOrders } from '../schema';
 import { newClientOrderId } from '../paper/clientOrderId';
 import { recordOpeningOutcome, releaseIntent, type SubmitHooks } from '../paper/entry';
 import { requestExit } from '../paper/exits';
@@ -716,9 +716,18 @@ export async function reviveMakerJobs(db: Executor, ownerId: string, now: Date):
     .selectDistinct({ positionId: venueOrders.positionId })
     .from(venueOrders)
     .where(and(eq(venueOrders.ownerId, ownerId), eq(venueOrders.purpose, 'TP_LIMIT'), inArray(venueOrders.status, [...ACTIVE])));
-  for (const l of legs) {
-    if (!l.positionId || (await live('tp.limit', l.positionId))) continue;
-    await scheduleEntityJob(db, 'tp.limit', l.positionId, now, { positionId: l.positionId });
+  // Open Live positions whose targets are owned by limit take profit but have no live leg yet
+  // (placement pending, crossed, awaiting the positionId, or a crash between booking and the first
+  // run): their job is revived too, so restart / reconnect never leaves a target unmanaged.
+  const owned = await db
+    .selectDistinct({ positionId: positionTargets.positionId })
+    .from(positionTargets)
+    .innerJoin(positions, eq(positions.id, positionTargets.positionId))
+    .where(and(eq(positions.ownerId, ownerId), eq(positions.mode, 'LIVE'), eq(positions.status, 'OPEN'), eq(positionTargets.execution, 'EXCHANGE_LIMIT'), ne(positionTargets.status, 'DONE')));
+  const ids = new Set([...legs.map((l) => l.positionId), ...owned.map((o) => o.positionId)]);
+  for (const id of ids) {
+    if (!id || (await live('tp.limit', id))) continue;
+    await scheduleEntityJob(db, 'tp.limit', id, now, { positionId: id });
     takeProfits += 1;
   }
   return { entries, takeProfits };

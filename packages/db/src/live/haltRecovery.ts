@@ -39,7 +39,7 @@ export function haltRefOf(reason: string): string | null {
   return CLIENT_ID.test(ref) ? ref : null;
 }
 
-/** The first word of a halt reason: UNCERTAIN_ORDER, PROTECTION_FAILURE, POSITION_MODE, DRIFT, LIGHTER_DRIFT, OPERATOR, INVESTOR. */
+/** The first word of a halt reason: UNCERTAIN_ORDER, PROTECTION_FAILURE, POSITION_MODE, DRIFT, OPERATOR, INVESTOR (LIGHTER_DRIFT: legacy rows only). */
 export const haltKindOf = (reason: string | null): string => (reason ?? '').split(/[\s:]/)[0] || 'UNKNOWN';
 
 /**
@@ -78,7 +78,7 @@ const TERMINAL = ['FILLED', 'REJECTED', 'CANCELLED', 'EXPIRED'];
  */
 export async function recoveryBlocker(tx: Executor, conn: ConnectionRow, now: Date): Promise<{ outcome: 'WAITING' | 'MANUAL'; note: string } | null> {
   const ex = conn.exchange;
-  const label = ex === 'BITUNIX' ? 'Bitunix' : ex === 'LIGHTER' ? 'Lighter' : 'MEXC';
+  const label = ex === 'BITUNIX' ? 'Bitunix' : 'MEXC';
   const haltedAt = conn.haltedAt ?? now;
 
   // Repeated automatic halts point at a persistent problem: hand it to an administrator.

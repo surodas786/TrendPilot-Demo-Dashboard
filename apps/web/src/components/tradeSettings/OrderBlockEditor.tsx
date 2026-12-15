@@ -89,9 +89,6 @@ interface Props {
   /** Status of the investor's MEXC connection (null = none). Live needs VERIFIED (liveUnavailableReason). */
   liveConnectionStatus: string | null;
   bitunixConnectionStatus?: string | null;
-  /** Lighter connection status and the Lighter markets in this investor's Lighter Live scope. */
-  lighterConnectionStatus?: string | null;
-  lighterLiveIds?: string[];
   /** New entry prefilled from a saved block's settings, in `mode` (same pair). */
   copyFrom?: { block: OrderBlockDto; mode: BlockMode };
   timezone: string;
@@ -110,11 +107,10 @@ interface Props {
 }
 
 /** Adapted from the MagicPatterns TokenBlockEditor; persists through /v1/me/order-blocks. */
-export function OrderBlockEditor({ existing, instruments, versions, takenByMode, liveConnectionStatus, bitunixConnectionStatus = null, lighterConnectionStatus = null, lighterLiveIds = [], copyFrom, timezone, onDone, onEditBlock, onCopyToMode, adminExits = {}, protectionLimitations = {} }: Props) {
+export function OrderBlockEditor({ existing, instruments, versions, takenByMode, liveConnectionStatus, bitunixConnectionStatus = null, copyFrom, timezone, onDone, onEditBlock, onCopyToMode, adminExits = {}, protectionLimitations = {} }: Props) {
   /** The same rule as the server: Live needs a verified connection to the pair's exchange. */
-  // Live entries can be CONFIGURED with any verified exchange connection (a Lighter one included);
-  // activation is decided server-side.
-  const anyLive = liveUnavailableReason(liveConnectionStatus) === null || liveUnavailableReason(bitunixConnectionStatus, 'BITUNIX') === null || lighterConnectionStatus === 'VERIFIED';
+  // Live entries can be CONFIGURED with any verified MEXC or Bitunix connection; activation is decided server-side.
+  const anyLive = liveUnavailableReason(liveConnectionStatus) === null || liveUnavailableReason(bitunixConnectionStatus, 'BITUNIX') === null;
   let liveReason = liveUnavailableReason(liveConnectionStatus);
   const liveConnected = anyLive;
   const savedMode = existing ? (existing.mode as BlockMode) : undefined;
@@ -159,15 +155,8 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
   // The admin definition of THIS block's exchange and pair (never another pair's override).
   const adminExit: AdminExitView | null = adminExits[draft.instrumentId] ?? null;
   // Once a pair is chosen, Live follows THAT exchange's connection.
-  // Lighter is Live-ready only inside the server-decided Lighter Live scope (none by default).
-  const lighterLive = !!instrument && instrument.exchange === 'LIGHTER' && lighterLiveIds.includes(instrument.id);
-  if (instrument)
-    liveReason = liveUnavailableReason(
-      instrument.exchange === 'BITUNIX' ? bitunixConnectionStatus : instrument.exchange === 'MEXC' ? liveConnectionStatus : instrument.exchange === 'LIGHTER' ? lighterConnectionStatus : null,
-      instrument.exchange,
-      { lighterLive }
-    );
-  /** Order cost and money amounts are in the pair's settlement currency (USDC on Lighter). */
+  if (instrument) liveReason = liveUnavailableReason(instrument.exchange === 'BITUNIX' ? bitunixConnectionStatus : instrument.exchange === 'MEXC' ? liveConnectionStatus : null, instrument.exchange);
+  /** Order cost and money amounts are in the pair's settlement currency. */
   const ccy = costCurrency(instrument);
   const version = versions.find((v) => v.id === draft.strategyVersionId);
   /** The version the saved block uses now (a strategy switch applies to new entries only). */
@@ -334,18 +323,16 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
                   : [
                       { value: 'PAPER' as const, label: 'Paper' },
                       { value: 'LIVE' as const, label: liveConnected
-                          ? `Live (${[liveConnectionStatus === 'VERIFIED' && 'MEXC', bitunixConnectionStatus === 'VERIFIED' && 'Bitunix', lighterConnectionStatus === 'VERIFIED' && 'Lighter'].filter(Boolean).join(' / ')})`
+                          ? `Live (${[liveConnectionStatus === 'VERIFIED' && 'MEXC', bitunixConnectionStatus === 'VERIFIED' && 'Bitunix'].filter(Boolean).join(' / ')})`
                           : 'Live — connect an exchange first',
                         disabled: !liveConnected }
                     ]
             }
             hint={
               mode === 'LIVE'
-                ? (instrument && !isTradableExchange(instrument.exchange) && !lighterLive
-                    ? `You can save this ${exchangeName(instrument.exchange)} Live entry now; it stays paused and can be activated once your ${exchangeName(instrument.exchange)} account is approved for Live and the contract is on the Live allowlist (see the reason above).`
-                    : lighterLive
-                      ? 'Live sends real orders to your own Lighter account (USDC) with a linked native stop loss.'
-                      : `Live sends real orders to your own ${instrument?.exchange === 'BITUNIX' ? 'Bitunix (Hedge mode)' : 'MEXC'} Futures account with the stop loss in the same request.`)
+                ? (instrument && !isTradableExchange(instrument.exchange)
+                    ? (liveReason ?? `${exchangeName(instrument.exchange)} is not supported for Live.`)
+                    : `Live sends real orders to your own ${instrument?.exchange === 'BITUNIX' ? 'Bitunix (Hedge mode)' : 'MEXC'} Futures account with the stop loss in the same request.`)
                   + ' Entries also need the platform switch, administrator approval of your account and limits, your own activation (Live Trading page) and a contract on the Live allowlist. Same strategy rules and prices as Paper; separate balance, orders and positions.'
                 : 'Paper uses the simulator with an isolated paper balance. Same strategy rules and public prices as Live.'
             }
@@ -398,7 +385,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
               <p className="text-xs text-ink">
                 {mode === 'PAPER'
                   ? liveOnlyPairs.length
-                    ? `No pair can be traded in Paper: ${liveOnlyPairs.map((i) => pairOptionLabel(i)).join(', ')} ${liveOnlyPairs.length === 1 ? 'is' : 'are'} Live only (Paper simulates MEXC and Lighter contracts).`
+                    ? `No pair can be traded in Paper: ${liveOnlyPairs.map((i) => pairOptionLabel(i)).join(', ')} ${liveOnlyPairs.length === 1 ? 'is' : 'are'} Live only (Paper simulates MEXC contracts).`
                     : instruments.some((i) => i.status === 'PUBLISHED' && supportsMode(i, 'PAPER'))
                       ? 'Every Paper pair already has a Paper entry (one entry per pair and mode). Edit that entry instead.'
                       : 'No pair is published for Paper trading yet.'
@@ -424,7 +411,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           {err('instrumentId') && <p className="-mt-2 text-xs text-loss">{err('instrumentId')}</p>}
           {!fixedPair && mode === 'PAPER' && liveOnlyPairs.length > 0 && pairOptions.length > 0 && (
             <p className="-mt-2 text-xs text-subtle" data-testid="live-only-pairs">
-              Live only (Paper simulates MEXC and Lighter contracts): {liveOnlyPairs.map((i) => pairOptionLabel(i)).join(', ')}.{' '}
+              Live only (Paper simulates MEXC contracts): {liveOnlyPairs.map((i) => pairOptionLabel(i)).join(', ')}.{' '}
               {liveConnected ? (
                 <button type="button" className="font-semibold text-accent hover:underline" onClick={() => changeMode('LIVE')} data-testid="switch-to-live-inline">
                   Switch to Live
@@ -436,7 +423,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           )}
           {instrument && (
             <p className="-mt-2 text-xs text-subtle">
-              Exchange: {exchangeName(instrument.exchange)} {instrument.exchange === 'LIGHTER' ? `${instrument.quote} perpetual` : 'Futures'} (derived from the pair) · {instrument.exchange === 'LIGHTER' ? 'native symbol' : 'execution symbol'}{' '}
+              Exchange: {exchangeName(instrument.exchange)} Futures (derived from the pair) · execution symbol{' '}
               <span className="font-mono" data-testid="execution-symbol">
                 {instrument.exchangeSymbol}
               </span>
