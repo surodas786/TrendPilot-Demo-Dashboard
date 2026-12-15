@@ -3,7 +3,7 @@ import {
   assertModeAllowed,
   catalogIssues,
   changedFields,
-  MODE_LABELS,
+  modeLabel,
   modeChangeBlocker,
   exchangeLabel,
   exchangeUnavailableReason,
@@ -236,7 +236,7 @@ export async function updateBlock(owner: PublicUser, id: string, revision: numbe
       metadata: {
         revision: result.block.revision,
         ...(trailingConverted ? { trailingConvertedToTakeProfit: true } : {}),
-        ...(toMode ? { modeChange: { from: current.mode, to: toMode, note: `Switched from ${MODE_LABELS[current.mode as BlockMode]} to ${MODE_LABELS[toMode]} for future entries; paused.` } } : {})
+        ...(toMode ? { modeChange: { from: current.mode, to: toMode, note: `Switched from ${modeLabel(current.mode, current.exchange)} to ${modeLabel(toMode, current.exchange)} for future entries; paused.` } } : {})
       },
       correlationId
     });

@@ -12,7 +12,7 @@ import {
   isTradableExchange,
   adxSummary,
   liveUnavailableReason,
-  MODE_LABELS,
+  modeLabel,
   SIGNAL_GENERATOR_LABELS,
   NO_DAYS_WARNING,
   TRADING_DAYS_HELP,
@@ -152,6 +152,8 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
   const [confirmRestore, setConfirmRestore] = useState(false);
 
   const instrument = instruments.find((i) => i.id === draft.instrumentId);
+  /** The exchange the mode labels name (the chosen pair's; the saved block's before a pair loads). */
+  const exchangeOfBlock = instrument?.exchange ?? existing?.exchange ?? copyFrom?.block.exchange ?? null;
   // The admin definition of THIS block's exchange and pair (never another pair's override).
   const adminExit: AdminExitView | null = adminExits[draft.instrumentId] ?? null;
   // Once a pair is chosen, Live follows THAT exchange's connection.
@@ -282,7 +284,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           saved = a.data;
         }
       }
-      if (modeChanging) toast.success(`Switched to ${MODE_LABELS[mode]}`, { description: 'Settings kept. The entry is paused; resume it when you are ready.' });
+      if (modeChanging) toast.success(`Switched to ${modeLabel(mode, exchangeOfBlock)}`, { description: 'Settings kept. The entry is paused; resume it when you are ready.' });
       else
         toast.success(activate ? 'Saved & activated — waiting for signal' : 'Order block saved', {
           description: saved.status === 'ACTIVE' ? 'No position opens until a matching signal arrives.' : 'Paused until you resume it.'
@@ -308,7 +310,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           {copyFrom && (
             <p className="flex items-start gap-2 rounded-lg bg-inset px-3 py-2 text-xs text-muted" data-testid="copy-notice">
               <CopyIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-              New {MODE_LABELS[copyFrom.mode]} entry with the saved settings of your {MODE_LABELS[copyFrom.block.mode as BlockMode]} entry. That entry, its positions and orders stay as they are.
+              New {modeLabel(copyFrom.mode, exchangeOfBlock)} entry with the saved settings of your {modeLabel(copyFrom.block.mode, exchangeOfBlock)} entry. That entry, its positions and orders stay as they are.
             </p>
           )}
           <SegmentedControl<'PAPER' | 'LIVE'>
@@ -317,9 +319,9 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
             onChange={changeMode}
             options={
               existing
-                ? (['PAPER', 'LIVE'] as const).map((m) => ({ value: m, label: MODE_LABELS[m], disabled: m !== savedMode && !modeStatus?.allowed }))
+                ? (['PAPER', 'LIVE'] as const).map((m) => ({ value: m, label: modeLabel(m, exchangeOfBlock), disabled: m !== savedMode && !modeStatus?.allowed }))
                 : copyFrom
-                  ? [{ value: copyFrom.mode, label: MODE_LABELS[copyFrom.mode] }]
+                  ? [{ value: copyFrom.mode, label: modeLabel(copyFrom.mode, exchangeOfBlock) }]
                   : [
                       { value: 'PAPER' as const, label: 'Paper' },
                       { value: 'LIVE' as const, label: liveConnected
@@ -345,22 +347,22 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           )}
           {existing && otherMode && !modeStatus && (
             <p className="-mt-2 text-xs text-subtle" data-testid="mode-checking">
-              Checking whether this entry can switch to {MODE_LABELS[otherMode]}…
+              Checking whether this entry can switch to {modeLabel(otherMode, exchangeOfBlock)}…
             </p>
           )}
           {existing && otherMode && modeStatus?.blocker && (
             <div className="-mt-2 space-y-2 rounded-lg border border-warn/40 bg-warn/5 px-3 py-2" data-testid="mode-unavailable" data-code={modeStatus.blocker.code}>
               <p className="text-xs text-ink">
-                <span className="font-semibold">{MODE_LABELS[otherMode]} unavailable for this entry:</span> {modeStatus.blocker.message}
+                <span className="font-semibold">{modeLabel(otherMode, exchangeOfBlock)} unavailable for this entry:</span> {modeStatus.blocker.message}
               </p>
               {modeStatus.blocker.code === 'DESTINATION_EXISTS' && onEditBlock && (
                 <Button size="sm" icon={PencilIcon} onClick={() => onEditBlock((modeStatus.blocker as { destinationBlockId: string }).destinationBlockId)}>
-                  Edit the {MODE_LABELS[otherMode]} entry
+                  Edit the {modeLabel(otherMode, exchangeOfBlock)} entry
                 </Button>
               )}
               {modeStatus.blocker.code === 'BLOCK_IN_USE' && onCopyToMode && (
                 <Button size="sm" icon={CopyIcon} onClick={() => onCopyToMode(existing, otherMode)}>
-                  Copy saved settings to a new {MODE_LABELS[otherMode]} entry
+                  Copy saved settings to a new {modeLabel(otherMode, exchangeOfBlock)} entry
                 </Button>
               )}
               {modeStatus.blocker.code === 'LIVE_UNAVAILABLE' && (
@@ -374,8 +376,8 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
             <p className="-mt-2 flex items-start gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2 text-xs text-ink" data-testid="mode-change-notice">
               <ArrowLeftRightIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
               <span>
-                Saving switches this entry from {MODE_LABELS[savedMode]} to {MODE_LABELS[mode]} for future entries. Strategy, trading days and window, sizing and exits are kept. The
-                entry is paused after saving; resume it when you are ready. Past {MODE_LABELS[savedMode]} trades stay in {MODE_LABELS[savedMode]}.
+                Saving switches this entry from {modeLabel(savedMode, exchangeOfBlock)} to {modeLabel(mode, exchangeOfBlock)} for future entries. Strategy, trading days and window, sizing and exits are kept. The
+                entry is paused after saving; resume it when you are ready. Past {modeLabel(savedMode, exchangeOfBlock)} trades stay in {modeLabel(savedMode, exchangeOfBlock)}.
               </span>
             </p>
           )}
@@ -713,7 +715,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <Button onClick={() => onDone()}>Cancel</Button>
           <Button onClick={requestSave} loading={saving}>
-            {modeChanging ? `Save and switch to ${MODE_LABELS[mode]}` : 'Save'}
+            {modeChanging ? `Save and switch to ${modeLabel(mode, exchangeOfBlock)}` : 'Save'}
           </Button>
           {!existing && (
             <Button variant="primary" onClick={() => submit(true)} loading={saving}>
@@ -736,13 +738,13 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
       />
       <ConfirmDialog
         open={confirmModeChange}
-        title={`Switch to ${MODE_LABELS[mode]}?`}
+        title={`Switch to ${modeLabel(mode, exchangeOfBlock)}?`}
         description={
           savedMode
-            ? `This entry will trade future signals in ${MODE_LABELS[mode]} instead of ${MODE_LABELS[savedMode]}. Your settings are kept and the entry is paused until you resume it.${mode === 'LIVE' ? ` Live sends real orders to your own ${exchangeName(instrument?.exchange ?? 'MEXC')} account once every Live check passes.` : ''}`
+            ? `This entry will trade future signals in ${modeLabel(mode, exchangeOfBlock)} instead of ${modeLabel(savedMode, exchangeOfBlock)}. Your settings are kept and the entry is paused until you resume it.${mode === 'LIVE' ? ` Live sends real orders to your own ${exchangeName(instrument?.exchange ?? 'MEXC')} account once every Live check passes.` : ''}`
             : ''
         }
-        confirmLabel={`Switch to ${MODE_LABELS[mode]}`}
+        confirmLabel={`Switch to ${modeLabel(mode, exchangeOfBlock)}`}
         onConfirm={() => {
           setConfirmModeChange(false);
           void submit(false);

@@ -159,6 +159,15 @@ export class MockBitunixMakerExchange extends MockBitunixExchange {
       const { tradeSide: _t, positionId: _p, cancelRequested: _c, ...rest } = o;
       return { ...rest, positionMode: this.mode, marginMode: 'ISOLATION', leverage: 10, reduceOnly: false, fee: '0' } as T;
     }
+    if (path === '/api/v1/futures/trade/get_pending_orders') {
+      // Bitunix lists open (NEW / PART_FILLED) orders here, the resting maker orders included.
+      this.calls.push({ path, params });
+      const open = [...this.resting.values()]
+        .filter((o) => (o.status === 'NEW' || o.status === 'PART_FILLED') && (!params.symbol || o.symbol === params.symbol))
+        .map(({ cancelRequested: _c, ...o }) => ({ ...o, positionMode: this.mode, marginMode: 'ISOLATION', leverage: 10, reduceOnly: false, fee: '0' }));
+      const all = [...this.pendingOrders, ...open];
+      return { orderList: all, total: all.length } as T;
+    }
     return super.get<T>(path, params);
   }
 

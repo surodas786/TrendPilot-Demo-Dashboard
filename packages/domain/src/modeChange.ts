@@ -7,7 +7,12 @@ import { exchangeLabel, exchangeUnavailableReason, isLegacyExchange, isPaperExch
 
 export type BlockMode = 'PAPER' | 'LIVE';
 
-export const MODE_LABELS: Record<BlockMode, string> = { PAPER: 'Paper', LIVE: 'Live (MEXC)' };
+/** Exchange-neutral mode names. Use `modeLabel` wherever the block's exchange is known. */
+export const MODE_LABELS: Record<BlockMode, string> = { PAPER: 'Paper', LIVE: 'Live' };
+
+/** The mode as shown for a block on a given exchange: "Live (Bitunix)", "Live (MEXC)", "Paper". */
+export const modeLabel = (mode: BlockMode | string, exchange?: string | null): string =>
+  mode === 'LIVE' ? (exchange ? `Live (${exchangeLabel(exchange)})` : 'Live') : 'Paper';
 
 /**
  * The New Entry rule for Live settings: the investor's own MEXC connection is verified.
@@ -70,8 +75,8 @@ export interface ModeChangeFacts {
  */
 export function modeChangeBlocker(f: ModeChangeFacts): ModeChangeBlocker | null {
   if (f.from === f.to) return null;
-  const to = MODE_LABELS[f.to];
-  const from = MODE_LABELS[f.from];
+  const to = modeLabel(f.to, f.exchange ?? 'MEXC');
+  const from = modeLabel(f.from, f.exchange ?? 'MEXC');
   if (f.to === 'PAPER') {
     const reason = paperUnsupportedReason(f.exchange);
     if (reason) return { code: 'PAPER_UNSUPPORTED', message: reason };

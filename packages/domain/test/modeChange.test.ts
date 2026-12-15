@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { liveUnavailableReason, modeChangeBlocker } from '../src/modeChange';
+import { liveUnavailableReason, modeChangeBlocker, modeLabel } from '../src/modeChange';
 
 const base = { from: 'PAPER' as const, to: 'LIVE' as const, pair: 'BTC/USDT', liveConnectionStatus: 'VERIFIED', destinationBlockId: null, openPositions: 0, pendingOrders: 0 };
 
@@ -33,5 +33,15 @@ describe('modeChangeBlocker', () => {
     );
     expect(modeChangeBlocker({ ...base, pendingOrders: 2 })?.message).toMatch(/2 pending orders in Paper, which stay in Paper/);
     expect(modeChangeBlocker({ ...base, destinationBlockId: 'x' })?.message).toBe('You already have a Live (MEXC) entry for BTC/USDT. Edit that entry instead.');
+  });
+});
+
+describe('exchange-aware mode label', () => {
+  it('names the block’s own exchange: a Bitunix block is never labelled MEXC', () => {
+    expect(modeLabel('LIVE', 'BITUNIX')).toBe('Live (Bitunix)');
+    expect(modeLabel('LIVE', 'MEXC')).toBe('Live (MEXC)');
+    expect(modeLabel('LIVE')).toBe('Live');
+    expect(modeLabel('PAPER', 'MEXC')).toBe('Paper');
+    expect(modeChangeBlocker({ ...base, exchange: 'BITUNIX', destinationBlockId: 'x' })?.message).toBe('You already have a Live (Bitunix) entry for BTC/USDT. Edit that entry instead.');
   });
 });

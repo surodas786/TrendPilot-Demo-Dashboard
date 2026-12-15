@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { BellIcon, PlusIcon, SlidersHorizontalIcon, Trash2Icon } from 'lucide-react';
 import { toast } from 'sonner';
-import { liveUnavailableReason, MODE_LABELS, SIGNAL_GENERATOR_LABELS, type AdminExitView, type BlockMode, type OrderBlockDto } from '@trendpilot/domain';
+import { liveUnavailableReason, modeLabel, SIGNAL_GENERATOR_LABELS, type AdminExitView, type BlockMode, type OrderBlockDto } from '@trendpilot/domain';
 import type { InstrumentDto, StrategyVersionDto } from '@trendpilot/db';
 import { api, request } from '@/lib/api';
 import { PageContainer } from '../layout/PageContainer';
@@ -255,7 +255,7 @@ export function TradeSettingsClient({ ownerName, timezone, blocks, instruments, 
         bodyClassName="flex min-h-0 flex-1 flex-col"
         title={
           <h2 className="text-base font-semibold text-ink">
-            {existing ? `${labelOf(existing)} · ${MODE_LABELS[existing.mode as BlockMode]}` : copy ? `${labelOf(copy.copyFrom)} · new ${MODE_LABELS[copy.mode]} entry` : 'Add Token'}
+            {existing ? `${labelOf(existing)} · ${modeLabel(existing.mode, existing.exchange)}` : copy ? `${labelOf(copy.copyFrom)} · new ${modeLabel(copy.mode, copy.copyFrom.exchange)} entry` : 'Add Token'}
           </h2>
         }
         subtitle={existing ? 'Changes apply to future entries only.' : 'Saved blocks start paused unless you activate them.'}

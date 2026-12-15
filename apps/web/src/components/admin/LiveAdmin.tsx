@@ -20,6 +20,8 @@ export interface LiveAdminData {
   exchanges: {
     exchange: string;
     label: string;
+    /** Execution features, effectively active or blocked with the reason (platform level). */
+    features: { name: string; active: boolean; reason: string | null }[];
     capabilities: { id: string; state: 'VERIFIED' | 'PILOT_ACCEPTED' | 'PENDING' }[];
     pilotAccepted: string[];
     allowlisted: string[];
@@ -137,6 +139,14 @@ export function LiveAdmin({ initial }: { initial: LiveAdminData }) {
               <p className="mt-1 text-xs text-subtle">
                 Allowlisted: {x.allowlisted.length ? x.allowlisted.join(', ') : 'none'} · accounts ready {x.readyAccounts}/{x.accounts}
               </p>
+              <ul className="mt-2 space-y-0.5 text-xs" data-testid={`live-features-${x.exchange}`}>
+                {x.features.map((f) => (
+                  <li key={f.name} data-active={f.active}>
+                    <span className="font-medium text-ink">{f.name}:</span> <span className={f.active ? 'text-gain' : 'text-warn'}>{f.active ? 'Active' : 'Blocked'}</span>
+                    {f.reason && <span className="text-subtle"> — {f.reason}</span>}
+                  </li>
+                ))}
+              </ul>
               <p className="mt-1 text-xs text-subtle">Capabilities: {x.capabilities.map((cap) => `${cap.id.replace(/^BITUNIX_/, '')} ${cap.state}`).join(' · ')}</p>
               {x.pilotAccepted.length > 0 && (
                 <p className="mt-1 text-xs text-warn" data-testid={`live-pilot-${x.exchange}`}>

@@ -22,12 +22,27 @@ interface Props {
 type Support = { entry: { available: boolean; reason: string | null }; takeProfit: { available: boolean; reason: string | null } };
 
 const REASON_TEXT: Record<string, string> = {
-  MAKER_EXECUTION_OFF: 'Maker execution is switched off on this platform; orders use market execution until an administrator enables it.',
-  EXCHANGE_NOT_SUPPORTED: 'Maker execution is implemented for Bitunix pairs only.',
-  POSITION_MODE_NOT_SUPPORTED: 'Your Bitunix account must be in Hedge mode (TrendPilot never changes it).',
-  NOT_LIVE: 'Maker execution applies to Live orders only.'
+  MAKER_EXECUTION_OFF: 'switched off on this platform (MAKER_EXECUTION). Entries use market execution.',
+  LIMIT_TAKE_PROFIT_OFF: 'switched off on this platform (LIMIT_TAKE_PROFIT). Targets use the software trigger and a market close.',
+  EXCHANGE_NOT_SUPPORTED: 'implemented for Bitunix pairs only.',
+  POSITION_MODE_NOT_SUPPORTED: 'your Bitunix account must be in Hedge mode (TrendPilot never changes it).',
+  NOT_LIVE: 'applies to Live orders only.'
 };
-const reasonText = (r: string | null) => (!r ? '' : r.startsWith('CAPABILITY_UNVERIFIED:') ? `Not yet verified on a supervised Bitunix pilot (${r.split(':')[1]}). Orders use market execution until then.` : (REASON_TEXT[r] ?? r));
+export const executionReasonText = (r: string | null) =>
+  !r ? '' : r.startsWith('CAPABILITY_UNVERIFIED:') ? `waiting for the administrator to record Bitunix capability ${r.split(':')[1]} (Admin → Live Trading).` : (REASON_TEXT[r] ?? r);
+
+/** One feature's effective state: Active, Blocked (with reason) or Not used by this entry. */
+function FeatureRow({ name, requested, state, testId }: { name: string; requested: boolean; state: { available: boolean; reason: string | null } | null; testId: string }) {
+  const label = !state ? 'Checking…' : state.available ? (requested ? 'Active' : 'Available (not selected)') : requested ? 'Blocked' : 'Unavailable';
+  const tone = state?.available ? (requested ? 'text-gain' : 'text-subtle') : requested ? 'text-warn' : 'text-subtle';
+  return (
+    <li className="flex flex-wrap gap-x-2 text-xs" data-testid={testId} data-state={!state ? 'LOADING' : state.available ? 'AVAILABLE' : 'BLOCKED'}>
+      <span className="font-medium text-ink">{name}:</span>
+      <span className={tone}>{label}</span>
+      {state && !state.available && <span className="text-subtle">— {executionReasonText(state.reason)}</span>}
+    </li>
+  );
+}
 
 /**
  * Order execution (fee reduction). Maker-first entry rests a Post Only limit at the touch of the
@@ -41,16 +56,23 @@ export function ExecutionSection({ draft, errors, showErrors, onChange, exchange
   const [support, setSupport] = useState<Support | null>(null);
   const offered = exchange === 'BITUNIX' && mode === 'LIVE';
   useEffect(() => {
-    if (!open || !offered || !draft.instrumentId) return;
+    if (!offered || !draft.instrumentId) return;
     let live = true;
     void api.executionSupport(draft.instrumentId, mode).then((r) => live && r.ok && setSupport(r.data));
     return () => {
       live = false;
     };
-  }, [open, offered, draft.instrumentId, mode]);
+  }, [offered, draft.instrumentId, mode]);
   const err = (k: string) => (showErrors ? errors[`execution.${k}`] : undefined);
   const maker = draft.execEntryMode === 'MAKER_FIRST';
-  const summary = !offered ? 'Market (maker execution: Bitunix Live pairs only)' : `Entry: ${maker ? 'maker-first' : 'market'} · Take profit: ${draft.execTpMode === 'MAKER_LIMIT' ? (draft.execTpFallback ? 'resting limit, market fallback (taker)' : 'resting limit, maker-only') : 'market'}`;
+  const limitTp = draft.execTpMode === 'MAKER_LIMIT';
+  const effEntry = !maker ? 'market' : support ? (support.entry.available ? 'maker-first' : 'market (maker-first blocked)') : 'maker-first';
+  const effTp = !limitTp ? 'software trigger + market' : support ? (support.takeProfit.available ? `resting Post Only limits${draft.execTpFallback ? ', market fallback (taker)' : ', maker-only'}` : 'software trigger (limit take profit blocked)') : 'resting Post Only limits';
+  const summary = !exchange
+    ? 'Choose a pair first'
+    : !offered
+      ? `${exchange === 'MEXC' ? 'MEXC' : exchange} ${mode === 'LIVE' ? 'Live' : 'Paper'}: market entry, software take profit (maker features are Bitunix Live only)`
+      : `Bitunix · Entry: ${effEntry} · Take profit: ${effTp}`;
   return (
     <section className="rounded-lg border border-line" data-testid="execution-section">
       <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left">
@@ -63,19 +85,33 @@ export function ExecutionSection({ draft, errors, showErrors, onChange, exchange
       {open && (
         <div className="space-y-4 border-t border-line px-3 py-3">
           {!offered ? (
-            <p className="text-xs text-subtle">Orders on this pair use market execution. Maker execution is offered for Bitunix pairs in Live mode only.</p>
+            <p className="text-xs text-subtle" data-testid="execution-not-offered">
+              {exchange === 'MEXC'
+                ? 'MEXC: entries are market orders with the stop loss attached, and take-profit targets use the software trigger with a market close. Post Only entry and resting take-profit limits are Bitunix-only features and are not available on MEXC.'
+                : mode !== 'LIVE'
+                  ? 'Paper orders are simulated at market. Post Only entry and resting take-profit limits apply to Bitunix Live orders only.'
+                  : 'Orders on this pair use market execution.'}
+            </p>
           ) : (
             <>
               <p className="text-xs text-subtle">
                 A limit order is not a guarantee of a maker fill or a maker fee: maker / taker and fees are recorded as Bitunix reports them for each fill. The values below are limits you choose; they are not recommendations or proven optimal settings. Stop loss, Trailing take profit and signal or manual closes always execute at market.
               </p>
-              {support && (!support.entry.available || !support.takeProfit.available) && (
-                <p className="text-xs text-warn" data-testid="execution-unavailable">
-                  {!support.entry.available && `Maker entry: ${reasonText(support.entry.reason)} `}
-                  {!support.takeProfit.available && support.takeProfit.reason !== support.entry.reason && `Limit take profit: ${reasonText(support.takeProfit.reason)}`}
-                  {!support.takeProfit.available && support.takeProfit.reason === support.entry.reason && ' (applies to limit take profit too)'}
-                </p>
-              )}
+              <ul className="space-y-1 rounded-md border border-line bg-inset px-3 py-2" data-testid="execution-status">
+                <li className="text-xs">
+                  <span className="font-medium text-ink">Market entry:</span> <span className="text-gain">Active</span>
+                  <span className="text-subtle"> — always available; used whenever maker-first is off or blocked.</span>
+                </li>
+                <FeatureRow name="Maker-first entry" requested={maker} state={support?.entry ?? null} testId="execution-status-entry" />
+                <FeatureRow name="Limit take profit (Post Only closing limits)" requested={limitTp} state={support?.takeProfit ?? null} testId="execution-status-tp" />
+                <li className="text-xs">
+                  <span className="font-medium text-ink">Market fallback for targets:</span> <span className={draft.execTpFallback ? 'text-warn' : 'text-subtle'}>{draft.execTpFallback ? 'On (taker fees)' : 'Off'}</span>
+                </li>
+                <li className="text-xs">
+                  <span className="font-medium text-ink">Stop loss:</span> <span className="text-gain">Active</span>
+                  <span className="text-subtle"> — attached to the Bitunix entry and kept for the remaining position.</span>
+                </li>
+              </ul>
               <Switch
                 label="Maker-first entry"
                 description="Places a Post Only limit at the best bid (Long) or best ask (Short) of the Bitunix order book. After the waiting period the unfilled part is cancelled; only that remainder may go to market, and only if the price has not moved against the entry beyond your limit."

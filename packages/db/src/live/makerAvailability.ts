@@ -46,31 +46,33 @@ export const limitTakeProfitFlag = (env: Record<string, string | undefined> = pr
   makerExecutionFlag(env) || (env.LIMIT_TAKE_PROFIT ?? 'off').trim().toLowerCase() === 'on';
 
 export const MAKER_REASON_TEXT = {
-  MAKER_EXECUTION_OFF: 'Maker execution is switched off on this platform (MAKER_EXECUTION is not on); orders use market execution.',
-  LIMIT_TAKE_PROFIT_OFF: 'Limit take profit is switched off on this platform (neither LIMIT_TAKE_PROFIT nor MAKER_EXECUTION is on); targets use the software trigger and a market close.',
+  MAKER_EXECUTION_OFF: 'Maker-first entry is switched off on this platform (MAKER_EXECUTION is not on); entries use market execution.',
+  LIMIT_TAKE_PROFIT_OFF: 'Limit take profit is switched off on this platform (LIMIT_TAKE_PROFIT is not on); targets use the software trigger and a market close.',
   EXCHANGE_NOT_SUPPORTED: 'Maker execution is implemented for Bitunix contracts only; other exchanges keep market execution.',
   POSITION_MODE_NOT_SUPPORTED: 'Maker execution needs the Bitunix account in Hedge mode (TrendPilot never changes the position mode).',
   NOT_LIVE: 'Maker execution applies to Live orders only.'
 } as const;
 
-/** Pure: support for one exchange / account mode / capability state. */
+/**
+ * Pure: support for one exchange / account mode / capability state. Each feature is judged on its
+ * OWN switch and capabilities: limit take profit never depends on maker-first entry (and the
+ * reverse), and each carries its own reason when blocked.
+ */
 export function makerSupportFor(i: { exchange: string; mode: 'PAPER' | 'LIVE'; positionMode: string | null; capabilities?: CapabilityState; env?: Record<string, string | undefined> }): MakerSupport {
-  const off = (reason: string): MakerSupport => ({ entry: { available: false, reason }, takeProfit: { available: false, reason } });
-  const entryOn = makerExecutionFlag(i.env);
-  const tpOn = limitTakeProfitFlag(i.env);
-  if (!entryOn && !tpOn) return off('MAKER_EXECUTION_OFF');
-  if (i.mode !== 'LIVE') return off('NOT_LIVE');
-  if (i.exchange !== 'BITUNIX') return off('EXCHANGE_NOT_SUPPORTED');
-  // Bitunix One-Way accounts never reach here with a TrendPilot position: every Bitunix entry path
-  // refuses a non-Hedge account (TrendPilot never changes the mode), so no One-Way CLOSE mapping is
-  // used or guessed. See docs/MAKER_EXECUTION.md "Position modes".
-  if (i.positionMode !== 'HEDGE') return off('POSITION_MODE_NOT_SUPPORTED');
-  const missing = (ids: typeof MAKER_ENTRY_CAPABILITIES) => ids.find((c) => !livePilotVerified(c, i.capabilities));
-  const e = missing(MAKER_ENTRY_CAPABILITIES);
-  const t = missing(MAKER_TP_CAPABILITIES);
+  const feature = (on: boolean, offReason: string, capabilities: typeof MAKER_ENTRY_CAPABILITIES): MakerFeatureState => {
+    if (i.mode !== 'LIVE') return { available: false, reason: 'NOT_LIVE' };
+    if (i.exchange !== 'BITUNIX') return { available: false, reason: 'EXCHANGE_NOT_SUPPORTED' };
+    if (!on) return { available: false, reason: offReason };
+    // Bitunix One-Way accounts never reach here with a TrendPilot position: every Bitunix entry path
+    // refuses a non-Hedge account (TrendPilot never changes the mode), so no One-Way CLOSE mapping is
+    // used or guessed. See docs/MAKER_EXECUTION.md "Position modes".
+    if (i.positionMode !== 'HEDGE') return { available: false, reason: 'POSITION_MODE_NOT_SUPPORTED' };
+    const missing = capabilities.find((c) => !livePilotVerified(c, i.capabilities));
+    return missing ? { available: false, reason: `CAPABILITY_UNVERIFIED:${missing}` } : { available: true, reason: null };
+  };
   return {
-    entry: !entryOn ? { available: false, reason: 'MAKER_EXECUTION_OFF' } : e ? { available: false, reason: `CAPABILITY_UNVERIFIED:${e}` } : { available: true, reason: null },
-    takeProfit: !tpOn ? { available: false, reason: 'LIMIT_TAKE_PROFIT_OFF' } : t ? { available: false, reason: `CAPABILITY_UNVERIFIED:${t}` } : { available: true, reason: null }
+    entry: feature(makerExecutionFlag(i.env), 'MAKER_EXECUTION_OFF', MAKER_ENTRY_CAPABILITIES),
+    takeProfit: feature(limitTakeProfitFlag(i.env), 'LIMIT_TAKE_PROFIT_OFF', MAKER_TP_CAPABILITIES)
   };
 }
 
