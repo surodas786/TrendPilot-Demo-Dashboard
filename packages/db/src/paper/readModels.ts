@@ -28,6 +28,7 @@ export interface PaperAccountDto {
 
 /** The investor's account for one mode. Paper and Live balances are always separate. */
 export async function getMyPaperAccount(db: Executor, ownerId: string, mode: 'PAPER' | 'LIVE' = 'PAPER', exchange: 'MEXC' | 'BITUNIX' | 'LIGHTER' = 'MEXC'): Promise<PaperAccountDto | null> {
+  // 'LIGHTER' reads a legacy account's history only (Lighter support was removed; migration 0049).
   const [a] = await db.select().from(paperAccounts).where(and(eq(paperAccounts.ownerId, ownerId), eq(paperAccounts.mode, mode), eq(paperAccounts.exchange, exchange)));
   if (!a) return null;
   return {
@@ -434,7 +435,7 @@ export interface OrderDto {
   signalEventId: string | null;
   exitReason: string | null;
   filledContracts: string;
-  /** Base asset the quantity is counted in (Bitunix and Lighter quantities are base-asset units, e.g. XAU). */
+  /** Base asset the quantity is counted in (Bitunix quantities are base-asset units, e.g. XAU). */
   base: string;
   /** The exchange's own order ID, once the exchange reported it. */
   exchangeOrderId: string | null;

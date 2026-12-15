@@ -3,7 +3,8 @@ import { HoldingsClient } from '@/components/holdings/HoldingsClient';
 import { ExchangeSyncPanel } from '@/components/trades/ExchangeSyncPanel';
 import { holdingsSyncState, manualSyncUnavailable } from '@/server/investorSync';
 import { PageContainer } from '@/components/layout/PageContainer';
-import { ExchangeTabs, ModeTabs, paperExchangeOf, viewExchangeOf, viewModeOf, liveViewExchanges } from '@/components/ui/ModeTabs';
+import { connectableView, ExchangeTabs, ModeTabs, paperExchangeOf, viewCurrency, viewExchangeOf, viewModeOf, liveViewExchanges } from '@/components/ui/ModeTabs';
+import { LIGHTER_REMOVED_TEXT } from '@trendpilot/domain';
 import { now } from '@/server/clock';
 import { requirePageRole } from '@/server/pageSession';
 
@@ -14,46 +15,53 @@ export default async function MyHoldingsPage({ searchParams }: { searchParams: P
   const { user } = await requirePageRole('INVESTOR');
   const sp = await searchParams;
   const mode = viewModeOf(sp.mode);
-  // Live is per exchange (its own account and connection); Paper per simulator account (MEXC USDT, Lighter USDC).
+  // Live is per exchange (its own account and connection); Paper is MEXC (USDT). Lighter: legacy history only.
   const exchange = mode === 'LIVE' ? viewExchangeOf(sp.exchange) : paperExchangeOf(sp.exchange);
+  const connectable = connectableView(exchange);
   const db = getDb();
   const at = now();
-  const [open, all, quotes, connection, bitunix, lighterPaper, lighter] = await Promise.all([
+  const [open, all, quotes, connection, bitunix, lighterPaper, lighterLive] = await Promise.all([
     listMyHoldings(db, user.id, at, mode, exchange),
     listMyPositions(db, user.id),
     listLatestQuotes(db, at, { publishedOnly: true }),
-    mode === 'LIVE' ? connectionFor(db, user.id, exchange) : null,
+    mode === 'LIVE' && connectable ? connectionFor(db, user.id, connectable) : null,
     connectionFor(db, user.id, 'BITUNIX'),
     getMyPaperAccount(db, user.id, 'PAPER', 'LIGHTER'),
-    connectionFor(db, user.id, 'LIGHTER')
+    getMyPaperAccount(db, user.id, 'LIVE', 'LIGHTER')
   ]);
-  const liveOptions = liveViewExchanges({ bitunix, lighter });
+  const liveOptions = liveViewExchanges({ bitunix, lighterHistory: !!lighterLive });
+  const paperOptions = lighterPaper ? (['MEXC', 'LIGHTER'] as const) : undefined;
   const closed = all.filter((p) => p.status === 'CLOSED' && p.mode === mode && p.exchange === exchange).sort((a, b) => Date.parse(b.closedAt ?? b.openedAt) - Date.parse(a.closedAt ?? a.openedAt));
-  const showExchanges = mode === 'LIVE' ? liveOptions.length > 1 : !!lighterPaper || exchange === 'LIGHTER';
+  const showExchanges = mode === 'LIVE' ? liveOptions.length > 1 : !!paperOptions;
   // Bitunix Hedge legs TrendPilot does not manage (the other leg, or opened on Bitunix): read-only.
   const otherLegs = mode === 'LIVE' && exchange === 'BITUNIX' ? await listBitunixExchangeOnlyLegs(db, user.id) : [];
   return (
     <PageContainer
       title="My Holdings"
       description="Your positions with live prices, unrealized P&L and stop protection. Select a holding for its fills and chart."
-      scope={`${user.name} · My Account · ${mode === 'LIVE' ? `Live — your ${exchange === 'BITUNIX' ? 'Bitunix Futures' : exchange === 'LIGHTER' ? 'Lighter (USDC)' : 'MEXC Futures'} account` : exchange === 'LIGHTER' ? 'Paper (Lighter, USDC) — simulated on Lighter public prices' : 'Paper — simulated'}`}
+      scope={`${user.name} · My Account · ${mode === 'LIVE' ? `Live — your ${exchange === 'BITUNIX' ? 'Bitunix Futures' : exchange === 'LIGHTER' ? 'Lighter (removed; read-only history, USDC)' : 'MEXC Futures'} account` : exchange === 'LIGHTER' ? 'Paper (Lighter, USDC) — read-only history' : 'Paper — simulated'}`}
       actions={
         <div className="flex flex-wrap gap-2">
-          {showExchanges && <ExchangeTabs options={mode === 'LIVE' ? liveOptions : undefined} exchange={exchange} path="/my-holdings" mode={mode} />}
+          {showExchanges && <ExchangeTabs options={mode === 'LIVE' ? liveOptions : paperOptions ? [...paperOptions] : undefined} exchange={exchange} path="/my-holdings" mode={mode} />}
           <ModeTabs mode={mode} path="/my-holdings" />
         </div>
       }
     >
-      {mode === 'LIVE' && connection && connection.status !== 'REVOKED' && (
+      {exchange === 'LIGHTER' && (
+        <p className="mb-3 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-xs text-warn" data-testid="lighter-removed">
+          {LIGHTER_REMOVED_TEXT}
+        </p>
+      )}
+      {mode === 'LIVE' && connectable && connection && connection.status !== 'REVOKED' && (
         <ExchangeSyncPanel
           key={`LIVE:${exchange}`}
-          exchange={exchange}
+          exchange={connectable}
           lastSyncOkAt={connection.lastSyncOkAt?.toISOString() ?? null}
           lastSyncAt={connection.lastSyncAt?.toISOString() ?? null}
           lastSyncError={connection.lastSyncError}
           drift={(connection.drift ?? []) as { kind: string; symbol: string; detail: string }[]}
           timezone={user.timezone}
-          unavailableReason={manualSyncUnavailable(exchange)}
+          unavailableReason={manualSyncUnavailable(connectable)}
         />
       )}
       <HoldingsClient
@@ -62,8 +70,8 @@ export default async function MyHoldingsPage({ searchParams }: { searchParams: P
         quotes={quotes}
         timezone={user.timezone}
         mode={mode}
-        currency={exchange === 'LIGHTER' ? 'USDC' : 'USDT'}
-        sync={mode === 'LIVE' && connection && connection.status !== 'REVOKED' ? holdingsSyncState(exchange, connection) : null}
+        currency={viewCurrency(exchange)}
+        sync={mode === 'LIVE' && connectable && connection && connection.status !== 'REVOKED' ? holdingsSyncState(connectable, connection) : null}
       />
       {mode === 'LIVE' && exchange === 'BITUNIX' && (
         <section className="mt-6 rounded-xl border border-line bg-surface" data-testid="bitunix-other-legs">

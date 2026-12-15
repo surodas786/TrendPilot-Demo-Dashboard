@@ -98,7 +98,7 @@ export const LIVE_REFUSAL_TEXT: Record<LiveRefusal, string> = {
 
 /**
  * LIVE_REFUSAL_TEXT for the exchange the entry would go to. The base texts name MEXC (its Live
- * path came first); a Bitunix or Lighter account must not be described as a MEXC one. Bitunix
+ * path came first); a Bitunix account must not be described as a MEXC one. Bitunix
  * Live additionally requires Hedge mode.
  */
 export function liveRefusalText(reason: LiveRefusal, exchange: string = 'MEXC'): string {

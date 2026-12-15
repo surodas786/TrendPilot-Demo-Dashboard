@@ -1,5 +1,6 @@
-import { and, desc, eq, isNull, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lte, notInArray, sql } from 'drizzle-orm';
 import {
+  LEGACY_EXCHANGES,
   candleSyncFailing,
   Decimal,
   EMA_MAX_WINDOW,
@@ -28,11 +29,11 @@ export interface ContractMismatch {
 
 export interface FeedHealthDto {
   instrumentId: string;
-  /** MEXC, BITUNIX or LIGHTER: the venue this contract trades on (BTCUSDT exists once per exchange). */
+  /** MEXC or BITUNIX: the venue this contract trades on (BTCUSDT exists once per exchange). */
   exchange: string;
   symbol: string;
   exchangeSymbol: string;
-  /** The exchange's numeric market ID (Lighter); null for symbol-addressed exchanges. */
+  /** A numeric exchange market ID (legacy rows only); null for symbol-addressed exchanges. */
   marketId: number | null;
   /** Currency prices are quoted in (USDT, USDC). */
   quoteCurrency: string;
@@ -41,7 +42,7 @@ export interface FeedHealthDto {
   latestQuote: { source: string; channel: string | null; sourceLabel: string; asOf: string; ageSeconds: number; bid: string; ask: string; mark: string; last: string; freshness: 'FRESH' | 'STALE' } | null;
   feed: {
     /** The instrument's own public feed: MEXC_PUBLIC for MEXC pairs, BITUNIX_PUBLIC for Bitunix pairs. */
-    source: 'MEXC_PUBLIC' | 'BITUNIX_PUBLIC' | 'LIGHTER_PUBLIC';
+    source: 'MEXC_PUBLIC' | 'BITUNIX_PUBLIC';
     state: FeedState;
     stateText: string;
     /** The stored state can lag when the feed process is stopped; this flags that case. */
@@ -83,13 +84,15 @@ export async function listFeedHealth(db: Executor, now = new Date()): Promise<Fe
     .select({ i: instruments, f: marketFeedStatus })
     .from(instruments)
     .leftJoin(marketFeedStatus, eq(marketFeedStatus.instrumentId, instruments.id))
+    // A removed exchange (Lighter) has no feed any more: its contracts are history only.
+    .where(notInArray(instruments.exchange, [...LEGACY_EXCHANGES]))
     .orderBy(instruments.symbol);
   const byInst = await latestQuoteRows(db, now);
   return rows.map(({ i, f }) => {
     const q = byInst.get(i.id);
     const asOf = q ? new Date(q.as_of) : null;
     let reporting = f ? now.getTime() - f.updatedAt.getTime() <= Math.max(FEED_POLICY.maxQuoteAgeMs, 30_000) : false;
-    // Bitunix and Lighter prices arrive on their own WebSocket streams; their status row is written
+    // Bitunix prices arrive on their own WebSocket stream; their status row is written
     // by the candle sync only and never carries a quote state. Their state is therefore judged from
     // the newest stored quote of their OWN public source, with the existing freshness limit.
     let state = (f?.state ?? 'STARTING') as FeedState;
@@ -126,7 +129,7 @@ export async function listFeedHealth(db: Executor, now = new Date()): Promise<Fe
           : null,
       feed: f
         ? {
-            source: i.exchange === 'BITUNIX' ? 'BITUNIX_PUBLIC' : i.exchange === 'LIGHTER' ? 'LIGHTER_PUBLIC' : 'MEXC_PUBLIC',
+            source: i.exchange === 'BITUNIX' ? 'BITUNIX_PUBLIC' : 'MEXC_PUBLIC',
             state,
             stateText: FEED_STATE_TEXT[state] ?? state,
             reporting,
@@ -146,7 +149,7 @@ export async function listFeedHealth(db: Executor, now = new Date()): Promise<Fe
           }
         : ownStream && asOf
           ? {
-              source: i.exchange === 'BITUNIX' ? 'BITUNIX_PUBLIC' : 'LIGHTER_PUBLIC',
+              source: 'BITUNIX_PUBLIC' as const,
               state,
               stateText: FEED_STATE_TEXT[state] ?? state,
               reporting,
@@ -201,9 +204,9 @@ const num = (v: string) => new Decimal(v).toFixed();
 /** One contract's newest stored quote, as shown to investors and admins (live via the quote stream). */
 export interface LiveQuoteDto {
   instrumentId: string;
-  /** MEXC, BITUNIX or LIGHTER. The quote below always comes from this exchange's own feed. */
+  /** MEXC or BITUNIX. The quote below always comes from this exchange's own feed. */
   exchange: string;
-  /** The exchange's numeric market ID (Lighter); null for symbol-addressed exchanges. */
+  /** A numeric exchange market ID (legacy rows only); null for symbol-addressed exchanges. */
   marketId: number | null;
   /** Currency the prices are quoted in (USDT, USDC). */
   quoteCurrency: string;
@@ -220,6 +223,7 @@ export async function listLatestQuotes(db: Executor, now = new Date(), o: { publ
   const rows = await db
     .select({ id: instruments.id, exchange: instruments.exchange, symbol: instruments.symbol, exchangeSymbol: instruments.exchangeSymbol, marketId: instruments.exchangeMarketId, quote: instruments.quote, status: instruments.status })
     .from(instruments)
+    .where(notInArray(instruments.exchange, [...LEGACY_EXCHANGES]))
     .orderBy(instruments.symbol, instruments.exchange);
   const byInst = await latestQuoteRows(db, now);
   return rows
@@ -301,7 +305,7 @@ export interface CandleReadinessDto {
  * rule: consecutive closed candles of the contract's own exchange source.
  */
 export async function listCandleReadiness(db: Executor, now = new Date()): Promise<CandleReadinessDto[]> {
-  const insts = await db.select().from(instruments).orderBy(instruments.exchange, instruments.symbol);
+  const insts = await db.select().from(instruments).where(notInArray(instruments.exchange, [...LEGACY_EXCHANGES])).orderBy(instruments.exchange, instruments.symbol);
   const blockRows = await db
     .select({ instrumentId: orderBlocks.instrumentId, timeframe: strategyVersions.timeframe, n: sql<number>`count(*)`.mapWith(Number) })
     .from(orderBlocks)
@@ -311,7 +315,6 @@ export async function listCandleReadiness(db: Executor, now = new Date()): Promi
   const feeds = await db.select().from(marketFeedStatus);
   const out: CandleReadinessDto[] = [];
   for (const i of insts) {
-    if (i.exchange === 'LIGHTER' && i.status !== 'PUBLISHED') continue;
     const blocksFor = (interval: string) => blockRows.filter((b) => b.instrumentId === i.id && b.timeframe === `${interval}m`).reduce((s, b) => s + b.n, 0);
     if (i.status !== 'PUBLISHED' && !blocksFor('5') && !blocksFor('15')) continue;
     const feed = feeds.find((f) => f.instrumentId === i.id && f.source === `${i.exchange}_PUBLIC`);

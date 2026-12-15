@@ -22,6 +22,8 @@ import {
   type TradingWindow,
   exchangeLabel,
   isForeignPublicSource,
+  exchangeUnavailableReason,
+  isLegacyExchange,
   isPaperExchange,
   isTradableExchange,
   PAPER_POLICY,
@@ -35,9 +37,9 @@ import { ACK_RECHECK_MS, ACK_WAIT_MS, acceptanceEvidence } from '../live/orderEv
 import { entryExecutions, fills, instruments, marketFeedStatus, marketQuotes, orderBlocks, orderIntents, positions, positionTargets, signalDecisions, signalEvents, strategyVersions } from '../schema';
 import { accountExchangeFor, availableOf, book, lockPaperAccount, type PaperAccountRow } from './accounts';
 import { latestQuote, loadClosedCandles } from './market';
-import { instrumentSpec, lighterSpecGap } from './spec';
+import { instrumentSpec } from './spec';
 import type { SimFill, SimResult, VenueDiagnostics } from './simulator';
-import { lighterLiveRefusalFor, liveEntryEligibility, resolveAccountVenue, type LiveEligibility } from '../live/liveMode';
+import { liveEntryEligibility, resolveAccountVenue, type LiveEligibility } from '../live/liveMode';
 import type { ExecutionVenue } from '../venue/types';
 import { requestExit } from './exits';
 import { effectiveExitPlan, resolveAdminExit } from '../repos/commonExit';
@@ -176,13 +178,12 @@ export async function assessEntry(
       availableUsdt: availableOf(account)
     };
   }
-  // Live only on exchanges TrendPilot can trade Live; Lighter only inside the Lighter Live scope
-  // (account, market and route; lighterLiveScope.ts), refused by default.
-  if (block.mode === 'LIVE' && !isTradableExchange(inst!.exchange)) {
-    const lighter = inst!.exchange === 'LIGHTER' ? await lighterLiveRefusalFor(tx, { ownerId: block.ownerId, instrumentId: block.instrumentId, routeId: event.routeId ?? null }, 'ENTRY') : ENTRY_REASON_TEXT.EXCHANGE_NOT_ENABLED;
-    if (lighter) return { result: { ok: false, reason: 'EXCHANGE_NOT_ENABLED', detail: { exchange: inst!.exchange, reasonText: lighter } }, live: null, availableUsdt: availableOf(account) };
+  // Live only on exchanges TrendPilot can trade Live. A contract of a removed exchange (Lighter) is
+  // refused in both modes with the removal reason.
+  if ((block.mode === 'LIVE' && !isTradableExchange(inst!.exchange)) || isLegacyExchange(inst!.exchange)) {
+    return { result: { ok: false, reason: 'EXCHANGE_NOT_ENABLED', detail: { exchange: inst!.exchange, reasonText: exchangeUnavailableReason(inst!.exchange) ?? ENTRY_REASON_TEXT.EXCHANGE_NOT_ENABLED } }, live: null, availableUsdt: availableOf(account) };
   }
-  // Paper simulates MEXC (USDT account) and Lighter (isolated USDC account) contracts. A Paper block
+  // Paper simulates MEXC (USDT account) contracts. A Paper block
   // on a Bitunix contract (created before this check existed) is refused.
   if (block.mode === 'PAPER' && !isPaperExchange(inst!.exchange)) {
     return {
@@ -201,8 +202,6 @@ export async function assessEntry(
     .where(and(eq(orderIntents.paperAccountId, account.id), eq(orderIntents.instrumentId, block.instrumentId), eq(orderIntents.mode, block.mode), inArray(orderIntents.state, [...UNRESOLVED])));
   const [openForOwner] = await tx.select({ n: count() }).from(positions).where(and(eq(positions.ownerId, block.ownerId), eq(positions.mode, block.mode), eq(positions.status, 'OPEN')));
 
-  const gap = lighterSpecGap(inst!);
-  if (gap) return { result: { ok: false, reason: 'SIZE_BELOW_MINIMUM', detail: { cause: 'MAX_ORDER_SIZE_UNKNOWN', exchange: inst!.exchange, reasonText: gap } }, live: null, availableUsdt: availableOf(account) };
   const availableUsdt = availableOf(account);
   // The contract's own exchange prices only (latestQuote refuses another exchange's public quote).
   const quote = await latestQuote(tx, block.instrumentId, now);
@@ -375,12 +374,10 @@ async function reserveEntry(tx: Executor, input: EntryInputRow, onAssessed: (a: 
   // ARC-02: the account lock serialises reservations and scope checks for this investor. Live
   // trades on the instrument's exchange (MEXC or Bitunix), each with its own account.
   const [instEx] = await tx.select({ exchange: instruments.exchange }).from(instruments).where(eq(instruments.id, block.instrumentId));
-  // A Lighter Live entry outside the Lighter Live scope (the default: no scope) never reaches an
-  // account, a venue or an order: it is skipped before any account is locked or created. Paper
-  // Lighter uses its own USDC account.
-  const lighterLive = block.mode === 'LIVE' && instEx?.exchange === 'LIGHTER';
-  const refusal = lighterLive
-    ? await lighterLiveRefusalFor(tx, { ownerId: block.ownerId, instrumentId: block.instrumentId, routeId: event.routeId }, 'ENTRY')
+  // An entry on an exchange TrendPilot cannot trade (including a removed one, such as Lighter) never
+  // reaches an account, a venue or an order: it is skipped before any account is locked or created.
+  const refusal = isLegacyExchange(instEx?.exchange)
+    ? (exchangeUnavailableReason(instEx?.exchange) ?? ENTRY_REASON_TEXT.EXCHANGE_NOT_ENABLED)
     : (block.mode === 'LIVE' ? !isTradableExchange(instEx?.exchange) : !isTradableExchange(instEx?.exchange) && !isPaperExchange(instEx?.exchange))
       ? ENTRY_REASON_TEXT.EXCHANGE_NOT_ENABLED
       : null;
@@ -391,7 +388,7 @@ async function reserveEntry(tx: Executor, input: EntryInputRow, onAssessed: (a: 
       .onConflictDoNothing();
     return { status: 'SKIPPED', reason: 'EXCHANGE_NOT_ENABLED' };
   }
-  const account = await lockPaperAccount(tx, block.ownerId, block.mode, accountExchangeFor(block.mode, instEx?.exchange, { lighterLive }), { lighterLiveLedger: lighterLive });
+  const account = await lockPaperAccount(tx, block.ownerId, block.mode, accountExchangeFor(block.mode, instEx?.exchange));
   const assessment = await assessEntry(tx, { event, block, version, side, now, account });
   onAssessed(assessment);
   const { result, live } = assessment;
@@ -746,13 +743,24 @@ async function record(db: Db, job: JobRow | null, intent: IntentRow, sim: SimRes
     if (pos) {
       // EXT-03: targets from the saved plan and the confirmed fill (base quantity = filled contracts).
       if (plan.targets.length) {
-        await tx
-          .insert(positionTargets)
-          .values(plan.targets.map((t) => ({ ownerId: cur!.ownerId, positionId: pos.id, ...t, triggerBasis: sim.stop.basis, triggerRule: v2 || v3 ? ('ARM_PULLBACK' as const) : ('TOUCH' as const) })));
-        // Maker take profit (saved with the intent): the take-profit job places the resting Post
-        // Only legs once it confirms the feature is available; until then the targets stay SOFTWARE.
-        if (cur!.mode === 'LIVE' && executionOf((cur!.settingsSnapshot as { block?: { execution?: unknown } }).block?.execution).takeProfit.mode === 'MAKER_LIMIT')
-          await scheduleTakeProfitSync(tx, pos.id, now);
+        // Limit take profit (saved with the intent) and available now: the targets are owned by the
+        // take-profit job from the start (EXCHANGE_LIMIT, placement pending), so the software trigger
+        // cannot close a target at market while its resting order is being placed. Targets are sized
+        // from the CONFIRMED fill only (never the requested size). If the feature is unavailable the
+        // job marks them UNAVAILABLE and they use the software trigger, as before.
+        const limitTp = cur!.mode === 'LIVE' && executionOf((cur!.settingsSnapshot as { block?: { execution?: unknown } }).block?.execution).takeProfit.mode === 'MAKER_LIMIT';
+        const owned = limitTp && (await makerSupportForAccount(tx, cur!.paperAccountId)).takeProfit.available;
+        await tx.insert(positionTargets).values(
+          plan.targets.map((t) => ({
+            ownerId: cur!.ownerId,
+            positionId: pos.id,
+            ...t,
+            triggerBasis: sim.stop.basis,
+            triggerRule: v2 || v3 ? ('ARM_PULLBACK' as const) : ('TOUCH' as const),
+            ...(owned ? { execution: 'EXCHANGE_LIMIT' as const, executionNote: 'Entry fill confirmed; placing the Post Only closing limit', limitState: 'PLACEMENT_PENDING' as const, limitStateAt: now } : {})
+          }))
+        );
+        if (limitTp) await scheduleTakeProfitSync(tx, pos.id, now);
       }
     }
 

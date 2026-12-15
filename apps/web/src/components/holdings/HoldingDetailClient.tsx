@@ -29,7 +29,7 @@ function Field({ label, children, testId }: { label: string; children: React.Rea
 export function HoldingDetailClient({ t, holdingPrice, quotes, timezone }: { t: TradeDetailDto; holdingPrice: HoldingDto['price'] | null; quotes: LiveQuoteDto[]; timezone: string }) {
   const { items, connection, nowMs } = useLiveQuotes(quotes, { fallbackRefreshMs: HOLDINGS_FALLBACK_MS });
   const open = t.status === 'OPEN';
-  /** Lighter Paper positions settle in USDC; MEXC and Bitunix in USDT. */
+  /** Legacy Lighter positions settle in USDC; MEXC and Bitunix in USDT. */
   const ccy = currencyOfExchange(t.exchange);
   const price = livePriceFor(t.instrumentId, items, holdingPrice, nowMs);
   const unrealized = open ? unrealizedAt(t, price.mark) : null;

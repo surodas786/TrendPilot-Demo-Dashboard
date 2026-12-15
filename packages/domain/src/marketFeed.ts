@@ -16,7 +16,8 @@ export const MARKET_SOURCE_LABEL: Record<MarketSource, string> = {
   FIXTURE: 'Fixture (replay data)',
   MEXC_PUBLIC: 'MEXC public market data',
   BITUNIX_PUBLIC: 'Bitunix public market data',
-  LIGHTER_PUBLIC: 'Lighter public market data'
+  // Kept so stored Lighter quotes and candles stay labelled (Lighter support removed, 15 Dec 2026).
+  LIGHTER_PUBLIC: 'Lighter public market data (removed)'
 };
 
 /**
@@ -129,7 +130,7 @@ export function newestClosedBarOpen(interval: CandleInterval, exchangeNowMs: num
 }
 
 /**
- * Cadence of the closed-candle sync for candle-only feeds (Bitunix, Lighter: quotes come from their
+ * Cadence of the closed-candle sync for candle-only feeds (Bitunix: quotes come from its
  * WebSockets). Normally every 15 s; during the first minute after each 5 m boundary (15 m
  * boundaries are 5 m boundaries too), on every poll, so a just-closed bar is stored within seconds
  * of the exchange publishing it. A sync that is already up to date makes no exchange request.

@@ -96,7 +96,7 @@ export async function recoverDmiWindow(
   if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, DMI_RECOVERY_MIN_SPACING_MS)));
   lastRequestAt.set(i.instrument.exchange, Date.now());
 
-  const apiKey = i.instrument.exchange === 'LIGHTER' ? String(i.instrument.exchangeMarketId ?? '') : i.instrument.exchangeSymbol;
+  const apiKey = i.instrument.exchangeSymbol;
   let rows: MexcKline[];
   try {
     rows = await src.klines(apiKey, interval, from, i.signalBarOpen);

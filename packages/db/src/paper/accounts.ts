@@ -1,5 +1,5 @@
 import { and, eq, sql } from 'drizzle-orm';
-import { Decimal, exchangeUnavailableReason, isPaperExchange, isTradableExchange, PAPER_POLICY } from '@trendpilot/domain';
+import { Decimal, exchangeUnavailableReason, isLegacyExchange, isPaperExchange, isTradableExchange, PAPER_POLICY } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { ledgerEntries, paperAccounts } from '../schema';
 
@@ -45,43 +45,39 @@ export async function book(tx: Executor, account: Pick<PaperAccountRow, 'id' | '
 }
 
 export type AccountMode = 'PAPER' | 'LIVE';
-export type AccountExchange = 'MEXC' | 'BITUNIX' | 'LIGHTER';
+export type AccountExchange = 'MEXC' | 'BITUNIX';
 
 /**
  * The account an order uses. Live trades on the instrument's exchange (MEXC or Bitunix). Paper uses
- * the MEXC Paper account (USDT), except Lighter pairs, which use their own isolated Lighter Paper
- * account (USDC). An exchange that cannot trade Live (Lighter) never maps to any Live account.
+ * the MEXC Paper account (USDT). A removed exchange (Lighter: history only) maps to no account at
+ * all: an order on it is refused instead of being booked on another exchange's account.
  */
-export const accountExchangeFor = (mode: string, instrumentExchange: string | null | undefined, o: { lighterLive?: boolean } = {}): AccountExchange => {
+export const accountExchangeFor = (mode: string, instrumentExchange: string | null | undefined): AccountExchange => {
+  if (isLegacyExchange(instrumentExchange)) throw new Error(exchangeUnavailableReason(instrumentExchange) ?? 'exchange no longer supported');
   if (mode === 'LIVE') {
-    // Lighter Live: only after the caller passed the Lighter Live scope (lighterLiveRefusalFor).
-    if (instrumentExchange === 'LIGHTER' && o.lighterLive) return 'LIGHTER';
     if (instrumentExchange && !isTradableExchange(instrumentExchange)) throw new Error(exchangeUnavailableReason(instrumentExchange) ?? 'exchange not tradable');
     return instrumentExchange === 'BITUNIX' ? 'BITUNIX' : 'MEXC';
   }
-  return instrumentExchange === 'LIGHTER' ? 'LIGHTER' : 'MEXC';
+  return 'MEXC';
 };
 
-/** Settlement currency of an account: Lighter Paper is USDC; MEXC and Bitunix accounts are USDT. */
-export const accountCurrencyFor = (exchange: AccountExchange): 'USDT' | 'USDC' => (exchange === 'LIGHTER' ? 'USDC' : 'USDT');
+/** Settlement currency of an account: MEXC and Bitunix accounts are USDT (legacy Lighter rows keep their stored USDC). */
+export const accountCurrencyFor = (_exchange: AccountExchange): 'USDT' => 'USDT';
 
 /**
  * Locks (creating on first use) the investor's account for a mode and exchange. All reservations go through
  * this lock. A PAPER account starts with the fixture balance; a LIVE account starts at zero and
- * follows the synced MEXC balance (`syncLiveBalance`).
+ * follows the synced exchange balance (`syncLiveBalance`).
  */
-export async function lockPaperAccount(tx: Executor, ownerId: string, mode: AccountMode = 'PAPER', exchange: AccountExchange = 'MEXC', o: { lighterLiveLedger?: boolean } = {}): Promise<PaperAccountRow> {
-  if (mode === 'PAPER' && !isPaperExchange(exchange)) throw new Error('Paper accounts are MEXC or Lighter accounts.');
-  // A Live Lighter account (USDC) exists only to follow a VERIFIED Lighter connection's snapshot
-  // (Step 4 sync, explicit opt-in). Every other path — and every Live Lighter entry — is refused.
-  if (mode === 'LIVE' && exchange === 'LIGHTER' && !o.lighterLiveLedger) throw new Error(exchangeUnavailableReason('LIGHTER') ?? 'Lighter Live is not available');
+export async function lockPaperAccount(tx: Executor, ownerId: string, mode: AccountMode = 'PAPER', exchange: AccountExchange = 'MEXC'): Promise<PaperAccountRow> {
+  if (mode === 'PAPER' && !isPaperExchange(exchange)) throw new Error('Paper accounts are MEXC accounts.');
   const inserted = await tx
     .insert(paperAccounts)
     .values({ ownerId, mode, exchange, walletBalance: '0', currency: accountCurrencyFor(exchange) })
     .onConflictDoNothing({ target: [paperAccounts.ownerId, paperAccounts.mode, paperAccounts.exchange] })
     .returning();
   if (inserted[0] && mode === 'PAPER') {
-    await book(tx, inserted[0], [{ kind: 'OPENING_BALANCE', bucket: 'WALLET', amount: PAPER_POLICY.startingBalanceUsdt, refType: 'paper_account', refId: inserted[0].id, memo: exchange === 'LIGHTER' ? 'Fixture paper balance (USDC, Lighter Paper)' : 'Fixture paper balance' }]);
+    await book(tx, inserted[0], [{ kind: 'OPENING_BALANCE', bucket: 'WALLET', amount: PAPER_POLICY.startingBalanceUsdt, refType: 'paper_account', refId: inserted[0].id, memo: 'Fixture paper balance' }]);
   }
   const [row] = await tx
     .select()

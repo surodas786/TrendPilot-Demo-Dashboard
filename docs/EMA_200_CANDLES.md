@@ -26,7 +26,7 @@ Bitunix candle sync ran every 15 s and the entry was evaluated immediately, so t
 not stored yet → `EMA_UNAVAILABLE`.
 
 Since 8c1fb88:
-- candle-only feeds (Bitunix, Lighter) sync every 2 s during the first minute after each 5m boundary;
+- candle-only feeds (Bitunix) sync every 2 s during the first minute after each 5m boundary;
 - the sync mark advances only to the newest bar actually stored;
 - an EMA 200 entry whose signal-bar candle is not stored yet, while the previous bar is, is re-dispatched every 3 s
   for at most 45 s and only inside the version's signal max age (job `signal.dispatch:<event>:ema-candle:<slot>`,

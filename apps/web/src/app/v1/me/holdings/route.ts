@@ -40,6 +40,6 @@ export const GET = route(async (req, { correlationId }) => {
     accounts: { paper, lighterPaper, live, bitunixLive },
     positions,
     activeOrders: orders.filter((o) => unresolved.includes(o.state) && (!mode || o.mode === mode) && (!exchange || o.exchange === exchange)),
-    dataSource: 'PAPER_SIMULATOR (MEXC USDT and Lighter USDC accounts), MEXC (Live) and Bitunix (Live)'
+    dataSource: 'PAPER_SIMULATOR (MEXC USDT; legacy Lighter USDC history read-only), MEXC (Live) and Bitunix (Live)'
   });
 });

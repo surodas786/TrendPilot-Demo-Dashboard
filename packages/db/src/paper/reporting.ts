@@ -81,7 +81,10 @@ async function priceFor(db: Executor, instrumentId: string, now: Date): Promise<
 }
 
 export type ReportMode = 'PAPER' | 'LIVE';
-/** Live is reported per exchange (each has its own account); Paper is always MEXC. */
+/**
+ * Live is reported per exchange (each has its own account); Paper is MEXC. 'LIGHTER' reads the
+ * history of a legacy Lighter account only (Lighter support was removed; migration 0049).
+ */
 export type ReportExchange = 'MEXC' | 'BITUNIX' | 'LIGHTER';
 
 /** Open positions of the owner, priced from the newest quote at `now`. `mode` limits to Paper or Live. */
@@ -276,8 +279,8 @@ export async function getMyDashboard(db: Executor, user: { id: string; timezone:
   const w = reportingDayWindow(o.date ?? today, tz);
   const ownerId = user.id;
   const mode: ReportMode = o.mode ?? 'PAPER';
-  // One account per mode AND exchange, never summed: Paper is the MEXC (USDT) or the Lighter (USDC)
-  // simulator account; Live is the MEXC (USDT), Bitunix (USDT) or Lighter (USDC) account.
+  // One account per mode AND exchange, never summed: Paper is the MEXC (USDT) simulator account; Live
+  // is the MEXC (USDT) or Bitunix (USDT) account. A legacy Lighter account (USDC) is readable as history.
   const exchange: ReportExchange = mode === 'LIVE' ? (o.exchange === 'BITUNIX' ? 'BITUNIX' : o.exchange === 'LIGHTER' ? 'LIGHTER' : 'MEXC') : o.exchange === 'LIGHTER' ? 'LIGHTER' : 'MEXC';
   const [acct] = await db.select({ id: paperAccounts.id }).from(paperAccounts).where(and(eq(paperAccounts.ownerId, ownerId), eq(paperAccounts.mode, mode), eq(paperAccounts.exchange, exchange)));
   // No account for this mode yet: every figure below is zero (an impossible ID matches nothing).

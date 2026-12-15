@@ -106,7 +106,7 @@ describe('batches, cancels, state, protection', () => {
     const res = await m.placeLimitBatch('btc', reqs);
     expect(res.map((r) => [r.clientOrderId === ids[0], r.result.status, 'reason' in r.result ? r.result.reason : null])).toEqual([
       [true, 'ACCEPTED', null],
-      [false, 'REJECTED', 'BITUNIX_30013'],
+      [false, 'REJECTED', 'BITUNIX_30013: Exceeded the maximum order quantity'],
       [false, 'REJECTED', 'POST_ONLY_CANCELED'], // at the bid: would take liquidity
       [false, 'ACCEPTED', null]
     ]);

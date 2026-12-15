@@ -16,7 +16,7 @@ export default async function AdminMarketDataPage() {
   return (
     <PageContainer
       title="Market Data Feed"
-      description="Public MEXC, Bitunix and Lighter Futures prices and closed candles, per contract: feed state, freshness, current price source, EMA 200 candle readiness and recent feed events. Prices arrive over the public WebSockets and update here live."
+      description="Public MEXC and Bitunix Futures prices and closed candles, per contract: feed state, freshness, current price source, EMA 200 candle readiness and recent feed events. Prices arrive over the public WebSockets and update here live."
       scope="Public market data only. No API keys or private endpoints are used."
     >
       <div className="space-y-6">

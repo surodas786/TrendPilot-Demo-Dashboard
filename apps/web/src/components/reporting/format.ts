@@ -1,5 +1,5 @@
 /** Display helpers for reporting values. A null value is always "Unavailable", never 0. */
-/** Money in an account's currency (USDT by default; Lighter Paper accounts are USDC). */
+/** Money in an account's currency (USDT by default; legacy Lighter accounts are USDC). */
 export const usdtOrUnavailable = (v: string | null | undefined, signed = false, currency = 'USDT') => {
   if (v === null || v === undefined) return 'Unavailable';
   const n = Number(v);

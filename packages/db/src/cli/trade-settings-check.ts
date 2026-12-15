@@ -76,7 +76,7 @@ try {
       );
       const taken = (mode: string) => blocks.filter((b) => b.mode === mode).map((b) => b.instrumentId);
       const free = (mode: 'PAPER' | 'LIVE') => instruments.filter((i) => supports(i.exchange, mode) && !taken(mode).includes(i.id));
-      const liveConnected = ['MEXC', 'BITUNIX'].some((x) => statusOf(x) === 'VERIFIED') || statusOf('LIGHTER') === 'VERIFIED';
+      const liveConnected = ['MEXC', 'BITUNIX'].some((x) => statusOf(x) === 'VERIFIED');
       const opens = free('PAPER').length === 0 && liveConnected && free('LIVE').length > 0 ? 'LIVE' : 'PAPER';
       console.log(`\n## Add Token opens in: ${opens}  (Live selectable: ${liveConnected ? 'yes' : 'no — no verified exchange connection'})`);
       for (const mode of ['PAPER', 'LIVE'] as const) {

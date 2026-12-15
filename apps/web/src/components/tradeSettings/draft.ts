@@ -82,9 +82,11 @@ export interface Draft extends ExitDraft {
   execRepriceSeconds: string;
   execRepriceAttempts: string;
   execTpMode: 'MARKET' | 'MAKER_LIMIT';
+  /** Limit take profit: explicit market fallback for targets that cannot rest (taker fees). Off = maker-only. */
+  execTpFallback: boolean;
 }
 
-const EXEC_MARKET_DRAFT = { execEntryMode: 'MARKET', execWaitSeconds: '', execDeviationPct: '', execRepricing: false, execRepriceSeconds: '', execRepriceAttempts: '', execTpMode: 'MARKET' } as const;
+const EXEC_MARKET_DRAFT = { execEntryMode: 'MARKET', execWaitSeconds: '', execDeviationPct: '', execRepricing: false, execRepriceSeconds: '', execRepriceAttempts: '', execTpMode: 'MARKET', execTpFallback: false } as const;
 
 /** Whole seconds / attempts as typed ('' = not entered; anything else is sent for the validator to report). */
 const intOrNull = (v: string): number | null => (v.trim() === '' ? null : Number(v.trim()));
@@ -100,7 +102,7 @@ export function executionPayload(d: Draft) {
       maxAdverseDeviationPct: maker && d.execDeviationPct.trim() !== '' ? d.execDeviationPct.trim() : null,
       repricing: { enabled: maker && d.execRepricing, intervalSeconds: maker && d.execRepricing ? intOrNull(d.execRepriceSeconds) : null, maxAttempts: maker && d.execRepricing ? intOrNull(d.execRepriceAttempts) : null }
     },
-    takeProfit: { mode: d.execTpMode }
+    takeProfit: d.execTpMode === 'MAKER_LIMIT' && d.execTpFallback ? { mode: d.execTpMode, marketFallback: true } : { mode: d.execTpMode }
   };
 }
 
@@ -135,16 +137,15 @@ export const exchangeName = (exchange: string) => exchangeLabel(exchange);
 export const pairOptionLabel = (i: Pick<InstrumentDto, 'base' | 'quote' | 'exchange' | 'exchangeSymbol'> & { marketId?: number | null }) =>
   `${pairLabel(i)} · ${exchangeName(i.exchange)} ${i.exchangeSymbol}${i.marketId !== null && i.marketId !== undefined ? ` (market ${i.marketId})` : ''}`;
 
-/** Currency of order cost and money amounts for a pair: its settlement/quote currency (USDT on MEXC and Bitunix, USDC on Lighter). */
+/** Currency of order cost and money amounts for a pair: its settlement/quote currency (USDT on MEXC and Bitunix). */
 export const costCurrency = (i: Pick<InstrumentDto, 'quote'> | undefined) => i?.quote || 'USDT';
 
-/** Paper simulates MEXC (USDT) and Lighter (USDC) contracts; Bitunix pairs are Live only. Lighter Live is not available. */
 /**
- * Which modes a pair can be CONFIGURED in. Live: every exchange (a Lighter Live block is saved paused;
- * whether it may be activated and trade is decided server-side by the Live eligibility checks).
- * Paper: the simulators (MEXC, Lighter).
+ * Which modes a pair can be CONFIGURED in. Live: MEXC and Bitunix (whether it may trade is decided
+ * server-side by the Live eligibility checks). Paper: the MEXC simulator. A removed exchange
+ * (Lighter) is configurable in neither mode.
  */
-export const supportsMode = (i: Pick<InstrumentDto, 'exchange'>, mode: 'PAPER' | 'LIVE') => (mode === 'LIVE' ? true : i.exchange === 'MEXC' || i.exchange === 'LIGHTER');
+export const supportsMode = (i: Pick<InstrumentDto, 'exchange'>, mode: 'PAPER' | 'LIVE') => (i.exchange === 'LIGHTER' ? false : mode === 'LIVE' ? true : i.exchange === 'MEXC');
 
 export const trailingOff = (distancePct = ''): SideTrailing => ({ enabled: false, activationPct: '', distancePct, closePct: '', basis: 'MARK', targetCloseEnabled: false, targetMovePct: '', targetClosePct: '' });
 
@@ -275,7 +276,8 @@ export function draftFromBlock(b: OrderBlockDto): Draft {
           execRepricing: b.execution.entry.repricing.enabled,
           execRepriceSeconds: b.execution.entry.repricing.intervalSeconds === null ? '' : String(b.execution.entry.repricing.intervalSeconds),
           execRepriceAttempts: b.execution.entry.repricing.maxAttempts === null ? '' : String(b.execution.entry.repricing.maxAttempts),
-          execTpMode: b.execution.takeProfit.mode
+          execTpMode: b.execution.takeProfit.mode,
+          execTpFallback: b.execution.takeProfit.marketFallback === true
         }
       : EXEC_MARKET_DRAFT)
   };

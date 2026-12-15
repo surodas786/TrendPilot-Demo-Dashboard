@@ -6,8 +6,8 @@
 // reached (the Live seam throws) and nothing calls an exchange.
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { addLighterInstrument, ExchangePriceCache, installLiveTestSeam, LighterQuoteWriter, schema, writeMarketFixture } from '@trendpilot/db';
-import { Decimal, tradingViewAlertTemplate, tvTime, type SignalGenerator } from '@trendpilot/domain';
+import { installLiveTestSeam, schema, writeMarketFixture } from '@trendpilot/db';
+import { tradingViewAlertTemplate, tvTime, type SignalGenerator } from '@trendpilot/domain';
 import * as webhook from '@/app/v1/webhooks/tradingview/[ingressToken]/route';
 import * as blocks from '@/app/v1/me/order-blocks/route';
 import * as blockById from '@/app/v1/me/order-blocks/[id]/route';
@@ -16,8 +16,6 @@ import * as packagesApi from '@/app/v1/admin/strategy-packages/route';
 import * as versionsApi from '@/app/v1/admin/strategy-packages/[id]/versions/route';
 import * as publishApi from '@/app/v1/admin/strategy-versions/[id]/publish/route';
 import * as routesApi from '@/app/v1/admin/signal-routes/route';
-import * as lighterTarget from '@/app/v1/admin/signal-routes/[id]/lighter-target/route';
-import * as instrumentPatch from '@/app/v1/admin/instruments/[id]/route';
 import * as adminEvents from '@/app/v1/admin/signal-events/route';
 import * as signalsApi from '@/app/v1/me/signals/route';
 import * as tradeApi from '@/app/v1/me/trades/[id]/route';
@@ -257,41 +255,20 @@ describe('admin: Hull Suite strategy packages and versions', () => {
 
 describe('Supertrend and Hull on the same symbol, timeframe and direction', () => {
   let hull: { pkgId: string; versionId: string };
-  let lighterBtc: string;
   const blk: Record<string, { id: string; revision: number }> = {};
   const ev: Record<string, string> = {};
-  const cache = new ExchangePriceCache();
-  let writer: LighterQuoteWriter;
-
-  /** Lighter BTC (market 1) public quote, so the Lighter Paper block has its own exchange price. */
-  async function lighterPrice(mid: string, at = clock.now) {
-    const m = new Decimal(mid);
-    writer.onStats({ marketId: '1', mark: m.toFixed(), index: m.toFixed(), last: m.toFixed(), exchangeTimeMs: at.getTime(), receivedAt: at, snapshot: false });
-    writer.onTicker({ marketId: '1', bid: m.minus('0.5').toFixed(), ask: m.plus('0.5').toFixed(), exchangeTimeMs: at.getTime(), nonce: at.getTime(), receivedAt: at, snapshot: false });
-    expect(await writer.onUpdate('1', at)).toBe('WRITTEN');
-  }
 
   beforeAll(async () => {
     await fresh();
-    const adminId = await userId(USERS.admin.email);
-    lighterBtc = (await addLighterInstrument(direct.db, adminId, 'BTC')).instrument.id;
-    const inst = (await direct.db.select().from(schema.instruments).where(eq(schema.instruments.id, lighterBtc)))[0]!;
-    expect((await call(instrumentPatch.PATCH, { method: 'PATCH', path: '/x', cookie: cookies.admin, params: { id: lighterBtc }, body: { status: 'PUBLISHED' }, ifMatch: inst.revision })).status).toBe(200);
-    hull = await hullPackage('Hull 55 BTC', [{}], [BTC, ETH, lighterBtc]);
-    const ids = await flipRoutes(hull.pkgId);
-    // Separate execution exchange: the Hull routes also deliver to Lighter BTC (explicit target).
-    for (const id of Object.values(ids)) expect((await call(lighterTarget.PUT, { method: 'PUT', path: '/x', cookie: cookies.admin, params: { id }, body: { instrumentId: lighterBtc, enabled: true } })).status).toBe(200);
+    hull = await hullPackage('Hull 55 BTC', [{}], [BTC, ETH]);
+    await flipRoutes(hull.pkgId);
     // A Hull-only chart (no Supertrend route): MEXC:ETHUSDT.P.
     expect((await route(hull.pkgId, 'BULLISH_FLIP', { symbol: 'ETHUSDT.P', instrumentId: ETH })).status).toBe(201);
-    writer = new LighterQuoteWriter(direct.db, cache, { minIntervalMs: 0 });
-    await writer.refresh();
 
     blk.aMexc = await makeBlock('a', VERSION); // Supertrend (fixture), MEXC BTC
     blk.bMexc = await makeBlock('b', hull.versionId); // Hull, MEXC BTC
-    blk.aLighter = await makeBlock('a', hull.versionId, {}, lighterBtc); // Hull, Lighter BTC Paper
     blk.bEth = await makeBlock('b', hull.versionId, {}, ETH); // Hull, another contract
     await marketFixture(B1);
-    await lighterPrice('65000');
   }, 180_000);
 
   it('the generated Supertrend and Hull messages for the same bar and direction are separate accepted events', async () => {
@@ -304,7 +281,7 @@ describe('Supertrend and Hull on the same symbol, timeframe and direction', () =
     const s = await eventById(ev.st!);
     const h = await eventById(ev.hull!);
     expect(s).toMatchObject({ signalGenerator: 'SUPERTREND', streamKey: 'MEXC|BTCUSDT.P|15', instrumentId: BTC, targetInstrumentIds: [] });
-    expect(h).toMatchObject({ signalGenerator: 'HULL_SUITE', packageId: hull.pkgId, streamKey: `MEXC|BTCUSDT.P|15|HULL_SUITE|${hull.pkgId}`, instrumentId: BTC, targetInstrumentIds: [lighterBtc] });
+    expect(h).toMatchObject({ signalGenerator: 'HULL_SUITE', packageId: hull.pkgId, streamKey: `MEXC|BTCUSDT.P|15|HULL_SUITE|${hull.pkgId}`, instrumentId: BTC, targetInstrumentIds: [] });
     expect(s.routeId).not.toBe(h.routeId);
     expect(s.packageId).not.toBe(h.packageId);
   });
@@ -314,17 +291,13 @@ describe('Supertrend and Hull on the same symbol, timeframe and direction', () =
     const stScreen = await decisions(ev.st!, 'ENTRY_SCREEN_V1');
     expect(stScreen.map((d) => d.orderBlockId)).toEqual([blk.aMexc!.id]);
     const hullScreen = await decisions(ev.hull!, 'ENTRY_SCREEN_V1');
-    expect(hullScreen.map((d) => d.orderBlockId).sort()).toEqual([blk.bMexc!.id, blk.aLighter!.id].sort());
+    expect(hullScreen.map((d) => d.orderBlockId)).toEqual([blk.bMexc!.id]);
     expect(hullScreen.map((d) => d.orderBlockId)).not.toContain(blk.bEth!.id); // ETH block: another contract
 
     const [aLong] = await positionsOf(A);
     const [bLong] = await positionsOf(B);
-    const [aLighterLong] = await positionsOf(A, lighterBtc);
     expect(aLong).toMatchObject({ side: 'LONG', status: 'OPEN', strategyVersionId: VERSION, mode: 'PAPER' });
     expect(bLong).toMatchObject({ side: 'LONG', status: 'OPEN', strategyVersionId: hull.versionId, protectionStatus: 'PROTECTED' });
-    expect(aLighterLong).toMatchObject({ side: 'LONG', status: 'OPEN', strategyVersionId: hull.versionId });
-    // Separate Paper accounts per exchange: the Lighter position is not in A's MEXC account.
-    expect(aLighterLong!.paperAccountId).not.toBe(aLong!.paperAccountId);
     expect(await positionsOf(B, ETH)).toHaveLength(0);
     // The Supertrend position's saved settings name its generator.
     expect((aLong!.settingsSnapshot as any).strategyVersion).toMatchObject({ signalGenerator: 'SUPERTREND' });
@@ -347,7 +320,6 @@ describe('Supertrend and Hull on the same symbol, timeframe and direction', () =
   it('opposite flips of different indicators on one bar are both accepted; within one indicator the first wins', async () => {
     const bar = barN(1);
     await atCloseOf(bar);
-    await lighterPrice('65000');
     const st = await supertrendAlert('BULLISH_FLIP', bar);
     const hu = await hullAlert('BEARISH_FLIP', bar, hull.pkgId);
     expect(st.status).toBe(202);
@@ -357,7 +329,7 @@ describe('Supertrend and Hull on the same symbol, timeframe and direction', () =
     await drain();
     // KEEP_OPEN on both: the Hull bearish flip is held for the Hull positions and never touches A's Supertrend Long.
     const exits = await decisions(hu.body.eventId, 'EXIT_V1');
-    expect(exits.map((d) => d.orderBlockId).sort()).toEqual([blk.bMexc!.id, blk.aLighter!.id].sort());
+    expect(exits.map((d) => d.orderBlockId)).toEqual([blk.bMexc!.id]);
     expect(exits.every((d) => d.status === 'HELD' && d.reason === 'KEEP_OPEN')).toBe(true);
     expect((await positionsOf(A)).filter((p) => p.status === 'OPEN')).toHaveLength(1);
   });

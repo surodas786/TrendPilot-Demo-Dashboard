@@ -10,7 +10,7 @@ import { capabilityStateOf, connectionFor, getLiveControl } from './liveMode';
  *
  * - Platform flag `MAKER_EXECUTION=on` (default off): with it off, every intent executes exactly as
  *   before, whatever an order block's saved execution setting says.
- * - Exchange: Bitunix only. MEXC and Lighter keep their working market behaviour; their adapters do
+ * - Exchange: Bitunix only. MEXC keeps its working market behaviour; its adapter does
  *   not implement Post Only limits, cancels or batch placement here, and Bitunix request fields or
  *   position-mode rules are never applied to them.
  * - Account mode: Bitunix Hedge mode only (the documented CLOSE + positionId mapping). TrendPilot
@@ -38,8 +38,16 @@ export interface MakerSupport {
 
 export const makerExecutionFlag = (env: Record<string, string | undefined> = process.env): boolean => (env.MAKER_EXECUTION ?? 'off').trim().toLowerCase() === 'on';
 
+/**
+ * Limit take profit has its own platform flag (`LIMIT_TAKE_PROFIT=on`), so resting Post Only target
+ * orders can be enabled without maker-first entries. `MAKER_EXECUTION=on` still enables both.
+ */
+export const limitTakeProfitFlag = (env: Record<string, string | undefined> = process.env): boolean =>
+  makerExecutionFlag(env) || (env.LIMIT_TAKE_PROFIT ?? 'off').trim().toLowerCase() === 'on';
+
 export const MAKER_REASON_TEXT = {
   MAKER_EXECUTION_OFF: 'Maker execution is switched off on this platform (MAKER_EXECUTION is not on); orders use market execution.',
+  LIMIT_TAKE_PROFIT_OFF: 'Limit take profit is switched off on this platform (neither LIMIT_TAKE_PROFIT nor MAKER_EXECUTION is on); targets use the software trigger and a market close.',
   EXCHANGE_NOT_SUPPORTED: 'Maker execution is implemented for Bitunix contracts only; other exchanges keep market execution.',
   POSITION_MODE_NOT_SUPPORTED: 'Maker execution needs the Bitunix account in Hedge mode (TrendPilot never changes the position mode).',
   NOT_LIVE: 'Maker execution applies to Live orders only.'
@@ -48,16 +56,21 @@ export const MAKER_REASON_TEXT = {
 /** Pure: support for one exchange / account mode / capability state. */
 export function makerSupportFor(i: { exchange: string; mode: 'PAPER' | 'LIVE'; positionMode: string | null; capabilities?: CapabilityState; env?: Record<string, string | undefined> }): MakerSupport {
   const off = (reason: string): MakerSupport => ({ entry: { available: false, reason }, takeProfit: { available: false, reason } });
-  if (!makerExecutionFlag(i.env)) return off('MAKER_EXECUTION_OFF');
+  const entryOn = makerExecutionFlag(i.env);
+  const tpOn = limitTakeProfitFlag(i.env);
+  if (!entryOn && !tpOn) return off('MAKER_EXECUTION_OFF');
   if (i.mode !== 'LIVE') return off('NOT_LIVE');
   if (i.exchange !== 'BITUNIX') return off('EXCHANGE_NOT_SUPPORTED');
+  // Bitunix One-Way accounts never reach here with a TrendPilot position: every Bitunix entry path
+  // refuses a non-Hedge account (TrendPilot never changes the mode), so no One-Way CLOSE mapping is
+  // used or guessed. See docs/MAKER_EXECUTION.md "Position modes".
   if (i.positionMode !== 'HEDGE') return off('POSITION_MODE_NOT_SUPPORTED');
   const missing = (ids: typeof MAKER_ENTRY_CAPABILITIES) => ids.find((c) => !livePilotVerified(c, i.capabilities));
   const e = missing(MAKER_ENTRY_CAPABILITIES);
   const t = missing(MAKER_TP_CAPABILITIES);
   return {
-    entry: e ? { available: false, reason: `CAPABILITY_UNVERIFIED:${e}` } : { available: true, reason: null },
-    takeProfit: t ? { available: false, reason: `CAPABILITY_UNVERIFIED:${t}` } : { available: true, reason: null }
+    entry: !entryOn ? { available: false, reason: 'MAKER_EXECUTION_OFF' } : e ? { available: false, reason: `CAPABILITY_UNVERIFIED:${e}` } : { available: true, reason: null },
+    takeProfit: !tpOn ? { available: false, reason: 'LIMIT_TAKE_PROFIT_OFF' } : t ? { available: false, reason: `CAPABILITY_UNVERIFIED:${t}` } : { available: true, reason: null }
   };
 }
 

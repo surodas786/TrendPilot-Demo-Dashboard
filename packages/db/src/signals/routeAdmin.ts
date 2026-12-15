@@ -35,7 +35,7 @@ export async function routeStrategyIssues(db: Executor, r: Pick<SignalRouteCreat
   const v = await latestPublishedVersion(db, r.packageId);
   if (!v) return [{ path: 'packageId', message: `${pkg.name} has no published version yet. Publish one before routing signals to it.` }];
   const issues: { path: string; message: string }[] = [];
-  // Routing to an exchange TrendPilot cannot trade yet (Lighter: registration only) is refused.
+  // Routing to an exchange TrendPilot does not support (Lighter, removed) is refused.
   const [target] = await db.select({ exchange: instruments.exchange }).from(instruments).where(eq(instruments.id, r.instrumentId));
   const notTradable = target ? exchangeUnavailableReason(target.exchange) : null;
   if (notTradable) issues.push({ path: 'instrumentId', message: notTradable });

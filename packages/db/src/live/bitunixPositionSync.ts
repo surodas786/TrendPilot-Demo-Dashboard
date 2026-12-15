@@ -5,7 +5,7 @@ import { book } from '../paper/accounts';
 import { recordExitFill } from '../paper/exits';
 import { recordAudit } from '../repos/audit';
 import { exchangeAccountEvents, exchangePositions, fills, instruments, orderIntents, paperAccounts, positionExits, positions, positionTargets, venueOrders } from '../schema';
-import { bookTakeProfitTrades } from './takeProfitLimits';
+import { bookTakeProfitTrades, scheduleTakeProfitSync, wantsLimitTakeProfit } from './takeProfitLimits';
 import { isTrendPilotClientId, readHistoryPositions, readHistoryTrades, readPendingPositions, type BitunixHistoryPosition, type BitunixTrade } from './bitunixAccount';
 import { bitunixVenue } from './bitunixOrders';
 import { BitunixPrivateError, type BitunixRequester } from './bitunixPrivate';
@@ -345,7 +345,9 @@ export async function linkBitunixPositions(db: Db, conn: ConnectionRow, r: Bitun
       out.push({ ...base, exchangePositionId: a.exchangePositionId, result: 'ANOMALY', reason: `leg ${a.exchangePositionId} is already linked to position ${taken.id}` });
       continue;
     }
-    await db.update(positions).set({ exchangePositionRef: a.exchangePositionId, updatedAt: sql`now()` }).where(and(eq(positions.id, p.id), isNull(positions.exchangePositionRef)));
+    const linked = await db.update(positions).set({ exchangePositionRef: a.exchangePositionId, updatedAt: sql`now()` }).where(and(eq(positions.id, p.id), isNull(positions.exchangePositionRef))).returning({ id: positions.id });
+    // Limit take profit waits for the positionId (a CLOSE needs it): wake it as soon as it is linked.
+    if (linked.length && wantsLimitTakeProfit(p)) await db.transaction((tx) => scheduleTakeProfitSync(tx, p.id, now));
     out.push({ ...base, exchangePositionId: a.exchangePositionId, result: 'LINKED', reason: a.reason });
   }
 

@@ -549,11 +549,22 @@ export async function processPaperClose(db: Db, job: JobRow, now: Date, hooks: C
       if (grace > 0 && waited < grace) throw new Error(`Close ${intent.clientOrderId} not visible at the venue yet (${Math.round(waited / 1000)} s); reconciling before any resubmission.`);
     }
   }
-  if (!result && pos.mode === 'LIVE' && venue.maker && D(intent.contracts).gte(pos.contracts) && (await activeTakeProfitOrders(db, pos.id)).length) {
-    // Maker take profit: an urgent close of the whole remainder first cancels the position's resting
-    // legs (confirmed, bounded) and books any fill that raced the cancel; the close then sends only
-    // what is still open (the venue caps it at the leg; a Hedge CLOSE cannot open the other side).
-    await clearTakeProfitLegsForClose(db, venue, pos.id, now);
+  const restingLegs = !result && pos.mode === 'LIVE' && venue.maker ? await activeTakeProfitOrders(db, pos.id) : [];
+  const restingQty = restingLegs.reduce((sum, r) => sum.plus(Decimal.max(0, D(r.requestedContracts).minus(r.filledContracts))), D(0));
+  if (restingLegs.length && D(intent.contracts).gt(D(pos.contracts).minus(restingQty))) {
+    // Limit take profit: a close that needs quantity the resting legs hold (every full close: stop
+    // protection failure, signal, opposite, manual, a trailing close of the remainder) first cancels
+    // the position's resting legs (confirmed, bounded) and books any fill that raced the cancel; the
+    // close then sends only what is still open (the venue caps it at the leg; a Hedge CLOSE cannot
+    // open the other side). The legs are re-planned by tp.limit from the confirmed remainder.
+    // A cancellation error never blocks the close: it proceeds against exchange-confirmed state and
+    // the take-profit job keeps reconciling the legs.
+    try {
+      await clearTakeProfitLegsForClose(db, venue, pos.id, now);
+    } catch (e) {
+      await db.update(orderIntents).set({ lastReconcileNote: `${now.toISOString()} TP_LEG_CANCEL_FAILED before close: ${(e as Error).message}`.slice(0, 500), updatedAt: sql`now()` }).where(eq(orderIntents.id, intent.id));
+      await db.transaction((tx) => scheduleTakeProfitSync(tx, pos.id, now, 1_000));
+    }
     const [after] = await db.select().from(positions).where(eq(positions.id, pos.id));
     if (!after || after.status !== 'OPEN' || D(after.contracts).lte(0)) {
       return db.transaction(async (tx) => {
@@ -994,7 +1005,7 @@ export async function recordMarketTick(
     mark: string;
     last: string;
     liquidityContracts?: string | null;
-    source?: 'FIXTURE' | 'MEXC_PUBLIC' | 'BITUNIX_PUBLIC' | 'LIGHTER_PUBLIC';
+    source?: 'FIXTURE' | 'MEXC_PUBLIC' | 'BITUNIX_PUBLIC';
     /** Public-feed transport (WS, REST_FALLBACK, REST_POLL). */
     channel?: QuoteChannel | null;
     /** When the feed process received it (for end-to-end latency); defaults to now. */

@@ -91,7 +91,7 @@ export function LiveQuotesPanel({ initial, timezone }: { initial: LiveQuoteDto[]
           </table>
         </div>
       )}
-      <p className="mt-2 text-[11px] text-subtle">Each contract shows prices from its own exchange&apos;s public feed (MEXC, Bitunix or Lighter; never mixed), in its quote currency and updates automatically. Refresh re-reads TrendPilot&apos;s latest stored price; it does not contact the exchange.</p>
+      <p className="mt-2 text-[11px] text-subtle">Each contract shows prices from its own exchange&apos;s public feed (MEXC or Bitunix; never mixed), in its quote currency and updates automatically. Refresh re-reads TrendPilot&apos;s latest stored price; it does not contact the exchange.</p>
     </section>
   );
 }

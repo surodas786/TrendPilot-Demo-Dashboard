@@ -9,7 +9,8 @@ import { ExchangeSyncPanel } from '@/components/trades/ExchangeSyncPanel';
 import { manualSyncUnavailable } from '@/server/investorSync';
 import { EXIT_LABEL, signedUsdt as signedMoney, TARGET_STATUS_LABEL, TRAILING_STATUS_LABEL, targetSummary, trailingName } from '@/lib/exitLabels';
 import { requirePageRole } from '@/server/pageSession';
-import { ExchangeTabs, ModeTabs, paperExchangeOf, viewExchangeOf, viewModeOf, liveViewExchanges } from '@/components/ui/ModeTabs';
+import { connectableView, ExchangeTabs, ModeTabs, paperExchangeOf, viewCurrency, viewExchangeOf, viewModeOf, liveViewExchanges } from '@/components/ui/ModeTabs';
+import { LIGHTER_REMOVED_TEXT } from '@trendpilot/domain';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,30 +40,32 @@ export default async function MyTradesPage({ searchParams }: { searchParams: Pro
   const mode = viewModeOf(sp.mode);
   const live = mode === 'LIVE';
   // Live is per exchange: its own account, positions, orders and connection.
-  // Paper: per simulator account (MEXC USDT or Lighter USDC), never mixed.
+  // Paper: the MEXC simulator account (USDT). Lighter (USDC): legacy history only, read-only.
   const exchange = live ? viewExchangeOf(sp.exchange) : paperExchangeOf(sp.exchange);
-  const ccy = exchange === 'LIGHTER' ? 'USDC' : 'USDT';
+  const ccy = viewCurrency(exchange);
+  const connectable = connectableView(exchange);
   const usdt = (v: string) => money(v, ccy);
   const signed = (v: string) => signedMoney(v, ccy);
   const db = getDb();
-  const [account, allPositions, allOrders, connection, bitunix, lighterPaper, lighter] = await Promise.all([
+  const [account, allPositions, allOrders, connection, bitunix, lighterPaper, lighterLive] = await Promise.all([
     getMyPaperAccount(db, user.id, mode, exchange),
     listMyPositions(db, user.id),
     listMyOrders(db, user.id),
-    live ? connectionFor(db, user.id, exchange) : null,
+    live && connectable ? connectionFor(db, user.id, connectable) : null,
     connectionFor(db, user.id, 'BITUNIX'),
     getMyPaperAccount(db, user.id, 'PAPER', 'LIGHTER'),
-    connectionFor(db, user.id, 'LIGHTER')
+    getMyPaperAccount(db, user.id, 'LIVE', 'LIGHTER')
   ]);
-  const liveOptions = liveViewExchanges({ bitunix, lighter });
+  const liveOptions = liveViewExchanges({ bitunix, lighterHistory: !!lighterLive });
+  const paperOptions = lighterPaper ? (['MEXC', 'LIGHTER'] as const) : undefined;
   const positions = allPositions.filter((p) => p.mode === mode && p.exchange === exchange);
   const orders = allOrders.filter((o) => o.mode === mode && o.exchange === exchange);
-  const showExchanges = live ? liveOptions.length > 1 : !!lighterPaper || exchange === 'LIGHTER';
+  const showExchanges = live ? liveOptions.length > 1 : !!paperOptions;
   const venue = exchange === 'BITUNIX' ? 'Bitunix' : exchange === 'LIGHTER' ? 'Lighter' : 'MEXC';
   const open = positions.filter((p) => p.status !== 'CLOSED');
   const closed = positions.filter((p) => p.status === 'CLOSED');
   const fmt = (iso: string) => new Date(iso).toLocaleString('en-GB', { timeZone: user.timezone, dateStyle: 'medium', timeStyle: 'short' });
-  // Bitunix and Lighter quantities are base-asset amounts (e.g. 0.026 XAU); MEXC's are contracts.
+  // Bitunix (and legacy Lighter) quantities are base-asset amounts (e.g. 0.026 XAU); MEXC's are contracts.
   const unitOf = (o: { exchange: string; base: string }) => (o.exchange === 'BITUNIX' || o.exchange === 'LIGHTER' ? o.base : 'contracts');
   const unresolved = live
     ? orders
@@ -86,40 +89,45 @@ export default async function MyTradesPage({ searchParams }: { searchParams: Pro
       description={`${live ? 'Live' : 'Paper'} positions opened from shared signals with your own settings, each with its attached stop loss.`}
       scope={
         live
-          ? `${user.name} · My Account · Live — real orders and fills on your own ${exchange === 'BITUNIX' ? 'Bitunix Futures' : exchange === 'LIGHTER' ? 'Lighter (USDC)' : 'MEXC Futures'} account.`
+          ? `${user.name} · My Account · Live — real orders and fills on your own ${exchange === 'BITUNIX' ? 'Bitunix Futures' : exchange === 'LIGHTER' ? 'Lighter (removed; read-only history, USDC)' : 'MEXC Futures'} account.`
           : exchange === 'LIGHTER'
-            ? `${user.name} · My Account · Paper (Lighter, USDC) — simulated orders and fills on Lighter public prices. No order reaches Lighter.`
+            ? `${user.name} · My Account · Paper (Lighter, USDC) — read-only history: Lighter is no longer supported.`
             : `${user.name} · My Account · Paper — simulated orders and fills on fixture or public MEXC prices. No order reaches a real exchange.`
       }
       actions={
         <div className="flex flex-wrap gap-2">
-          {showExchanges && <ExchangeTabs options={mode === 'LIVE' ? liveOptions : undefined} exchange={exchange} path="/my-trades" mode={mode} />}
+          {showExchanges && <ExchangeTabs options={mode === 'LIVE' ? liveOptions : paperOptions ? [...paperOptions] : undefined} exchange={exchange} path="/my-trades" mode={mode} />}
           <ModeTabs mode={mode} path="/my-trades" />
         </div>
       }
     >
-      {live && connection && connection.status !== 'REVOKED' && (
+      {exchange === 'LIGHTER' && (
+        <p className="rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-xs text-warn" data-testid="lighter-removed">
+          {LIGHTER_REMOVED_TEXT}
+        </p>
+      )}
+      {live && connectable && connection && connection.status !== 'REVOKED' && (
         <ExchangeSyncPanel
           key={`LIVE:${exchange}`}
-          exchange={exchange}
+          exchange={connectable}
           lastSyncOkAt={connection.lastSyncOkAt?.toISOString() ?? null}
           lastSyncAt={connection.lastSyncAt?.toISOString() ?? null}
           lastSyncError={connection.lastSyncError}
           drift={(connection.drift ?? []) as { kind: string; symbol: string; detail: string }[]}
           timezone={user.timezone}
-          unavailableReason={manualSyncUnavailable(exchange)}
+          unavailableReason={manualSyncUnavailable(connectable)}
           unresolved={unresolved}
           renderedAt={new Date(requestTime()).getTime()}
         />
       )}
-      {live && (!connection || connection.status === 'REVOKED') && (
+      {live && connectable && (!connection || connection.status === 'REVOKED') && (
         <p className="rounded-xl border border-line bg-surface px-4 py-3 text-xs text-muted" data-testid="sync-unavailable">
           No {venue} account is connected, so there is nothing to sync. Connect it on the Live Trading page.
         </p>
       )}
       {!live && (
         <p className="text-xs text-subtle" data-testid="sync-unavailable">
-          Paper positions are simulated by TrendPilot{exchange === 'LIGHTER' ? ' on Lighter public prices' : ''}; there is no exchange account to sync.
+          Paper positions are simulated by TrendPilot{exchange === 'LIGHTER' ? ' (Lighter history, no longer traded)' : ''}; there is no exchange account to sync.
         </p>
       )}
 

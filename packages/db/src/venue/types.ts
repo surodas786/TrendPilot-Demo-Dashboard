@@ -17,7 +17,7 @@ export interface ProtectionState {
   triggerPrice: string | null;
   basis: string | null;
   reduceOnly: boolean;
-  /** When the venue's stop expires (ISO), where the venue reports it (Lighter); absent otherwise. */
+  /** When the venue's stop expires (ISO), where the venue reports one; absent otherwise. */
   expiresAt?: string | null;
 }
 
@@ -41,7 +41,7 @@ export interface OrderLookupHint {
 }
 
 export interface ExecutionVenue {
-  readonly kind: 'PAPER_SIMULATOR' | 'MEXC_PRIVATE' | 'BITUNIX_PRIVATE' | 'LIGHTER_PRIVATE';
+  readonly kind: 'PAPER_SIMULATOR' | 'MEXC_PRIVATE' | 'BITUNIX_PRIVATE';
   /** EXE-02: opening market order with its stop loss in the same request. */
   placeOpeningOrderWithStop(r: OpeningRequest): Promise<SimResult>;
   /**
@@ -74,7 +74,7 @@ export interface ExecutionVenue {
   position(paperAccountId: string, instrumentId: string, tx?: Executor, side?: 'LONG' | 'SHORT', positionRef?: string | null): Promise<{ side: string | null; contracts: string }>;
   /** Venue stop order ID for a position's stored stop reference. */
   stopOrderIdFor(stopRef: string, tx?: Executor): Promise<string | null>;
-  /** Maker execution operations; absent on venues that do not implement them (MEXC, Lighter, Paper). */
+  /** Maker execution operations; absent on venues that do not implement them (MEXC, Paper). */
   maker?: MakerVenueOps;
 }
 

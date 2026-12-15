@@ -50,7 +50,7 @@ export function ExecutionSection({ draft, errors, showErrors, onChange, exchange
   }, [open, offered, draft.instrumentId, mode]);
   const err = (k: string) => (showErrors ? errors[`execution.${k}`] : undefined);
   const maker = draft.execEntryMode === 'MAKER_FIRST';
-  const summary = !offered ? 'Market (maker execution: Bitunix Live pairs only)' : `Entry: ${maker ? 'maker-first' : 'market'} · Take profit: ${draft.execTpMode === 'MAKER_LIMIT' ? 'resting limit' : 'market'}`;
+  const summary = !offered ? 'Market (maker execution: Bitunix Live pairs only)' : `Entry: ${maker ? 'maker-first' : 'market'} · Take profit: ${draft.execTpMode === 'MAKER_LIMIT' ? (draft.execTpFallback ? 'resting limit, market fallback (taker)' : 'resting limit, maker-only') : 'market'}`;
   return (
     <section className="rounded-lg border border-line" data-testid="execution-section">
       <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left">
@@ -120,10 +120,18 @@ export function ExecutionSection({ draft, errors, showErrors, onChange, exchange
               )}
               <Switch
                 label="Limit take profit (fixed and split targets)"
-                description="Rests a Post Only closing limit at each fixed target for its share, as soon as the entry is confirmed. A resting limit fills when the price reaches the target (instead of arming and closing on a pullback). A target that is already reached closes its share at market. Targets below the exchange minimum stay on the market path."
+                description="After Bitunix confirms the entry fill, a separate Post Only closing limit is placed at each fixed or split target for its share of the filled quantity. It fills only if the price trades through it; a touch is not a fill. Maker-only: a target the price has already reached, a share below the exchange minimum, or an order Bitunix refuses is shown as not placed and is NOT closed at market. The stop loss stays active throughout."
                 checked={draft.execTpMode === 'MAKER_LIMIT'}
-                onChange={(v) => onChange({ execTpMode: v ? 'MAKER_LIMIT' : 'MARKET' })}
+                onChange={(v) => onChange(v ? { execTpMode: 'MAKER_LIMIT' } : { execTpMode: 'MARKET', execTpFallback: false })}
               />
+              {draft.execTpMode === 'MAKER_LIMIT' && (
+                <Switch
+                  label="Market fallback for targets that cannot rest (taker fees)"
+                  description="Off by default. When on, a target that is already reached, below the exchange minimum, or refused by Bitunix closes its share at market instead (taker fee). Resting limits are never converted to market or moved."
+                  checked={draft.execTpFallback}
+                  onChange={(v) => onChange({ execTpFallback: v })}
+                />
+              )}
             </>
           )}
         </div>

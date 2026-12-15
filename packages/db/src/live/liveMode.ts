@@ -6,6 +6,7 @@ import {
   DomainError,
   ErrorCode,
   exchangeUnavailableReason,
+  isExchangeId,
   keyFingerprint,
   liveRefusalText,
   liveAccountBlockers,
@@ -21,7 +22,7 @@ import {
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { recordAudit } from '../repos/audit';
-import { exchangeConnections, instruments, lighterTxs, liveControl, orderIntents, paperAccounts, positions, users } from '../schema';
+import { exchangeConnections, instruments, liveControl, orderIntents, paperAccounts, positions, users } from '../schema';
 import { open as unseal, seal } from '../security/secretBox';
 import { book, lockPaperAccount, type AccountExchange } from '../paper/accounts';
 import { paperVenue } from '../venue/paper';
@@ -31,11 +32,6 @@ import { MexcHttpTransport, MexcPrivateError, MEXC_PRIVATE_DEFAULT_BASE_URL, nor
 import { mexcVenue, POSITION_MODE_MISMATCH, positionModeOf, UncertainSubmissionError } from './mexcVenue';
 import { bitunixCredentialsOf, withAccountTag } from './bitunixConnection';
 import { BitunixOrderTransport, bitunixVenue, type BitunixOrderRequester } from './bitunixOrders';
-import { lighterApiFor, lighterLiveInputs, lighterScopeOf, lighterSeamActive, lighterSignerFor } from './lighterConnection';
-import { openLighterOrderTransport } from './lighterPrivate';
-import { LIGHTER_EVIDENCE_PURPOSES, lighterEvidenceHash, lighterLiveRefusal, lighterLiveScope, type LighterScopeTarget } from './lighterLiveScope';
-import { lighterVenue } from './lighterOrders';
-import { lighterMarketOf } from './lighterSync';
 import { HALT_RECOVERY_TEXT, haltKindOf, haltOriginOf, haltRecoveryPolicy, haltRefOf } from './haltRecovery';
 
 /**
@@ -151,8 +147,9 @@ export async function liveEntryEligibility(
 ): Promise<LiveEligibility> {
   const control = await getLiveControl(tx);
   const [inst] = await tx.select({ liveAllowed: instruments.liveAllowed, multiplier: instruments.contractMultiplier, exchange: instruments.exchange }).from(instruments).where(eq(instruments.id, r.instrumentId));
-  // The connection of the exchange the contract trades on (MEXC, or the investor's Bitunix / Lighter key).
-  const conn = await connectionFor(tx, r.ownerId, inst?.exchange === 'BITUNIX' ? 'BITUNIX' : inst?.exchange === 'LIGHTER' ? 'LIGHTER' : 'MEXC');
+  // The connection of the exchange the contract trades on (MEXC, or the investor's Bitunix key). A
+  // contract of a removed exchange (Lighter) has no connection: no Live entry.
+  const conn = isExchangeId(inst?.exchange) ? await connectionFor(tx, r.ownerId, inst!.exchange as ExchangeId) : null;
   const state = controlState(control);
   const cs = conn ? connectionState(conn) : null;
   const verdict = checkLiveEntry(state, cs, {
@@ -169,35 +166,6 @@ export async function liveEntryEligibility(
   const account = liveAccountBlockers(state, cs, r.ownerId, !!inst?.liveAllowed).map((b) => b.reason);
   const blockers = account.length ? account : [verdict.reason];
   return { verdict, reasonText: blockers.map((b) => liveRefusalText(b, inst?.exchange ?? 'MEXC')).join(' '), blockers };
-}
-
-/** Shown when no Lighter Live scope applies; the specific reason follows it. */
-export const LIGHTER_LIVE_DISABLED = 'Lighter Live trading is not enabled for this account.';
-
-/**
- * Why Lighter Live is refused for this investor / market / route, or null (lighterLiveScope.ts).
- * Reads the live control's capability records, the investor's Lighter connection and the market.
- * Gates NEW entries, approval and activation only; protection, closes and sync never call it.
- */
-export async function lighterLiveRefusalFor(
-  db: Executor,
-  t: { ownerId?: string; instrumentId?: string; routeId?: string | null },
-  level: 'ACCOUNT' | 'MARKET' | 'SEND' | 'ENTRY',
-  env: Record<string, string | undefined> = process.env
-): Promise<string | null> {
-  const control = await getLiveControl(db);
-  const target: LighterScopeTarget = { routeId: t.routeId ?? null };
-  if (t.ownerId) {
-    const conn = await connectionFor(db, t.ownerId, 'LIGHTER');
-    target.connection = conn && conn.status !== 'REVOKED' ? { id: conn.id, status: conn.status, venueEnvironment: conn.venueEnvironment } : null;
-  }
-  if (t.instrumentId) {
-    const [i] = await db.select({ exchange: instruments.exchange, marketId: instruments.exchangeMarketId }).from(instruments).where(eq(instruments.id, t.instrumentId));
-    if (!i || i.exchange !== 'LIGHTER') return 'Not a Lighter market.';
-    target.marketId = i.marketId;
-  }
-  const refusal = lighterLiveRefusal(lighterLiveScope(env), capabilityStateOf(control), lighterLiveInputs(env), target, level);
-  return refusal ? `${LIGHTER_LIVE_DISABLED} ${refusal}` : null;
 }
 
 /* ───────────────────────── Capabilities ───────────────────────── */
@@ -247,40 +215,13 @@ export async function resolveAccountVenue(
   if (!acct || acct.mode !== 'LIVE') throw new LiveVenueUnavailable('the order does not belong to a Live account');
   // IAM-02 in the worker: the order's owner must own the account (and so the connection).
   if (scope.ownerId && acct.ownerId !== scope.ownerId) throw new LiveVenueUnavailable('ownership mismatch');
-  const exchange: ExchangeId = acct.exchange === 'BITUNIX' ? 'BITUNIX' : acct.exchange === 'LIGHTER' ? 'LIGHTER' : 'MEXC';
+  // An account of a removed exchange (Lighter: history only) never gets an execution venue.
+  if (!isExchangeId(acct.exchange ?? 'MEXC')) throw new LiveVenueUnavailable(`exchange ${acct.exchange} is no longer supported`);
+  const exchange: ExchangeId = acct.exchange === 'BITUNIX' ? 'BITUNIX' : 'MEXC';
   const conn = await connectionFor(db, acct.ownerId, exchange);
   if (!conn || conn.status === 'REVOKED' || !conn.apiKeySealed) throw new LiveVenueUnavailable('no exchange connection');
   if (!conn.positionMode) throw new LiveVenueUnavailable('position mode not verified');
   const control = await getLiveControl(db);
-  if (exchange === 'LIGHTER') {
-    // Lighter (Step 4): the deployment transport AND this build's mainnet switch must allow orders
-    // (refused in this build); tests replace the API and signer through the Lighter seam.
-    if (conn.status !== 'VERIFIED') throw new LiveVenueUnavailable('the Lighter connection is not verified');
-    // Testnet connections exist only for the isolated testnet check; they never reach Live execution.
-    if (conn.venueEnvironment !== 'MAINNET') throw new LiveVenueUnavailable('a Lighter testnet connection never reaches the Live execution path');
-    if (!lighterSeamActive()) {
-      try {
-        openLighterOrderTransport('MAINNET', env);
-      } catch (e) {
-        throw new LiveVenueUnavailable((e as Error).message);
-      }
-    }
-    const inner = lighterVenue({
-      db,
-      scope: lighterScopeOf(conn),
-      api: lighterApiFor(conn, env),
-      signer: lighterSignerFor(conn),
-      inputs: lighterLiveInputs(env),
-      capabilities: capabilityStateOf(control),
-      marketFor: async (instrumentId) => {
-        const [i] = await db.select().from(instruments).where(eq(instruments.id, instrumentId));
-        if (!i || i.exchange !== 'LIGHTER' || i.exchangeMarketId === null) throw new LiveVenueUnavailable(`instrument ${instrumentId} is not a Lighter market`);
-        return lighterMarketOf(i);
-      },
-      ...(seam?.confirm ? { confirm: seam.confirm, sleep: async () => {} } : {})
-    });
-    return liveGuardedVenue(db, inner, { paperAccountId: acct.id, ownerId: acct.ownerId, env, exchange });
-  }
   if (exchange === 'BITUNIX') {
     // Bitunix: the order transport is opened with THIS connection's key; it refuses unless
     // LIVE_ORDER_TRANSPORT=enabled in production (same deployment gate as MEXC).
@@ -372,7 +313,7 @@ export function liveGuardedVenue(db: Db, inner: ExecutionVenue, o: { paperAccoun
   const exchange = o.exchange ?? LIVE_EXCHANGE;
   const halt = (reason: string) => haltConnectionEntries(db, o.ownerId, reason, null, 'live-guard', exchange);
   /**
-   * Every Live gate for new exposure, right before sending: ownership, exchange match, Lighter scope,
+   * Every Live gate for new exposure, right before sending: ownership, exchange match,
    * platform / connection / approval / activation / halt / allowlist, and the limits counting what
    * the leg already holds. Returns the refusal (nothing is sent) or null.
    */
@@ -381,11 +322,9 @@ export function liveGuardedVenue(db: Db, inner: ExecutionVenue, o: { paperAccoun
     const control = await getLiveControl(db);
     const conn = await connectionFor(db, o.ownerId, exchange);
     const [inst] = await db.select({ liveAllowed: instruments.liveAllowed, multiplier: instruments.contractMultiplier, exchange: instruments.exchange }).from(instruments).where(eq(instruments.id, r.instrumentId));
-    // Exact match: an instrument on any other exchange (including one registered for selection
-    // only, such as Lighter) is never sent through this venue.
+    // Exact match: an instrument on any other exchange (including a removed one, such as Lighter) is
+    // never sent through this venue.
     if (inst?.exchange !== exchange) return 'LIVE_REFUSED:LIVE_EXCHANGE_MISMATCH';
-    // Lighter: the account and market must be in the Lighter Live scope right before sending.
-    if (exchange === 'LIGHTER' && (await lighterLiveRefusalFor(db, { ownerId: o.ownerId, instrumentId: r.instrumentId }, 'SEND', o.env))) return 'LIVE_REFUSED:LIGHTER_SCOPE';
     const gate = liveAccountGate(controlState(control, o.env), conn ? connectionState(conn) : null, o.ownerId, !!inst?.liveAllowed);
     if (!gate.ok) return `LIVE_REFUSED:${gate.reason}`;
     // Hedge legs on Bitunix are separate positions: the limits count the leg being opened.
@@ -448,9 +387,7 @@ export function liveGuardedVenue(db: Db, inner: ExecutionVenue, o: { paperAccoun
       }
       if (result.status === 'FILLED') {
         const prot = await inner.inspectProtection(result.stop.orderId, r.instrumentId);
-        // Lighter: the stop must also cover exactly the confirmed filled size (partial fills).
-        const sizeOk = inner.kind !== 'LIGHTER_PRIVATE' || (!!prot && new Decimal(prot.contracts).eq(result.fill.contracts));
-        if (!prot || prot.status !== 'ACTIVE' || !prot.reduceOnly || !sizeOk) await halt(`PROTECTION_FAILURE ${r.clientOrderId}`);
+        if (!prot || prot.status !== 'ACTIVE' || !prot.reduceOnly) await halt(`PROTECTION_FAILURE ${r.clientOrderId}`);
       }
       return result;
     }
@@ -473,10 +410,10 @@ export async function applyExchangeBalance(
   exchange: AccountExchange = LIVE_EXCHANGE
 ): Promise<{ accountId: string; walletAdjustment: string }> {
   return db.transaction(async (tx) => {
-    const a = await lockPaperAccount(tx, ownerId, 'LIVE', exchange, { lighterLiveLedger: exchange === 'LIGHTER' });
+    const a = await lockPaperAccount(tx, ownerId, 'LIVE', exchange);
     const delta = new Decimal(usdt.equity).minus(usdt.unrealized).minus(a.walletBalance);
     if (!delta.isZero()) {
-      await book(tx, a, [{ kind: 'EXCHANGE_BALANCE_SYNC', bucket: 'WALLET', amount: delta.toFixed(), refType: 'exchange_sync', refId, memo: `Wallet matched to the ${exchange === 'BITUNIX' ? 'Bitunix' : exchange === 'LIGHTER' ? 'Lighter (USDC)' : 'MEXC'} balance (fees, funding and P&L as booked by the exchange)` }]);
+      await book(tx, a, [{ kind: 'EXCHANGE_BALANCE_SYNC', bucket: 'WALLET', amount: delta.toFixed(), refType: 'exchange_sync', refId, memo: `Wallet matched to the ${exchange === 'BITUNIX' ? 'Bitunix' : 'MEXC'} balance (fees, funding and P&L as booked by the exchange)` }]);
     }
     await tx.update(paperAccounts).set({ exchangeEquity: usdt.equity, exchangeAvailable: usdt.availableOpen, exchangeSyncedAt: now, updatedAt: sql`now()` }).where(eq(paperAccounts.id, a.id));
     return { accountId: a.id, walletAdjustment: delta.toFixed() };
@@ -686,12 +623,9 @@ export async function setLiveActivation(db: Db, ownerId: string, enabled: boolea
       .for('update');
     if (!conn || conn.status === 'REVOKED') throw new DomainError(404, ErrorCode.NOT_FOUND, 'No exchange connection is set up.');
     if (enabled) {
-      if (exchange === 'LIGHTER') {
-        const refusal = await lighterLiveRefusalFor(tx, { ownerId }, 'ACCOUNT');
-        if (refusal) throw new DomainError(409, ErrorCode.CONFLICT, refusal);
-      }
+      if (!isExchangeId(exchange)) throw new DomainError(409, ErrorCode.CONFLICT, exchangeUnavailableReason(exchange) ?? 'Exchange not supported.');
       if (conn.status !== 'VERIFIED') throw new DomainError(409, ErrorCode.CONFLICT, 'Verify the exchange connection first.');
-      if (!conn.approvedAt) throw new DomainError(409, ErrorCode.CONFLICT, `An administrator must approve this ${exchange === 'BITUNIX' ? 'Bitunix' : exchange === 'LIGHTER' ? 'Lighter' : 'MEXC'} account and set its limits first.`);
+      if (!conn.approvedAt) throw new DomainError(409, ErrorCode.CONFLICT, `An administrator must approve this ${exchange === 'BITUNIX' ? 'Bitunix' : 'MEXC'} account and set its limits first.`);
       if (exchange === 'BITUNIX' && conn.positionMode !== 'HEDGE') throw new DomainError(409, ErrorCode.CONFLICT, 'Bitunix Live trading needs the account in Hedge mode (Bitunix reports another mode). Change it in Bitunix, then check the connection again.');
     }
     const [u] = await tx
@@ -724,10 +658,8 @@ export async function approveConnection(db: Db, adminId: string, connectionId: s
     const [conn] = await tx.select().from(exchangeConnections).where(eq(exchangeConnections.id, connectionId)).for('update');
     if (!conn || conn.status === 'REVOKED') throw new DomainError(404, ErrorCode.NOT_FOUND, 'Exchange connection not found.');
     if (conn.status !== 'VERIFIED') throw new DomainError(409, ErrorCode.CONFLICT, 'Only a verified connection can be approved.');
-    if (conn.exchange === 'LIGHTER') {
-      const refusal = await lighterLiveRefusalFor(tx, { ownerId: conn.ownerId }, 'ACCOUNT');
-      if (refusal) throw new DomainError(409, ErrorCode.CONFLICT, refusal);
-    }
+    // A connection of a removed exchange (Lighter) is never approved.
+    if (!isExchangeId(conn.exchange)) throw new DomainError(409, ErrorCode.CONFLICT, exchangeUnavailableReason(conn.exchange) ?? 'Exchange not supported.');
     const before = limitsOf(conn);
     const [u] = await tx
       .update(exchangeConnections)
@@ -849,20 +781,6 @@ export async function recordCapabilityEvidence(db: Db, adminId: string, capabili
   if (state === 'VERIFIED' && capability.startsWith('BITUNIX_') && !/bitunix-pilot:[0-9a-f]{64}/.test(evidence)) {
     throw new DomainError(400, ErrorCode.VALIDATION_FAILED, 'A Bitunix capability is VERIFIED only with real-exchange evidence: cite the pilot evidence reference (bitunix-pilot:<sha256>) printed by ops:bitunix-pilot --execute.');
   }
-  // A Lighter capability is VERIFIED only on real-exchange evidence: a Lighter MAINNET transaction
-  // TrendPilot sent and saw EXECUTED, of the kind the capability is about (lighter-tx:<hash>).
-  if (state === 'VERIFIED' && capability.startsWith('LIGHTER_')) {
-    const hash = lighterEvidenceHash(evidence);
-    const purposes = LIGHTER_EVIDENCE_PURPOSES[capability as keyof typeof LIGHTER_EVIDENCE_PURPOSES] ?? [];
-    const [tx] = hash
-      ? await db
-          .select({ id: lighterTxs.id })
-          .from(lighterTxs)
-          .where(and(eq(lighterTxs.txHash, hash), eq(lighterTxs.environment, 'MAINNET'), eq(lighterTxs.state, 'EXECUTED'), inArray(lighterTxs.purpose, [...purposes])))
-      : [];
-    if (!tx)
-      throw new DomainError(400, ErrorCode.VALIDATION_FAILED, `A Lighter capability is VERIFIED only with real-exchange evidence: cite lighter-tx:<hash> of a Lighter mainnet transaction TrendPilot recorded as EXECUTED (${purposes.join(' or ')}).`);
-  }
   return db.transaction(async (tx) => {
     const c = await getLiveControl(tx);
     const ev = { ...(c.capabilityEvidence as Record<string, CapabilityRecord>), [capability]: { state, evidence: evidence.trim().slice(0, 500), by: adminId, at: new Date().toISOString() } };
@@ -908,7 +826,7 @@ export async function setPlatformEntriesHalted(db: Db, adminId: string, halted: 
 export async function setInstrumentLiveAllowed(db: Db, adminId: string, instrumentId: string, allowed: boolean, correlationId = 'live'): Promise<void> {
   const [i] = await db.select().from(instruments).where(eq(instruments.id, instrumentId));
   if (!i) throw new DomainError(404, ErrorCode.NOT_FOUND, 'Instrument not found.');
-  const notTradable = i.exchange === 'LIGHTER' ? (allowed ? await lighterLiveRefusalFor(db, { instrumentId }, 'MARKET') : null) : exchangeUnavailableReason(i.exchange);
+  const notTradable = exchangeUnavailableReason(i.exchange);
   if (allowed && notTradable) throw new DomainError(409, ErrorCode.CONFLICT, notTradable);
   if (allowed && (i.status !== 'PUBLISHED' || !i.exchangeSymbol || i.isFixture)) throw new DomainError(409, ErrorCode.CONFLICT, 'Only a published contract validated against its exchange (not fixture metadata) can be allowed for Live.');
   await db.update(instruments).set({ liveAllowed: allowed, revision: sql`${instruments.revision} + 1`, updatedAt: sql`now()` }).where(eq(instruments.id, instrumentId));

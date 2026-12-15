@@ -204,7 +204,7 @@ restarts from 0 after a worker restart) and the 150 ms spacing between one proce
 
 `fetches` is durable (all processes); `waits` is per worker process. Configuration: `DMI_CANDLE_RECOVERY=on|off` on the
 worker (default on; Bitunix and MEXC public klines, `BITUNIX_PUBLIC_BASE_URL` / `MEXC_PUBLIC_BASE_URL`).
-Lighter is not registered, so its entries rely on the feed's candle sync during the wait. Exits,
+(Lighter support was removed on 15 Dec 2026.) Exits,
 stops, take profit, trailing and opposite-signal closes never wait.
 
 ## Calculation and verification
@@ -383,7 +383,6 @@ chart, same timeframe, DI Length / ADX Smoothing).
 - The 10 Dec 2026 XAG incident was reproduced from Bitunix's PUBLIC candles (fixture), not from
   production's stored rows. Run `scripts/ops/2026-12-10-xag-invalid-candle-trace.sql` and
   `npm run ops:adx-trace` on production before treating the cause as confirmed there.
-- Lighter has no recovery source. A Lighter entry relies on the feed's candle sync during the wait.
 - The reversal opening leg gets one recovery step and no wait.
 - The feed stores candles without OHLC validation. Validation happens when the filter reads them, so
   an invalid stored candle is reported, and refetched, at decision time.

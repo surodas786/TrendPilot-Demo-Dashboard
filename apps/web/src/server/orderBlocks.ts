@@ -1,4 +1,4 @@
-import { connectionFor, executionSaveIssue, listMakerEntries, makerSupportForInstrument, takeProfitLegsFor, effectiveExitPlan, fixtureQuote, resolveAdminExit, lighterLiveRefusalFor, getDb, getInstrument, latestQuote, getVersion, orderBlocksFor, partialCloseProtection, recordAudit, type BlockRemovalReason, type Executor, type InstrumentDto, type PartialCloseProtection, type PublicUser } from '@trendpilot/db';
+import { connectionFor, executionSaveIssue, listMakerEntries, makerSupportForInstrument, takeProfitLegsFor, effectiveExitPlan, fixtureQuote, resolveAdminExit, getDb, getInstrument, latestQuote, getVersion, orderBlocksFor, partialCloseProtection, recordAudit, type BlockRemovalReason, type Executor, type InstrumentDto, type PartialCloseProtection, type PublicUser } from '@trendpilot/db';
 import {
   assertModeAllowed,
   catalogIssues,
@@ -7,6 +7,7 @@ import {
   modeChangeBlocker,
   exchangeLabel,
   exchangeUnavailableReason,
+  isLegacyExchange,
   isTradableExchange,
   liftLegacyExitPlan,
   paperUnsupportedReason,
@@ -47,7 +48,9 @@ async function catalogCheck(db: Executor, instrumentId: string, s: { strategyVer
   if (!instrument) issues.push({ path: 'instrumentId', message: 'Select a trading pair.' });
   if (!version) issues.push({ path: 'strategyVersionId', message: 'Select a strategy.' });
   else if (version.packageArchived) issues.push({ path: 'strategyVersionId', message: `“${version.packageName}” has been archived by the administrator. Select another strategy.` });
-  if (instrument && mode === 'PAPER') {
+  // A removed exchange (Lighter) takes no new or changed configuration in either mode.
+  if (instrument && isLegacyExchange(instrument.exchange)) issues.push({ path: 'instrumentId', message: exchangeUnavailableReason(instrument.exchange) ?? 'Exchange not supported.' });
+  else if (instrument && mode === 'PAPER') {
     const reason = paperUnsupportedReason(instrument.exchange);
     if (reason) issues.push({ path: 'instrumentId', message: reason });
   }
@@ -157,22 +160,19 @@ async function modeChangeBlockerFor(db: Executor, owner: PublicUser, block: Orde
   const repo = orderBlocksFor(db, owner.id);
   const from = block.mode as BlockMode;
   const [conn, instrument, destinationBlockId, activity] = await Promise.all([
-    // Only an exchange TrendPilot can trade has a connection; Lighter (selection only) has none and
-    // modeChangeBlocker reports it as unavailable for Live.
-    isTradableExchange(block.exchange) || block.exchange === 'LIGHTER' ? connectionFor(db, owner.id, block.exchange as ExchangeId) : Promise.resolve(undefined),
+    // Only an exchange TrendPilot can trade has a connection; a removed one (Lighter) has none and
+    // modeChangeBlocker reports it as unavailable.
+    isTradableExchange(block.exchange) ? connectionFor(db, owner.id, block.exchange as ExchangeId) : Promise.resolve(undefined),
     getInstrument(db, block.instrumentId),
     repo.idFor(block.instrumentId, to),
     repo.activity(block.id, lock ? { lockMode: from } : {})
   ]);
-  // Lighter Live: only inside the Lighter Live scope (account + market; the route is checked per alert).
-  const lighterLive = block.exchange === 'LIGHTER' && to === 'LIVE' && !(await lighterLiveRefusalFor(db, { ownerId: owner.id, instrumentId: block.instrumentId }, 'SEND'));
   return modeChangeBlocker({
     from,
     to,
     pair: instrument ? `${instrument.base}/${instrument.quote}` : block.symbol,
     liveConnectionStatus: conn?.status ?? null,
     exchange: block.exchange,
-    lighterLive,
     destinationBlockId: destinationBlockId === block.id ? null : destinationBlockId,
     ...activity
   });
@@ -257,9 +257,11 @@ export async function setBlockStatus(owner: PublicUser, id: string, revision: nu
   if (status === 'ACTIVE') {
     // Live needs the connection of the exchange this block's contract trades on.
     const exchange = current.exchange;
-    // Lighter Live: only inside the Lighter Live scope (lighterLiveScope.ts), refused by default.
-    const notTradable = exchange === 'LIGHTER' && current.mode === 'LIVE' ? await lighterLiveRefusalFor(db, { ownerId: owner.id, instrumentId: current.instrumentId }, 'SEND') : exchangeUnavailableReason(exchange);
-    const [instrument, version, conn] = await Promise.all([getInstrument(db, current.instrumentId), getVersion(db, current.strategyVersionId), isTradableExchange(exchange) || exchange === 'LIGHTER' ? connectionFor(db, owner.id, exchange as ExchangeId) : Promise.resolve(undefined)]);
+    // A removed exchange (Lighter) cannot be resumed in either mode; others need Live support for Live.
+    const removed = isLegacyExchange(exchange) ? exchangeUnavailableReason(exchange) : null;
+    if (removed) throw new DomainError(409, ErrorCode.CONFLICT, removed);
+    const notTradable = exchangeUnavailableReason(exchange);
+    const [instrument, version, conn] = await Promise.all([getInstrument(db, current.instrumentId), getVersion(db, current.strategyVersionId), isTradableExchange(exchange) ? connectionFor(db, owner.id, exchange as ExchangeId) : Promise.resolve(undefined)]);
     const reason =
       owner.status !== 'ACTIVE'
         ? 'Your account is not active.'
@@ -312,7 +314,6 @@ async function previewQuote(instrument: InstrumentDto): Promise<Quote | undefine
   if (q && q.source === own && quoteAgeState(q.asOf, at) === 'FRESH') return { bid: q.bid, ask: q.ask, mark: q.mark, asOf: q.asOf.toISOString(), source: own as Quote['source'] };
   // The static fixture prices are MEXC-shaped demo data keyed by symbol. A real Bitunix contract never
   // previews on them: without a fresh Bitunix price the preview says so instead.
-  // Lighter has no price feed yet and never previews on another exchange's or fixture prices.
   if (instrument.exchange !== 'MEXC' && (instrument.exchange !== 'BITUNIX' || !instrument.isFixture)) return undefined;
   return fixtureQuote(instrument.symbol);
 }
@@ -323,45 +324,26 @@ async function previewWith(instrument: InstrumentDto, settings: OrderBlockSettin
     throw new DomainError(
       422,
       ErrorCode.VALIDATION_FAILED,
-      instrument.exchange === 'LIGHTER'
-        ? `No fresh Lighter price is available for ${instrument.exchangeSymbol} (market ${instrument.marketId}): the preview needs a fresh Lighter bid/ask. Nothing from another exchange is used in its place.`
+      isLegacyExchange(instrument.exchange)
+        ? (exchangeUnavailableReason(instrument.exchange) ?? 'Exchange not supported.')
         : !isTradableExchange(instrument.exchange)
         ? `No ${exchangeLabel(instrument.exchange)} price is available for ${instrument.exchangeSymbol}. Nothing from another exchange is used in its place.`
         : instrument.isFixture
         ? `No fixture quote is available for ${instrument.symbol}.`
         : `No fresh public ${exchangeLabel(instrument.exchange)} price for ${instrument.symbol} (${instrument.exchangeSymbol}) yet. The market feed picks up a newly published pair within seconds; if it stays unavailable, check Admin → Market Data Feed (the contract may not be trading).`
     );
-  const lighter = instrument.exchange === 'LIGHTER';
-  // Lighter: base step and minimum, USDC order-value limits; no base-unit maximum (see paper/spec.ts).
   const spec = {
     contractMultiplier: instrument.contract.multiplier,
     qtyStep: instrument.contract.qtyStep,
     minQty: instrument.contract.minQty,
-    maxQty: lighter ? null : instrument.contract.maxQty,
+    maxQty: instrument.contract.maxQty,
     priceTick: instrument.contract.priceTick,
-    takerFeeRate: instrument.contract.takerFeeRate,
-    ...(lighter ? { minNotional: instrument.contract.minNotional, maxNotional: instrument.contract.maxNotional, quoteCurrency: instrument.quote } : {})
+    takerFeeRate: instrument.contract.takerFeeRate
   };
   const inst = { symbol: instrument.symbol, exchangeSymbol: instrument.exchangeSymbol, fixtureLabel: instrument.fixtureLabel, exchange: instrument.exchange, quoteCurrency: instrument.quote };
   // An exchange without a Live order path: its own fresh public price only, no Live estimates.
-  if (mode === 'LIVE' && !isTradableExchange(instrument.exchange) && !lighter) {
+  if (mode === 'LIVE' && !isTradableExchange(instrument.exchange)) {
     return { quote, sides: [], notes: [`${exchangeLabel(instrument.exchange)} public price only: Live order estimates are not available until ${exchangeLabel(instrument.exchange)} Live trading is released. Paper is available.`], instrument: inst };
-  }
-  if (lighter) {
-    if (!instrument.contract.maxNotional) throw new DomainError(422, ErrorCode.VALIDATION_FAILED, `No verified maximum order value is stored for Lighter ${instrument.exchangeSymbol}. An administrator must refresh it from the Lighter catalog (Admin → Trading Pairs).`);
-    const p = previewOrder(settings, spec, quote);
-    return {
-      ...p,
-      notes: [
-        mode === 'LIVE'
-          ? `Live estimate on Lighter public prices (USDC): bid/ask ${quote.asOf ? `at ${quote.asOf}` : ''}. Live orders are sent only once the Lighter account, contract and route pass the Live checks.`
-          : `Paper simulation on Lighter public prices (USDC): bid/ask ${quote.asOf ? `at ${quote.asOf}` : ''}. Nothing is sent to Lighter.`,
-        `Lighter rules: size step ${instrument.contract.qtyStep} ${instrument.base}, minimum ${instrument.contract.minQty} ${instrument.base} and ${instrument.contract.minNotional ?? '?'} USDC, maximum ${instrument.contract.maxNotional} USDC per order (catalog market ${instrument.marketId}).`,
-        `Fee: ${instrument.contract.takerFeeRate} taker as published by Lighter for this market; your account's fills are what count.`,
-        'Market entry estimate before slippage. A preview is not a guarantee of fill price.'
-      ],
-      instrument: inst
-    };
   }
   return { ...previewOrder(settings, spec, quote), instrument: inst };
 }
@@ -404,7 +386,7 @@ export async function previewSaved(owner: PublicUser, id: string) {
 /** Per exchange and mode: whether a partial exit keeps the remainder under a verified, resized stop. */
 export function partialExitProtectionMatrix(): Record<string, { PAPER: PartialCloseProtection; LIVE: PartialCloseProtection }> {
   const out: Record<string, { PAPER: PartialCloseProtection; LIVE: PartialCloseProtection }> = {};
-  for (const x of ['MEXC', 'BITUNIX', 'LIGHTER']) out[x] = { PAPER: partialCloseProtection(x, 'PAPER'), LIVE: partialCloseProtection(x, 'LIVE') };
+  for (const x of ['MEXC', 'BITUNIX']) out[x] = { PAPER: partialCloseProtection(x, 'PAPER'), LIVE: partialCloseProtection(x, 'LIVE') };
   return out;
 }
 

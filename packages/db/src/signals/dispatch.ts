@@ -76,7 +76,7 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
         and(
           // The instruments this route delivers to now, OR a position this same TradingView stream
           // opened (same ingress, source chart and interval): removing or pausing a route target
-          // never strands the exits of positions it opened (Lighter plan Step 3).
+          // never strands the exits of positions it opened .
           or(
             inArray(positions.instrumentId, instrumentIds),
             sql`exists (select 1 from ${signalEvents} se where se.id = ${orderIntents.eventId} and se.ingress_namespace = ${event.ingressNamespace} and se.source_exchange = ${event.sourceExchange} and se.source_symbol = ${event.sourceSymbol} and se.interval = ${event.interval})`
