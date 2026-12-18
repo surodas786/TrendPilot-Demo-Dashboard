@@ -45,7 +45,7 @@ function toDto(r: Row, inst: { symbol: string; exchange: string }, admin: Resolv
     effectiveExit: effectiveExitPlan(r, admin),
     weekdays: r.weekdays as Weekday[],
     timezone: r.timezone,
-    tradingWindow: r.tradingWindowStart && r.tradingWindowEnd ? { start: r.tradingWindowStart, end: r.tradingWindowEnd } : null,
+    tradingSchedule: r.tradingSchedule as OrderBlockDto['tradingSchedule'],
     allowAdds: r.allowAdds,
     maxAdds: r.maxAdds,
     risk: r.risk as OrderBlockDto['risk'],
@@ -77,8 +77,9 @@ const settingsColumns = (s: OrderBlockSettings) => ({
   // Omitted (an older client) keeps the stored choice on update; create defaults to off.
   ...(s.syncAdminExit !== undefined ? { syncAdminExit: s.syncAdminExit } : {}),
   weekdays: s.weekdays,
-  // Omitted (an older client) keeps the stored window on update; create defaults to All day.
-  ...(s.tradingWindow !== undefined ? { tradingWindowStart: s.tradingWindow?.start ?? null, tradingWindowEnd: s.tradingWindow?.end ?? null } : {}),
+  // Omitted keeps the stored schedule / timezone on update; create defaults to All day and the owner's timezone.
+  ...(s.tradingSchedule !== undefined ? { tradingSchedule: s.tradingSchedule } : {}),
+  ...(s.timezone !== undefined ? { timezone: s.timezone } : {}),
   allowAdds: s.allowAdds,
   maxAdds: s.maxAdds,
   risk: s.risk,
@@ -155,11 +156,12 @@ export function orderBlocksFor(db: Executor, ownerId: string) {
       return rows.map((r) => toDto(r.b, r, r.b.syncAdminExit && admin ? admin.resolve({ exchange: r.exchange, symbol: r.symbol }) : null));
     },
 
+    /** `timezone`: the owner's, used when the request names none. */
     async create(input: OrderBlockCreate, timezone: string): Promise<OrderBlockDto> {
       try {
         const [row] = await db
           .insert(orderBlocks)
-          .values({ ...settingsColumns(input), ownerId, instrumentId: input.instrumentId, mode: input.mode, timezone, status: 'PAUSED' })
+          .values({ timezone, ...settingsColumns(input), ownerId, instrumentId: input.instrumentId, mode: input.mode, status: 'PAUSED' })
           .returning({ id: orderBlocks.id });
         const created = await get(row!.id);
         return created!;

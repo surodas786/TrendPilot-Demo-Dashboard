@@ -390,6 +390,31 @@ describe('maker-first entry', () => {
     expect(await openPos(idA)).toMatchObject({ contracts: '0.001500000000', protectionStatus: 'PROTECTED' });
   });
 
+  it('the trading window ends while the entry works: remainder cancelled, a fill racing the cancel is kept and protected and logged, no market fallback', async () => {
+    const x = exOf(idA);
+    const intent = await enter(idA);
+    const [limit] = await ordersOf(intent.id);
+    x.fillResting(limit!.clientOrderId, '0.001');
+    await step(2);
+    expect(await execOf(intent.id)).toMatchObject({ phase: 'LIMIT_WORKING' });
+    // The schedule saved with the entry: one window that has just ended (Dhaka 03:00–04:00 while it is afternoon there).
+    await direct.db.execute(sql`UPDATE order_intents SET settings_snapshot = jsonb_set(settings_snapshot, '{block,tradingSchedule}', '{"mode":"WINDOWS","windows":[{"id":"night","start":"03:00","end":"04:00","enabled":true}]}'::jsonb) WHERE id = ${intent.id}`);
+    x.fillDuringCancel = '0.0005';
+    await settle();
+    await step(50);
+    expect(market(x)).toHaveLength(0); // never a market fallback outside the schedule
+    expect(x.cancels.at(-1)).toEqual({ symbol: 'BTCUSDT', orderList: [{ clientId: limit!.clientOrderId }] });
+    const ex = await execOf(intent.id);
+    expect(ex).toMatchObject({ phase: 'COMPLETE', abandonReason: 'OUTSIDE_TRADING_WINDOW', skipReason: 'OUTSIDE_TRADING_WINDOW' });
+    expect(ex.note).toMatch(/^BOUNDARY_FILL_RACE: 0\.0005 contract\(s\) filled while the cancel at the trading-window boundary was pending/);
+    expect(ex.note).toMatch(/OUTSIDE_TRADING_WINDOW: OUTSIDE_TRADING_WINDOW \(.* Asia\/Dhaka; .*Z; rev \d+; next session starts .* 03:00\)/);
+    expect(await openPos(idA)).toMatchObject({ contracts: '0.001500000000', protectionStatus: 'PROTECTED' });
+    // Nothing resumes later from the expired order, even once the window reopens.
+    await step(3600 * 12);
+    expect(market(x)).toHaveLength(0);
+    expect(x.limitPosts).toHaveLength(1); // the original limit only: no reprice, no new entry order
+  });
+
   it('the filled part stopped out while the remainder was pending: the remainder is cancelled and can never reopen the position', async () => {
     const x = exOf(idA);
     const intent = await enter(idA);

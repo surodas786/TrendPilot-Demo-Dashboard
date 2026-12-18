@@ -183,15 +183,26 @@ describe('order block schema', () => {
     expect(paths(valid({ trailing: { enabled: false, activationPct: '0.3', distancePct: null, basis: 'MARK' } }))).toContain('trailingLong');
   });
 
-  it('trading window: optional HH:mm Start and End, never equal; omitted or null = All day', () => {
+  it('trading schedule: All day or validated windows; legacy tradingWindow is lifted; timezone is IANA', () => {
+    const W = (start: string, end: string, id = 'a', enabled = true) => ({ id, start, end, enabled });
     expect(parse(valid({})).ok).toBe(true);
+    expect(parse(valid({ tradingSchedule: { mode: 'ALL_DAY', windows: [] } })).ok).toBe(true);
+    expect(parse(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('09:00', '17:30'), W('19:30', '02:00', 'b')] } })).ok).toBe(true);
+    expect(parse(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('00:00', '23:59')] } })).ok).toBe(true);
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('24:00', '02:00')] } }))).toContain('tradingSchedule.windows.0.start');
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('9:00', '17:00')] } }))).toContain('tradingSchedule.windows.0.start');
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('09:00', '')] } }))).toContain('tradingSchedule.windows.0.end');
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('09:00', '09:00')] } }))).toContain('tradingSchedule.windows.0.end');
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [] } }))).toContain('tradingSchedule.windows');
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('09:00', '17:30'), W('12:00', '13:00', 'b')] } }))).toContain('tradingSchedule.windows.1.start');
+    expect(paths(valid({ tradingSchedule: { mode: 'WINDOWS', windows: [W('09:00', '10:00'), W('11:00', '12:00')] } }))).toContain('tradingSchedule.windows.1.id');
+    // Legacy single window from an older client.
     expect(parse(valid({ tradingWindow: null })).ok).toBe(true);
-    expect(parse(valid({ tradingWindow: { start: '22:00', end: '02:00' } })).ok).toBe(true);
-    expect(parse(valid({ tradingWindow: { start: '00:00', end: '23:59' } })).ok).toBe(true);
-    expect(paths(valid({ tradingWindow: { start: '24:00', end: '02:00' } }))).toContain('tradingWindow.start');
-    expect(paths(valid({ tradingWindow: { start: '9:00', end: '17:00' } }))).toContain('tradingWindow.start');
-    expect(paths(valid({ tradingWindow: { start: '09:00', end: '' } }))).toContain('tradingWindow.end');
-    expect(paths(valid({ tradingWindow: { start: '09:00', end: '09:00' } }))).toContain('tradingWindow.end');
+    expect(parse(valid({ tradingWindow: { start: '22:00', end: '02:00' } }))).toMatchObject({ ok: true, value: { tradingSchedule: { mode: 'WINDOWS', windows: [{ id: 'w1', start: '22:00', end: '02:00', enabled: true }] } } });
+    expect(paths(valid({ tradingWindow: { start: '09:00', end: '09:00' } }))).toContain('tradingSchedule.windows.0.end');
+    expect(parse(valid({ timezone: 'Asia/Dhaka' })).ok).toBe(true);
+    expect(paths(valid({ timezone: 'Not/AZone' }))).toContain('timezone');
+    expect(paths(valid({ timezone: '+06:00' }))).toContain('timezone');
   });
 
   it('adds are off by default; maxAdds is required only when enabled', () => {

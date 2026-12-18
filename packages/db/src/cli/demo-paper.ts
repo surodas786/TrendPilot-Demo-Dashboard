@@ -64,8 +64,8 @@ async function versionWith(db: Db, o: { emaFilter: 'OFF' | 'EMA200'; oppositePol
 }
 
 async function upsertBlock(db: Db, ownerId: string, settings: OrderBlockSettingsInput) {
-  const { tradingWindow, ...s } = orderBlockSettingsSchema.parse(settings);
-  const values = { ...s, tradingWindowStart: tradingWindow?.start ?? null, tradingWindowEnd: tradingWindow?.end ?? null, status: 'ACTIVE' as const, timezone: TZ };
+  const { tradingSchedule, timezone: _tz, ...s } = orderBlockSettingsSchema.parse(settings);
+  const values = { ...s, tradingSchedule: tradingSchedule ?? { mode: 'ALL_DAY' as const, windows: [] }, status: 'ACTIVE' as const, timezone: TZ };
   const [existing] = await db
     .select({ id: orderBlocks.id })
     .from(orderBlocks)

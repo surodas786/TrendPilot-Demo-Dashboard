@@ -5,10 +5,8 @@ import { ArrowLeftRightIcon, CalculatorIcon, CopyIcon, InfoIcon, LockIcon, Penci
 import { toast } from 'sonner';
 import {
   Decimal,
-  crossesMidnight,
   directionPermitted,
   isDecimalString,
-  isHhMm,
   isTradableExchange,
   adxSummary,
   SMT_MODE_EFFECT,
@@ -18,7 +16,6 @@ import {
   SIGNAL_GENERATOR_LABELS,
   NO_DAYS_WARNING,
   TRADING_DAYS_HELP,
-  TRADING_WINDOW_HELP,
   WEEKDAY_LABELS,
   WEEKDAYS,
   sidesOf,
@@ -40,12 +37,12 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { DecimalField } from '../ui/DecimalField';
 import { FilterSelect } from '../ui/FilterSelect';
 import { SegmentedControl } from '../ui/SegmentedControl';
-import { TextField } from '../ui/TextField';
 import { MultipleEntriesSection } from './MultipleEntriesSection';
 import { PreviewPanel, type PreviewResult } from './PreviewPanel';
 import { RiskSection } from './RiskSection';
 import { ExecutionSection } from './ExecutionSection';
 import { ExitPlanEditor } from './ExitPlanEditor';
+import { TradingScheduleEditor } from './TradingScheduleEditor';
 import {
   BASIS_LABELS,
   exitDraftFrom,
@@ -124,7 +121,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
   const liveOnlyPairs = instruments.filter((i) => i.status === 'PUBLISHED' && !supportsMode(i, 'PAPER') && !takenByMode.LIVE.includes(i.id));
   const available = availableFor(mode);
   const [draft, setDraft] = useState<Draft>(() =>
-    existing ? draftFromBlock(existing) : copyFrom ? draftFromBlock(copyFrom.block) : newDraft(available[0], available[0] ? versionChoices(versions, available[0].id)[0] : undefined)
+    existing ? draftFromBlock(existing) : copyFrom ? draftFromBlock(copyFrom.block) : newDraft(available[0], available[0] ? versionChoices(versions, available[0].id)[0] : undefined, timezone)
   );
   /** Editing: may this block switch to the other mode (server check, including open positions and orders)? */
   const otherMode: BlockMode | undefined = savedMode && (savedMode === 'PAPER' ? 'LIVE' : 'PAPER');
@@ -490,7 +487,7 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
           <ChipCheckboxGroup
             label={
               <span className="flex flex-wrap items-baseline gap-x-2">
-                New entries allowed on <span className="text-xs font-normal text-subtle">Timezone: {timezone}</span>
+                New entries allowed on (starting day of each session) <span className="text-xs font-normal text-subtle">Timezone: {draft.timezone}</span>
               </span>
             }
             description={TRADING_DAYS_HELP}
@@ -504,54 +501,16 @@ export function OrderBlockEditor({ existing, instruments, versions, takenByMode,
               {NO_DAYS_WARNING}
             </p>
           )}
-          <div className="space-y-3" data-testid="trading-window">
-            <SegmentedControl<'ALL_DAY' | 'HOURS'>
-              label={`Trading window · Timezone: ${timezone} · 24-hour HH:mm`}
-              value={draft.windowMode}
-              onChange={(v) => update({ windowMode: v })}
-              options={[
-                { value: 'ALL_DAY', label: 'All day' },
-                { value: 'HOURS', label: 'Set hours' }
-              ]}
-              hint={TRADING_WINDOW_HELP}
-            />
-            {draft.windowMode === 'HOURS' && (
-              <>
-                <div className="grid grid-cols-2 gap-3">
-                  <TextField
-                    label="Start (from)"
-                    inputMode="numeric"
-                    placeholder="HH:mm"
-                    maxLength={5}
-                    autoComplete="off"
-                    value={draft.windowStart}
-                    onChange={(v) => update({ windowStart: v })}
-                    onBlur={() => commit('tradingWindow.start')}
-                    error={err('tradingWindow.start')}
-                  />
-                  <TextField
-                    label="End (until, not included)"
-                    inputMode="numeric"
-                    placeholder="HH:mm"
-                    maxLength={5}
-                    autoComplete="off"
-                    value={draft.windowEnd}
-                    onChange={(v) => update({ windowEnd: v })}
-                    onBlur={() => commit('tradingWindow.end')}
-                    error={err('tradingWindow.end') ?? err('tradingWindow')}
-                  />
-                </div>
-                {isHhMm(draft.windowStart.trim()) && isHhMm(draft.windowEnd.trim()) && draft.windowStart.trim() !== draft.windowEnd.trim() && (
-                  <p className="text-xs text-muted" data-testid="trading-window-summary">
-                    {crossesMidnight({ start: draft.windowStart.trim(), end: draft.windowEnd.trim() })
-                      ? `Overnight: from ${draft.windowStart.trim()} on each selected day until ${draft.windowEnd.trim()} the next morning (${timezone}). The day the window starts decides.`
-                      : `From ${draft.windowStart.trim()} until ${draft.windowEnd.trim()} on each selected day (${timezone}).`}{' '}
-                    Stop loss, take profit, trailing take profit and close signals keep working outside the window.
-                  </p>
-                )}
-              </>
-            )}
-          </div>
+          <TradingScheduleEditor
+            mode={draft.scheduleMode}
+            windows={draft.windows}
+            timezone={draft.timezone}
+            weekdays={draft.weekdays}
+            paused={!existing || existing.status !== 'ACTIVE'}
+            onChange={(patch) => update(patch)}
+            err={err}
+            commit={commit}
+          />
         </Section>
 
         <Section title="Order size">

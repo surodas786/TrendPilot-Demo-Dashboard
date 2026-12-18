@@ -88,7 +88,7 @@ describe('eligible idle entries switch mode, keeping their settings (two contrac
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ id: paper.id, mode: 'LIVE', status: 'PAUSED', revision: active.revision + 1 });
     expect(settingsOf(r.body)).toEqual(settingsOf(active)); // strategy, window, days, sizing, exits, risk
-    expect(r.body.tradingWindow).toEqual({ start: '09:00', end: '17:30' });
+    expect(r.body.tradingSchedule).toEqual({ mode: 'WINDOWS', windows: [{ id: 'w1', start: '09:00', end: '17:30', enabled: true }] });
     const [audit] = await direct.db.select().from(schema.auditEvents).where(and(eq(schema.auditEvents.targetId, paper.id), eq(schema.auditEvents.action, 'ORDER_BLOCK_UPDATE'))).orderBy(desc(schema.auditEvents.createdAt)).limit(1);
     expect(audit!.metadata).toMatchObject({ modeChange: { from: 'PAPER', to: 'LIVE' } });
     expect(audit!.after).toMatchObject({ mode: 'LIVE', status: 'PAUSED' });

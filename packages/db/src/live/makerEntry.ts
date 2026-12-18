@@ -17,14 +17,14 @@ import {
   type EntryExecutionSettings,
   type EntryInterruption,
   type OrderBook,
-  type TradingWindow,
-  type Weekday
+  scheduleDecisionText,
+  scheduleOfSnapshot
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { completeJob, scheduleEntityJob, type JobRow } from '../jobs';
 import { entryExecutions, instruments, jobs, orderBlocks, orderIntents, positions, positionTargets, signalEvents, venueOrders } from '../schema';
 import { newClientOrderId } from '../paper/clientOrderId';
-import { recordOpeningOutcome, releaseIntent, type SubmitHooks } from '../paper/entry';
+import { recordOpeningOutcome, releaseIntent, type SnapshotSchedule, type SubmitHooks } from '../paper/entry';
 import { requestExit } from '../paper/exits';
 import type { SimResult } from '../paper/simulator';
 import type { ExecutionVenue, LimitPlacement, MakerVenueOps } from '../venue/types';
@@ -145,8 +145,15 @@ async function interruption(db: Executor, intent: IntentRow, ex: ExecRow, now: D
   if (ex.abandonReason) return ex.abandonReason as EntryInterruption;
   const [block] = await db.select({ status: orderBlocks.status, archivedAt: orderBlocks.archivedAt }).from(orderBlocks).where(eq(orderBlocks.id, intent.orderBlockId));
   if (!block || block.status !== 'ACTIVE' || block.archivedAt) return 'TRADING_DISABLED';
-  const snap = intent.settingsSnapshot as { block: { weekdays: Weekday[]; timezone: string; tradingWindow?: TradingWindow | null } };
-  if (!entryGate(snap.block.weekdays, snap.block.tradingWindow, now, snap.block.timezone).ok) return 'OUTSIDE_TRADING_WINDOW';
+  // CFG-04: the same evaluator as evaluation and submission. Once the schedule closes, no new
+  // exposure comes from this order: no reprice, no market fallback; the remainder is cancelled.
+  const snap = intent.settingsSnapshot as { block: SnapshotSchedule };
+  const gate = entryGate(snap.block.weekdays, scheduleOfSnapshot(snap.block), now, snap.block.timezone);
+  if (!gate.ok) {
+    const note = `OUTSIDE_TRADING_WINDOW: ${gate.reason} (${scheduleDecisionText(gate.decision, snap.block.revision)}); unfilled remainder cancelled, no market fallback`;
+    if (!ex.note?.startsWith('OUTSIDE_TRADING_WINDOW')) await db.update(entryExecutions).set({ note, updatedAt: sql`now()` }).where(eq(entryExecutions.intentId, ex.intentId));
+    return 'OUTSIDE_TRADING_WINDOW';
+  }
   const live = await liveEntryEligibility(db, { ownerId: intent.ownerId, instrumentId: intent.instrumentId, contracts: intent.contracts, price: ex.referencePrice ?? intent.expectedPrice, leverage: intent.leverage, openContracts: '0' });
   if (!live.verdict.ok) return 'LIVE_GATE_CLOSED';
   // ADX (pinned version only): a resting entry stops adding exposure once ADX blocks or its data is
@@ -473,7 +480,14 @@ async function cancelPending(c: Ctx): Promise<MakerEntryStep> {
   // Final: fills during the cancellation are included.
   const all = await ordersOf(c.db, c.intent.id);
   const filled = sumFilled(all, 'ENTRY_LIMIT');
-  const base = { limitFilledContracts: filled.toFixed(), cancelPurpose: null };
+  // A resting order can still fill between the schedule boundary and the exchange's cancel: those
+  // fills are real exposure, kept and protected like any other fill, and recorded here.
+  const raced = filled.minus(c.ex.limitFilledContracts ?? 0);
+  const boundaryRace =
+    c.ex.cancelPurpose === 'ABANDON' && c.ex.abandonReason === 'OUTSIDE_TRADING_WINDOW' && raced.gt(0)
+      ? { note: `BOUNDARY_FILL_RACE: ${raced.toFixed()} contract(s) filled while the cancel at the trading-window boundary was pending (${c.now.toISOString()}); kept and protected with the position. ${c.ex.note ?? ''}`.trim().slice(0, 1000) }
+      : {};
+  const base = { limitFilledContracts: filled.toFixed(), cancelPurpose: null, ...boundaryRace };
   if (filled.gte(c.ex.requestedContracts)) return advance(c, { ...base, phase: 'FINALIZING' }, 0, 'FILLED_DURING_CANCEL');
   if (c.ex.cancelPurpose === 'ABANDON') return advance(c, { ...base, phase: 'FINALIZING', skipReason: c.ex.abandonReason ?? 'ABANDONED' }, 0, 'ABANDONED', c.ex.abandonReason ?? undefined);
   if (c.ex.cancelPurpose === 'REPRICE') {

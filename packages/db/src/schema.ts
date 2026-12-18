@@ -350,11 +350,12 @@ export const orderBlocks = pgTable(
       .default(sql`ARRAY['SUN','MON','TUE','WED','THU','FRI','SAT']::text[]`),
     timezone: text('timezone').notNull().default('Asia/Dhaka'),
     /**
-     * CFG-04 optional daily window for new exposure, HH:mm in `timezone`. Both null = All day.
-     * End earlier than Start crosses midnight (the session belongs to the day it started).
+     * CFG-04 trading schedule for new exposure (migration 0051 replaced the single
+     * trading_window_start/end): {"mode":"ALL_DAY","windows":[]} or {"mode":"WINDOWS","windows":
+     * [{id,start,end,enabled}]}, HH:mm in `timezone`. End earlier than Start crosses midnight (the
+     * session belongs to the day it started). Validated by tradingScheduleSchema and scheduleIssues.
      */
-    tradingWindowStart: text('trading_window_start'),
-    tradingWindowEnd: text('trading_window_end'),
+    tradingSchedule: jsonb('trading_schedule').notNull().default({ mode: 'ALL_DAY', windows: [] }),
     allowAdds: boolean('allow_adds').notNull().default(false),
     maxAdds: integer('max_adds'),
     risk: jsonb('risk').notNull().default({}),
@@ -387,8 +388,8 @@ export const orderBlocks = pgTable(
     check('order_blocks_leverage_positive', sql`${t.leverage} > 0`),
     check('order_blocks_weekdays_valid', sql`${t.weekdays} <@ ARRAY['SUN','MON','TUE','WED','THU','FRI','SAT']::text[]`),
     check(
-      'order_blocks_trading_window_valid',
-      sql`(${t.tradingWindowStart} IS NULL AND ${t.tradingWindowEnd} IS NULL) OR (${t.tradingWindowStart} ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' AND ${t.tradingWindowEnd} ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' AND ${t.tradingWindowStart} <> ${t.tradingWindowEnd})`
+      'order_blocks_trading_schedule_shape',
+      sql`jsonb_typeof(${t.tradingSchedule}) = 'object' AND ${t.tradingSchedule}->>'mode' IN ('ALL_DAY', 'WINDOWS') AND jsonb_typeof(${t.tradingSchedule}->'windows') = 'array'`
     ),
     check('order_blocks_max_adds_range', sql`${t.maxAdds} IS NULL OR (${t.maxAdds} BETWEEN 1 AND 10)`),
     check('order_blocks_revision_positive', sql`${t.revision} > 0`)

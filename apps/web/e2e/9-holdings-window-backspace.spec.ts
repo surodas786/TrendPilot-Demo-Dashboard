@@ -116,18 +116,35 @@ test('Backspace clears percentage fields without breaking the editor; inline val
   expect(errors).toEqual([]);
 });
 
-test('B sets a 22:00–02:00 trading window; the shared alert at 15:30 skips B as "Outside trading window", A opens', async ({ browser, baseURL }) => {
+test('B sets 22:00–02:00 and 09:00–11:00 trading windows; the shared alert at 15:30 skips B as "Outside trading window", A opens', async ({ browser, baseURL }) => {
   const { page, errors } = await investorPage(browser, 'investor.b@trendpilot.local');
   await page.goto('/trade-settings');
   await page.getByRole('button', { name: 'Edit BTC/USDT Paper' }).click();
   const panel = page.getByRole('dialog');
-  await expect(panel.getByText(/Trading window · Timezone: Asia\/Dhaka · 24-hour HH:mm/)).toBeVisible();
-  await panel.getByRole('radio', { name: 'Set hours' }).click();
-  await panel.getByLabel('Start (from)').fill('22:00');
-  await panel.getByLabel('End (until, not included)').fill('02:00');
-  await expect(panel.getByTestId('trading-window-summary')).toContainText('Overnight: from 22:00 on each selected day until 02:00 the next morning (Asia/Dhaka)');
+  await expect(panel.getByText(/Trading hours · Asia\/Dhaka · 24-hour HH:mm/)).toBeVisible();
+  await panel.getByRole('radio', { name: 'Scheduled windows' }).click();
+  // One row by default; a second window is added; the schedule timezone is shown.
+  await expect(panel.getByTestId('trading-window-row-0')).toBeVisible();
+  await expect(panel.getByTestId('trading-window-row-1')).toHaveCount(0);
+  await panel.getByLabel('Window 1 start').fill('22:00');
+  await panel.getByLabel('Window 1 end').fill('02:00');
+  await expect(panel.getByTestId('trading-window-next-day-0')).toHaveText('Ends next day');
+  await panel.getByTestId('trading-window-add').click();
+  await panel.getByLabel('Window 2 start').fill('09:00');
+  await panel.getByLabel('Window 2 end').fill('11:00');
+  await expect(panel.getByTestId('trading-window-remove-1')).toBeVisible();
+  await expect(panel.getByTestId('trading-window-remove-0')).toBeVisible();
+  await expect(panel.getByTestId('trading-schedule-preview')).toContainText('22:00 on each selected day until 02:00 the next day');
+  await expect(panel.getByTestId('trading-schedule-preview')).toContainText('09:00 until 11:00 on each selected day');
+  // An overlapping third window is refused with a message naming both windows, then removed.
+  await panel.getByTestId('trading-window-add').click();
+  await panel.getByLabel('Window 3 start').fill('10:00');
+  await panel.getByLabel('Window 3 end').fill('12:00');
+  await panel.getByLabel('Window 3 end').blur();
+  await expect(panel.getByText('Window 3 (10:00–12:00) overlaps Window 2 (09:00–11:00).')).toBeVisible();
+  await panel.getByTestId('trading-window-remove-2').click();
   await panel.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(page.getByTestId('trading-window-label')).toHaveText('22:00–02:00 (next day)');
+  await expect(page.getByTestId('trading-window-label')).toHaveText('22:00–02:00 (next day), 09:00–11:00');
 
   expect(run(['run', 'replay', '--', '--url', baseURL!])).toMatch(/→ 202 \{"status":"accepted"/);
   expect(run(['run', 'worker:once'])).toMatch(/entriesApproved=1/);
@@ -138,7 +155,7 @@ test('B sets a 22:00–02:00 trading window; the shared alert at 15:30 skips B a
   const outcome = page.getByTestId('signal-outcome').first();
   await expect(outcome).toHaveAttribute('data-reason', 'OUTSIDE_TRADING_WINDOW');
   await expect(outcome.getByTestId('outcome-status')).toHaveText('Skipped · Outside trading window');
-  await expect(outcome).toContainText('Outside trading window.');
+  await expect(outcome).toContainText('Entry blocked: outside configured trading windows. Timezone: Asia/Dhaka. Next session starts at 22:00.');
   expect(errors).toEqual([]);
 });
 

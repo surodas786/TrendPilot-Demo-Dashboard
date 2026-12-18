@@ -43,9 +43,11 @@ describe('trading window: new entries only, evaluated and rechecked in the block
     expect(await openPositionOf(B)).toBeDefined();
     const screen = (await decisionsOf(A)).find((d) => d.step !== 'ENTRY_V1')!;
     expect(screen).toMatchObject({ status: 'SKIPPED', reason: 'OUTSIDE_TRADING_WINDOW' });
-    expect(screen.detail).toMatchObject({ reasonText: 'Outside trading window.' });
+    const msg = 'Entry blocked: outside configured trading windows. Timezone: Asia/Dhaka. Next session starts at 22:00.';
+    expect(screen.detail).toMatchObject({ reasonText: msg, schedule: { result: 'BLOCKED', reason: 'OUTSIDE_TRADING_WINDOW', timeZone: 'Asia/Dhaka', atUtc: '2026-11-08T09:30:03.000Z', atLocal: 'Sun 2026-11-08 15:30:03', windowId: null, nextStart: '2026-11-08T16:00:00.000Z' } });
+    expect((screen.detail as { schedule: { scheduleRevision: number } }).schedule.scheduleRevision).toBeGreaterThan(0);
     const log = (await call(signals.GET, { path: '/x', cookie: cookies.a })).body.items;
-    expect(log[0]).toMatchObject({ status: 'SKIPPED', reason: 'OUTSIDE_TRADING_WINDOW', reasonText: 'Outside trading window.' });
+    expect(log[0]).toMatchObject({ status: 'SKIPPED', reason: 'OUTSIDE_TRADING_WINDOW', reasonText: msg });
   });
 
   it('Start is inclusive: Sunday 22:00:00 opens', async () => {
@@ -71,7 +73,7 @@ describe('trading window: new entries only, evaluated and rechecked in the block
     const w = { start: '22:00', end: '01:50' };
     const created = await call(blocks.POST, { method: 'POST', path: '/x', cookie: cookies.a, body: blockBody({ weekdays: ['SUN'], tradingWindow: w }) });
     expect(created.status).toBe(201);
-    expect(created.body.tradingWindow).toEqual(w);
+    expect(created.body.tradingSchedule).toEqual({ mode: 'WINDOWS', windows: [{ id: 'w1', ...w, enabled: true }] }); // legacy input lifted
     await call(resume.POST, { method: 'POST', path: '/x', cookie: cookies.a, params: { id: created.body.id }, ifMatch: created.body.revision });
     const bar = new Date('2026-11-08T19:30:00Z'); // closes 19:45Z = Monday 01:45 Dhaka
     clock.now = new Date('2026-11-08T19:45:03Z');
@@ -84,7 +86,7 @@ describe('trading window: new entries only, evaluated and rechecked in the block
     expect(await positionsOf(A)).toHaveLength(0);
     const [intent] = await direct.db.select().from(schema.orderIntents).where(eq(schema.orderIntents.kind, 'OPEN'));
     expect(intent).toMatchObject({ state: 'CANCELLED' });
-    expect(intent!.stateReason).toMatch(/^OUTSIDE_TRADING_WINDOW at submission \(Mon 01:50 Asia\/Dhaka\)$/);
+    expect(intent!.stateReason).toMatch(/^OUTSIDE_TRADING_WINDOW at submission \(Mon 2026-11-09 01:50:00 Asia\/Dhaka; 2026-11-08T19:50:00\.000Z; rev \d+; next session starts Sun 2026-11-15 22:00\)$/);
     const log = (await call(signals.GET, { path: '/x', cookie: cookies.a })).body.items;
     expect(log[0].entry).toMatchObject({ status: 'ENTRY_APPROVED', orderState: 'CANCELLED' });
     expect(log[0].entry.orderStateReason).toMatch(/^OUTSIDE_TRADING_WINDOW/);
@@ -259,7 +261,7 @@ describe('migration 0019 converts saved blocks without changing their effective 
     await direct.pool.query(`UPDATE order_blocks SET take_profit = take_profit - 'allocationPct', take_profit_short = take_profit_short - 'allocationPct'`);
     await reapplyExitConversion();
     const get = async (cookie: string, id: string) => (await call(block.GET, { path: '/x', cookie, params: { id } })).body;
-    expect(await get(cookies.a, fixed)).toMatchObject({ takeProfitLong: { levels: [{ closePct: '100' }] }, takeProfitShort: { levels: [{ closePct: '100' }] }, trailingLong: { closePct: '100' }, trailingShort: { closePct: '100' }, tradingWindow: null });
+    expect(await get(cookies.a, fixed)).toMatchObject({ takeProfitLong: { levels: [{ closePct: '100' }] }, takeProfitShort: { levels: [{ closePct: '100' }] }, trailingLong: { closePct: '100' }, trailingShort: { closePct: '100' }, tradingSchedule: { mode: 'ALL_DAY', windows: [] } });
     expect((await get(cookies.a, fixed)).takeProfitLong.allocationPct).toBe('60');
     expect(await get(cookies.b, split)).toMatchObject({ takeProfitLong: { levels: [{ closePct: '62.5' }, { closePct: '37.5' }] }, takeProfitShort: { levels: [{ closePct: '62.5' }, { closePct: '37.5' }] }, trailingLong: { closePct: '100' } });
     expect((await get(cookies.b, split)).takeProfitLong.allocationPct).toBe('80');
@@ -270,6 +272,6 @@ describe('migration 0019 converts saved blocks without changing their effective 
       expect(r.status).toBe(200);
     }
     const rows = await direct.db.select().from(schema.orderBlocks).where(and(eq(schema.orderBlocks.id, fixed)));
-    expect(rows[0]!.tradingWindowStart).toBeNull();
+    expect(rows[0]!.tradingSchedule).toEqual({ mode: 'ALL_DAY', windows: [] });
   });
 });
