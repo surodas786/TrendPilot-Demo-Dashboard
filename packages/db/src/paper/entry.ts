@@ -15,10 +15,12 @@ import {
   trailingActivationPrice,
   ENTRY_REASON_TEXT,
   entryGate,
+  scheduleDecisionText,
+  scheduleOfSnapshot,
+  type TradingSchedule,
   executionOf,
   evaluatePaperEntry,
   type EntryEvaluation,
-  localTime,
   type TradingWindow,
   exchangeLabel,
   isForeignPublicSource,
@@ -104,8 +106,15 @@ export async function effectiveExitFor(tx: Executor, block: BlockRow): Promise<E
   return effectiveExitPlan(block, inst ? await resolveAdminExit(tx, inst) : null);
 }
 
-export const windowOf = (b: Pick<BlockRow, 'tradingWindowStart' | 'tradingWindowEnd'>): TradingWindow | null =>
-  b.tradingWindowStart && b.tradingWindowEnd ? { start: b.tradingWindowStart, end: b.tradingWindowEnd } : null;
+/** Schedule fields of an intent's settings snapshot (`tradingWindow` in snapshots before migration 0051). */
+export type SnapshotSchedule = { weekdays: Weekday[]; timezone: string; revision?: number; tradingSchedule?: TradingSchedule | null; tradingWindow?: TradingWindow | null };
+
+/** CFG-04 schedule of a block row (the column is validated on write; anything malformed counts as no window). */
+export const scheduleOf = (b: Pick<BlockRow, 'tradingSchedule'>): TradingSchedule => {
+  const s = b.tradingSchedule as TradingSchedule | null;
+  if (s && (s.mode === 'ALL_DAY' || s.mode === 'WINDOWS') && Array.isArray(s.windows)) return s;
+  return { mode: 'WINDOWS', windows: [] };
+};
 
 /**
  * Immutable copy saved with the intent and the position. `block.takeProfit` is the Take Profit
@@ -133,7 +142,7 @@ function snapshotOf(block: BlockRow, version: VersionRow, side: 'LONG' | 'SHORT'
       trailingLong: exit.trailingLong,
       trailingShort: exit.trailingShort,
       weekdays: block.weekdays,
-      tradingWindow: windowOf(block),
+      tradingSchedule: scheduleOf(block),
       timezone: block.timezone,
       risk: block.risk,
       /** Order execution in force for this entry (null = market, the behaviour before maker execution). */
@@ -835,11 +844,13 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
       return { kind: 'stopped' as const, intent, reason: 'VENUE_UNAVAILABLE' };
     }
 
-    // CFG-04: the trading window and the local weekday are checked again at submission.
-    const snap = intent.settingsSnapshot as { block: { weekdays: Weekday[]; timezone: string; tradingWindow?: TradingWindow | null } };
-    const gate = entryGate(snap.block.weekdays, snap.block.tradingWindow, now, snap.block.timezone);
+    // CFG-04: the trading windows and the session's starting weekday are checked again at
+    // submission (execution time, not the signal time). A blocked entry is cancelled, never held
+    // for the next window.
+    const snap = intent.settingsSnapshot as { block: SnapshotSchedule };
+    const gate = entryGate(snap.block.weekdays, scheduleOfSnapshot(snap.block), now, snap.block.timezone);
     if (!gate.ok) {
-      await release(tx, intent, 'CANCELLED', `${gate.reason} at submission (${localTime(now, snap.block.timezone)} ${snap.block.timezone})`, now);
+      await release(tx, intent, 'CANCELLED', `${gate.reason} at submission (${scheduleDecisionText(gate.decision, snap.block.revision)})`, now);
       await completeJob(tx, job);
       return { kind: 'stopped' as const, intent, reason: gate.reason };
     }

@@ -1,6 +1,7 @@
 import {
   ALL_WEEKDAYS,
   catalogIssues,
+  DEFAULT_TIMEZONE,
   exchangeLabel,
   MAX_TP_LEVELS,
   orderBlockSettingsSchema,
@@ -16,6 +17,8 @@ import {
   type RiskSettings,
   type StopType,
   type TakeProfitMode,
+  type TradingScheduleMode,
+  type TradingWindowEntry,
   type Weekday
 } from '@trendpilot/domain';
 import type { InstrumentDto, StrategyVersionDto } from '@trendpilot/db';
@@ -67,10 +70,12 @@ export interface Draft extends ExitDraft {
   /** "Sync Admin Setting": entries use the admin Common Exit Definition; `tp` / `trailing` stay the custom plan. */
   syncAdminExit: boolean;
   weekdays: Weekday[];
-  /** CFG-04 trading window: All day, or Start–End (HH:mm) in the block timezone. */
-  windowMode: 'ALL_DAY' | 'HOURS';
-  windowStart: string;
-  windowEnd: string;
+  /** CFG-04 trading schedule: All day, or one or more Start–End windows (HH:mm) in `timezone`. */
+  scheduleMode: TradingScheduleMode;
+  /** Window rows (always at least one; ignored while All day). */
+  windows: TradingWindowEntry[];
+  /** IANA timezone of the schedule and trading days. */
+  timezone: string;
   allowAdds: boolean;
   maxAdds: string;
   risk: Record<keyof RiskSettings, string>;
@@ -126,6 +131,10 @@ export const DIRECTION_LABELS: Record<Direction, string> = { LONG_ONLY: 'Long on
 export const OPPOSITE_LABELS = { KEEP_OPEN: 'Keep position open', CLOSE_ONLY: 'Close position only', CLOSE_AND_REVERSE: 'Close and reverse' } as const;
 
 let seq = 0;
+/** Stable ID for a new window row (kept through saves and logged with schedule decisions). */
+export const newWindowId = () => `w${Date.now().toString(36)}${(seq++).toString(36)}`;
+export const blankWindow = (): TradingWindowEntry => ({ id: newWindowId(), start: '', end: '', enabled: true });
+
 export const newTargetId = () => `tp${Date.now().toString(36)}${(seq++).toString(36)}`;
 
 export const pairLabel = (i: Pick<InstrumentDto, 'base' | 'quote'>) => `${i.base}/${i.quote}`;
@@ -171,7 +180,7 @@ export function defaultLeverage(i: InstrumentDto | undefined): number | null {
   return i.leverageChoices.includes(5) ? 5 : (i.leverageChoices[0] ?? null);
 }
 
-export function newDraft(i: InstrumentDto | undefined, v: StrategyVersionDto | undefined): Draft {
+export function newDraft(i: InstrumentDto | undefined, v: StrategyVersionDto | undefined, timezone: string = DEFAULT_TIMEZONE): Draft {
   return {
     instrumentId: i?.id ?? '',
     strategyVersionId: v?.id ?? '',
@@ -183,9 +192,9 @@ export function newDraft(i: InstrumentDto | undefined, v: StrategyVersionDto | u
     stopBasis: 'MARK',
     syncAdminExit: false,
     weekdays: [...ALL_WEEKDAYS],
-    windowMode: 'ALL_DAY',
-    windowStart: '',
-    windowEnd: '',
+    scheduleMode: 'ALL_DAY',
+    windows: [blankWindow()],
+    timezone,
     allowAdds: false,
     maxAdds: '1',
     risk: emptyRisk(),
@@ -262,9 +271,9 @@ export function draftFromBlock(b: OrderBlockDto): Draft {
     ...exitDraftFrom(b),
     syncAdminExit: b.syncAdminExit,
     weekdays: [...b.weekdays],
-    windowMode: b.tradingWindow ? 'HOURS' : 'ALL_DAY',
-    windowStart: b.tradingWindow?.start ?? '',
-    windowEnd: b.tradingWindow?.end ?? '',
+    scheduleMode: b.tradingSchedule.mode,
+    windows: b.tradingSchedule.mode === 'WINDOWS' && b.tradingSchedule.windows.length ? b.tradingSchedule.windows.map((w) => ({ ...w })) : [blankWindow()],
+    timezone: b.timezone,
     allowAdds: b.allowAdds,
     maxAdds: b.maxAdds === null ? '1' : String(b.maxAdds),
     risk: Object.fromEntries(RISK_FIELDS.map((f) => [f.key, b.risk[f.key] === null ? '' : String(b.risk[f.key])])) as Draft['risk'],
@@ -296,7 +305,9 @@ export function settingsPayload(d: Draft) {
     ...exitPlanPayload(d),
     syncAdminExit: d.syncAdminExit,
     weekdays: d.weekdays,
-    tradingWindow: d.windowMode === 'HOURS' ? { start: d.windowStart.trim(), end: d.windowEnd.trim() } : null,
+    // All day sends no windows (the rows stay in the form if the investor switches back).
+    tradingSchedule: d.scheduleMode === 'WINDOWS' ? { mode: 'WINDOWS' as const, windows: d.windows.map((w) => ({ id: w.id, start: w.start.trim(), end: w.end.trim(), enabled: w.enabled })) } : { mode: 'ALL_DAY' as const, windows: [] },
+    timezone: d.timezone,
     allowAdds: d.allowAdds,
     maxAdds: d.allowAdds ? Number(d.maxAdds) : null,
     risk: Object.fromEntries(

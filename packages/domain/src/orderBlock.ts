@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { Decimal, isDecimalString, normDecimal, percentDistance, positiveDecimal } from './decimal';
 import { DomainError, ErrorCode, type Issue } from './errors';
 import { ALLOWED_MODES } from './liveTransport';
-import { tradingWindowSchema, type TradingWindow } from './tradingWindow';
+import { liftLegacyTradingWindow, scheduleIssues, timeZoneSchema, tradingScheduleSchema, type TradingSchedule } from './tradingWindow';
 import { canonicalWeekdays, WEEKDAYS, type Weekday } from './weekdays';
 import { EXECUTION_MARKET, executionSettingsSchema, type ExecutionSettings } from './makerExecution';
 
@@ -189,7 +189,7 @@ export const weekdaysSchema = z
   .max(7)
   .transform((d) => canonicalWeekdays(d));
 
-/** Fields an investor edits. Owner, timezone, status and revision are never client input. */
+/** Fields an investor edits. Owner, status and revision are never client input. */
 const settingsBase = z.object({
   strategyVersionId: z.uuid({ error: 'Select a strategy.' }),
   direction: z.enum(DIRECTIONS),
@@ -214,8 +214,13 @@ const settingsBase = z.object({
    */
   syncAdminExit: z.boolean().optional(),
   weekdays: weekdaysSchema,
-  /** Optional daily window for new exposure (null or omitted = All day). */
-  tradingWindow: tradingWindowSchema.nullable().optional(),
+  /**
+   * CFG-04 trading schedule for new exposure: All day, or one or more daily windows (migration
+   * 0051). Omitted = unchanged on update, All day on create. A legacy `tradingWindow` is lifted.
+   */
+  tradingSchedule: tradingScheduleSchema.optional(),
+  /** IANA timezone of the schedule and the trading days. Omitted = unchanged (create: the owner's). */
+  timezone: timeZoneSchema.optional(),
   allowAdds: z.boolean(),
   maxAdds: z.number().int().nullable(),
   risk: riskSchema,
@@ -322,6 +327,7 @@ function refineSettings(s: SettingsBase, ctx: IssueSink): void {
   } else if (s.maxAdds !== null) {
     add(['maxAdds'], 'Leave additional entries empty while they are off.');
   }
+  if (s.tradingSchedule) for (const i of scheduleIssues(s.tradingSchedule, s.weekdays)) add(i.path, i.message);
 }
 
 /**
@@ -395,10 +401,11 @@ const createStrict = settingsBase
 /** PATCH: any subset of settings, plus an optional change of trading mode (checked by the server). */
 const patchStrict = settingsBase.partial().extend({ mode: z.enum(MODES).optional() }).strict();
 
-export const orderBlockSettingsSchema = z.preprocess(liftLegacyExitPlan, settingsStrict);
-export const orderBlockCreateSchema = z.preprocess(liftLegacyExitPlan, createStrict);
+const liftLegacy = (raw: unknown) => liftLegacyTradingWindow(liftLegacyExitPlan(raw));
+export const orderBlockSettingsSchema = z.preprocess(liftLegacy, settingsStrict);
+export const orderBlockCreateSchema = z.preprocess(liftLegacy, createStrict);
 /** PATCH body: any subset of settings and optionally `mode`. The instrument cannot change. The server lifts a legacy `trailing` against the merged Take Profit before parsing. */
-export const orderBlockPatchSchema = z.preprocess(liftSharedTakeProfit, patchStrict);
+export const orderBlockPatchSchema = z.preprocess((raw) => liftLegacyTradingWindow(liftSharedTakeProfit(raw)), patchStrict);
 
 export type OrderBlockSettings = z.output<typeof settingsStrict>;
 export type OrderBlockCreate = z.output<typeof createStrict>;
@@ -480,9 +487,9 @@ export interface EffectiveExitPlanDto extends ExitPlanSettings {
 }
 
 /** API representation of an order block (§10: decimals as strings, opaque IDs). */
-export interface OrderBlockDto extends Omit<OrderBlockSettings, 'tradingWindow' | 'syncAdminExit' | 'execution'> {
-  /** null = All day. */
-  tradingWindow: TradingWindow | null;
+export interface OrderBlockDto extends Omit<OrderBlockSettings, 'tradingSchedule' | 'timezone' | 'syncAdminExit' | 'execution'> {
+  /** CFG-04 schedule for new entries (ALL_DAY or WINDOWS). */
+  tradingSchedule: TradingSchedule;
   /** Order execution (market for blocks saved before the setting existed). */
   execution: ExecutionSettings;
   syncAdminExit: boolean;
@@ -561,7 +568,8 @@ export function settingsOf(dto: OrderBlockDto): OrderBlockSettingsInput {
     trailingShort: dto.trailingShort,
     syncAdminExit: dto.syncAdminExit,
     weekdays: dto.weekdays as Weekday[],
-    tradingWindow: dto.tradingWindow,
+    tradingSchedule: dto.tradingSchedule,
+    timezone: dto.timezone,
     allowAdds: dto.allowAdds,
     maxAdds: dto.maxAdds,
     risk: dto.risk,
@@ -583,7 +591,8 @@ export const AUDITED_FIELDS = [
   'trailingShort',
   'syncAdminExit',
   'weekdays',
-  'tradingWindow',
+  'tradingSchedule',
+  'timezone',
   'allowAdds',
   'maxAdds',
   'risk',

@@ -1,10 +1,10 @@
 import { and, eq, inArray, lte, ne, or, isNull, sql } from 'drizzle-orm';
-import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, ENTRY_REASON_TEXT, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, isSmtEnforcing, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type SmtGateDetail, type Weekday } from '@trendpilot/domain';
+import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, ENTRY_REASON_TEXT, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, isSmtEnforcing, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type SmtGateDetail, type Weekday, scheduleBlockedMessage, scheduleDecisionLog } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { claimNextJob, completeJob, enqueueJob, failJob, FenceLostError, type JobRow } from '../jobs';
 import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, smtObservations, strategyPackages, strategyVersions, users } from '../schema';
 import { SIGNAL_DISPATCH_JOB } from './intake';
-import { ENTRY_STEP, evaluateAndReserveEntry, PAPER_SUBMIT_JOB, processPaperSubmit, windowOf, type SubmitHooks, type SubmitSummary } from '../paper/entry';
+import { ENTRY_STEP, evaluateAndReserveEntry, PAPER_SUBMIT_JOB, processPaperSubmit, scheduleOf, type SubmitHooks, type SubmitSummary } from '../paper/entry';
 import { MARKET_TICK_JOB, PAPER_CLOSE_JOB, PAPER_REVERSE_JOB, processMarketTick, processPaperClose, requestExit, type CloseSummary, type TickSummary } from '../paper/exits';
 import { processPaperReverse, type ReverseSummary } from '../paper/reversal';
 import { PAPER_FUNDING_JOB, processPaperFunding, type FundingSummary } from '../paper/funding';
@@ -158,7 +158,7 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
         barCloseAt: event.barCloseAt,
         evaluatedAt: now,
         user: { status: c.user.status },
-        block: { status: c.block.status, mode: c.block.mode, direction: c.block.direction, weekdays: c.block.weekdays as Weekday[], timezone: c.block.timezone, tradingWindow: windowOf(c.block) },
+        block: { status: c.block.status, mode: c.block.mode, direction: c.block.direction, weekdays: c.block.weekdays as Weekday[], timezone: c.block.timezone, tradingSchedule: scheduleOf(c.block) },
         version: { timeframe: c.version.timeframe, permittedDirections: c.version.permittedDirections, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds }
       });
       summary.evaluated += 1;
@@ -175,9 +175,11 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
           detail: {
             side: result.side,
             failedChecks: result.failed,
-            reasonText: result.reason ? DECISION_REASON_TEXT[result.reason] : null,
+            reasonText: result.reason ? ((result.reason === 'OUTSIDE_TRADING_WINDOW' || result.reason === 'DAY_DISABLED') && result.schedule ? scheduleBlockedMessage(result.schedule) : DECISION_REASON_TEXT[result.reason]) : null,
             signalAgeSeconds: result.signalAgeSeconds,
             blockRevision: c.block.revision,
+            // CFG-04: decision time (UTC and schedule timezone), matched window, session date, next start.
+            ...(result.schedule ? { schedule: scheduleDecisionLog(result.schedule, c.block.revision) } : {}),
             strategyVersion: c.version.version,
             mode: c.block.mode,
             note:

@@ -13,14 +13,14 @@
  *   npm run ops:live-preflight -- --email investor@… --symbol XAU_USDT --side SHORT [--mexc] [--at 2026-11-13T16:50:00+06:00] [--ref 4100.5]
  */
 import { and, eq, or } from 'drizzle-orm';
-import { Decimal, ENTRY_REASON_TEXT, evaluateBlockForSignal, INTERVAL_TIMEFRAME, lastClosedBarOpen, LIVE_REFUSAL_TEXT, liveAccountBlockers, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { Decimal, ENTRY_REASON_TEXT, evaluateBlockForSignal, INTERVAL_TIMEFRAME, lastClosedBarOpen, LIVE_REFUSAL_TEXT, liveAccountBlockers, type SignalInterval, type Weekday, tradingScheduleSummary } from '@trendpilot/domain';
 import { createDb } from '../client';
 import { loadRootEnv, requireEnv } from '../env';
 import { connectionFor, connectionState, controlState, getLiveControl, limitsOf, type ConnectionRow } from '../live/liveMode';
 import { mexcReadOnly } from '../live/liveSync';
 import { positionModeOf } from '../live/mexcVenue';
 import { latestQuote } from '../paper/market';
-import { assessEntry, windowOf } from '../paper/entry';
+import { assessEntry, scheduleOf } from '../paper/entry';
 import { instruments, orderBlocks, paperAccounts, strategyVersions, users } from '../schema';
 
 loadRootEnv();
@@ -66,7 +66,7 @@ try {
         status: block.status,
         direction: block.direction,
         weekdays: block.weekdays,
-        tradingWindow: windowOf(block) ?? 'all day',
+        tradingSchedule: tradingScheduleSummary(scheduleOf(block)),
         timezone: block.timezone,
         orderCostUsdt: block.orderCostUsdt,
         leverage: block.leverage,
@@ -87,7 +87,7 @@ try {
         barCloseAt: now,
         evaluatedAt: now,
         user: { status: u.status },
-        block: { status: block.status, mode: block.mode, direction: block.direction, weekdays: block.weekdays as Weekday[], timezone: block.timezone, tradingWindow: windowOf(block) },
+        block: { status: block.status, mode: block.mode, direction: block.direction, weekdays: block.weekdays as Weekday[], timezone: block.timezone, tradingSchedule: scheduleOf(block) },
         version: { timeframe: version.timeframe, permittedDirections: version.permittedDirections, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
       });
       out.routingScreen = { status: screen.status, failedChecks: screen.failed };

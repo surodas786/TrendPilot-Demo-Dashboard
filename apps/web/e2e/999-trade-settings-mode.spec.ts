@@ -180,12 +180,12 @@ test('ETH: an eligible Paper entry switches to Live after confirmation; settings
   await expect(again.getByTestId('tp-LONG').getByLabel('Long target — price move')).toHaveValue('0.6');
   await expect(again.getByTestId('tp-SHORT').getByLabel('Short target — price move')).toHaveValue('0.4');
   await again.getByRole('button', { name: 'Cancel' }).click();
-  const [row] = await sql<{ mode: string; status: string; start: string; end: string; cost: string }>(
-    `SELECT b.mode, b.status, b.trading_window_start AS start, b.trading_window_end AS end, b.order_cost_usdt::text AS cost
+  const [row] = await sql<{ mode: string; status: string; schedule: unknown; cost: string }>(
+    `SELECT b.mode, b.status, b.trading_schedule AS schedule, b.order_cost_usdt::text AS cost
        FROM order_blocks b JOIN users u ON u.id = b.owner_id JOIN instruments i ON i.id = b.instrument_id WHERE u.email = $1 AND i.symbol = 'ETHUSDT'`,
     [EMAIL]
   );
-  expect(row).toMatchObject({ mode: 'LIVE', status: 'PAUSED', start: '09:00', end: '17:30' });
+  expect(row).toMatchObject({ mode: 'LIVE', status: 'PAUSED', schedule: { mode: 'WINDOWS', windows: [{ id: 'w1', start: '09:00', end: '17:30', enabled: true }] } });
   expect(Number(row!.cost)).toBe(33);
 });
 

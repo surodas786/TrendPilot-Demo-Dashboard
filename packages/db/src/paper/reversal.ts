@@ -1,9 +1,9 @@
 import { and, eq, inArray } from 'drizzle-orm';
-import { Decimal, DECISION_REASON_TEXT, evaluateBlockForSignal, REVERSAL_REASON_TEXT, type ReversalWithheldReason, type SignalAction, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { Decimal, DECISION_REASON_TEXT, evaluateBlockForSignal, REVERSAL_REASON_TEXT, type ReversalWithheldReason, type SignalAction, type SignalInterval, type Weekday, scheduleBlockedMessage, scheduleDecisionLog } from '@trendpilot/domain';
 import type { Db } from '../client';
 import { completeJob, type JobRow } from '../jobs';
 import { orderBlocks, orderIntents, paperAccounts, positionExits, positions, signalDecisions, signalEvents, simOrders, strategyVersions, users } from '../schema';
-import { ENTRY_STEP, evaluateAndReserveEntry, windowOf } from './entry';
+import { ENTRY_STEP, evaluateAndReserveEntry, scheduleOf } from './entry';
 import { resolveAccountVenue } from '../live/liveMode';
 import { refreshLiveBalance } from '../live/liveSync';
 import type { ExecutionVenue } from '../venue/types';
@@ -171,11 +171,11 @@ export async function processPaperReverse(db: Db, job: JobRow, now: Date, hooks:
       barCloseAt: event!.barCloseAt,
       evaluatedAt: now,
       user: { status: c!.user.status },
-      block: { status: c!.block.status, mode: c!.block.mode, direction: c!.block.direction, weekdays: c!.block.weekdays as Weekday[], timezone: c!.block.timezone, tradingWindow: windowOf(c!.block) },
+      block: { status: c!.block.status, mode: c!.block.mode, direction: c!.block.direction, weekdays: c!.block.weekdays as Weekday[], timezone: c!.block.timezone, tradingSchedule: scheduleOf(c!.block) },
       version: { timeframe: c!.version.timeframe, permittedDirections: c!.version.permittedDirections, signalMaxAgeSeconds: c!.version.signalMaxAgeSeconds }
     });
     if (screen.status !== 'READY_FOR_EVALUATION' || !screen.side) {
-      return record('SKIPPED', screen.reason ?? 'NOT_ELIGIBLE', screen.reason ? DECISION_REASON_TEXT[screen.reason] : 'Not eligible.', { failedChecks: screen.failed, signalAgeSeconds: screen.signalAgeSeconds });
+      return record('SKIPPED', screen.reason ?? 'NOT_ELIGIBLE', screen.reason ? ((screen.reason === 'OUTSIDE_TRADING_WINDOW' || screen.reason === 'DAY_DISABLED') && screen.schedule ? `${scheduleBlockedMessage(screen.schedule)} The close was done; the opposite entry was not opened.` : DECISION_REASON_TEXT[screen.reason]) : 'Not eligible.', { failedChecks: screen.failed, signalAgeSeconds: screen.signalAgeSeconds, ...(screen.schedule ? { schedule: scheduleDecisionLog(screen.schedule, c!.block.revision) } : {}) });
     }
 
     // 3. …then EMA, market data, margin and sizing; an approval reserves and queues the submit.

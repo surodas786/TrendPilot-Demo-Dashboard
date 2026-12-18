@@ -3,7 +3,7 @@ import { Decimal } from './decimal';
 import { exchangeLabel, isLegacyExchange } from './exchange';
 import { directionPermitted, type BlockStatus, type Direction, type Mode } from './orderBlock';
 import { SIGNAL_GENERATORS, type SignalGenerator } from './strategy';
-import { entryGate, OUTSIDE_WINDOW_TEXT, type TradingWindow } from './tradingWindow';
+import { entryGate, OUTSIDE_WINDOW_TEXT, scheduleOfSnapshot, type ScheduleDecision, type TradingSchedule, type TradingWindow } from './tradingWindow';
 import type { Weekday } from './weekdays';
 
 /**
@@ -215,7 +215,8 @@ export interface BlockEvaluationInput {
   barCloseAt: Date;
   evaluatedAt: Date;
   user: { status: 'ACTIVE' | 'SUSPENDED' | 'INVITED' };
-  block: { status: BlockStatus; mode: Mode; direction: Direction; weekdays: Weekday[]; timezone: string; tradingWindow?: TradingWindow | null };
+  /** `tradingWindow`: legacy single window (snapshots before migration 0051); `tradingSchedule` wins. */
+  block: { status: BlockStatus; mode: Mode; direction: Direction; weekdays: Weekday[]; timezone: string; tradingSchedule?: TradingSchedule | null; tradingWindow?: TradingWindow | null };
   version: { timeframe: '5m' | '15m'; permittedDirections: Direction; signalMaxAgeSeconds: number };
 }
 
@@ -227,6 +228,8 @@ export interface BlockEvaluation {
   failed: DecisionReason[];
   side: 'LONG' | 'SHORT' | null;
   signalAgeSeconds: number;
+  /** CFG-04 schedule decision at evaluation (entry signals only). */
+  schedule?: ScheduleDecision;
 }
 
 /**
@@ -235,6 +238,7 @@ export interface BlockEvaluation {
  */
 export function evaluateBlockForSignal(i: BlockEvaluationInput): BlockEvaluation {
   const failed: DecisionReason[] = [];
+  let schedule: ScheduleDecision | undefined;
   const side = i.action === 'BULLISH_FLIP' ? 'LONG' : i.action === 'BEARISH_FLIP' ? 'SHORT' : null;
   const ageSeconds = Math.max(0, Math.round((i.evaluatedAt.getTime() - i.barCloseAt.getTime()) / 1000));
 
@@ -252,13 +256,14 @@ export function evaluateBlockForSignal(i: BlockEvaluationInput): BlockEvaluation
     if (!directionPermitted(wanted, i.block.direction) || !directionPermitted(wanted, i.version.permittedDirections)) failed.push('DIRECTION_DISABLED');
     // CFG-04: trading window and the weekday its session started on, at evaluation; both are
     // checked again at submission.
-    const gate = entryGate(i.block.weekdays, i.block.tradingWindow, i.evaluatedAt, i.block.timezone);
+    const gate = entryGate(i.block.weekdays, scheduleOfSnapshot(i.block), i.evaluatedAt, i.block.timezone);
+    schedule = gate.decision;
     if (!gate.ok) failed.push(gate.reason);
     // Recheck freshness after any queue delay against the pinned version's expiry.
     if (ageSeconds > i.version.signalMaxAgeSeconds) failed.push('SIGNAL_STALE');
   }
 
-  return { status: failed.length ? 'SKIPPED' : 'READY_FOR_EVALUATION', reason: failed[0] ?? null, failed, side, signalAgeSeconds: ageSeconds };
+  return { status: failed.length ? 'SKIPPED' : 'READY_FOR_EVALUATION', reason: failed[0] ?? null, failed, side, signalAgeSeconds: ageSeconds, ...(schedule ? { schedule } : {}) };
 }
 
 /** Admin route configuration (UI-05 Signal Routes). */
