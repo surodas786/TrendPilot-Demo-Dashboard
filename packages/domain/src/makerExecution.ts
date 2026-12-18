@@ -516,7 +516,8 @@ export type EntryInterruption =
   | 'ORDER_REJECTED'
   | 'POST_ONLY_RETRIES_EXHAUSTED'
   /** The strategy version's ADX filter no longer allows new entries (or its data became unavailable). */
-  | 'ADX_ENTRY_BLOCKED';
+  | 'ADX_ENTRY_BLOCKED'
+  | 'SMT_ENTRY_BLOCKED';
 
 export const ENTRY_INTERRUPTION_TEXT: Record<EntryInterruption, string> = {
   SUPERSEDED_BY_SIGNAL: 'An opposite signal arrived while the entry was working: the unfilled remainder was cancelled and not sent to market.',
@@ -528,5 +529,6 @@ export const ENTRY_INTERRUPTION_TEXT: Record<EntryInterruption, string> = {
   BOOK_UNAVAILABLE: 'The execution exchange order book could not be read (or was invalid) within the bounded retries: no order was sent.',
   ORDER_REJECTED: 'The exchange rejected the Post Only entry order.',
   POST_ONLY_RETRIES_EXHAUSTED: 'Every Post Only attempt was rejected because the book moved onto the price; the remainder went to the market fallback check.',
+  SMT_ENTRY_BLOCKED: 'The SMT divergence check blocked new entries (or its candle data became unavailable) while the entry was working: the unfilled remainder was cancelled and not sent to market. Any filled part is kept and protected.',
   ADX_ENTRY_BLOCKED: 'The ADX entry filter blocked new entries (or its candle data became unavailable) while the entry was working: the unfilled remainder was cancelled and not sent to market. Any filled part keeps its stop loss and exits.'
 };

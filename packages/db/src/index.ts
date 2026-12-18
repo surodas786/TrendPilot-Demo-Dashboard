@@ -54,6 +54,7 @@ export * from './market/dmiFilter';
 export * from './market/dmiRecovery';
 export * from './market/dmiRecoveryState';
 export * from './market/adxObservation';
+export * from './market/smt';
 export * from './market/mexcPublic';
 export * from './market/mexcWs';
 export * from './market/publicStream';

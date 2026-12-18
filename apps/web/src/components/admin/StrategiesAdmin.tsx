@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import type { InstrumentDto, PackageDto, StrategyVersionDto } from '@trendpilot/db';
 import {
   adxSummary,
+  smtSummary,
   DIRECTIONS,
   EMA_FILTERS,
   EMA_LABELS,
@@ -38,6 +39,7 @@ import { SegmentedControl } from '../ui/SegmentedControl';
 import { StatusPill } from '../ui/StatusPill';
 import { TextField } from '../ui/TextField';
 import { adxBodyOf, adxClientErrors, adxFormFrom, AdxFields, type AdxFormValues } from './AdxFields';
+import { smtBodyOf, smtClientErrors, SmtFields, smtFormFrom, type SmtFormValues } from './SmtFields';
 import { AdxObservationPanel } from './AdxObservationPanel';
 
 const DIRECTION_LABELS: Record<Direction, string> = { LONG_ONLY: 'Long only', SHORT_ONLY: 'Short only', BOTH: 'Long and Short' };
@@ -56,6 +58,7 @@ interface Form {
   emaFilter: EmaFilter;
   /** Trend strength and direction filter: independent of the EMA trend filter. Text fields keep what the admin typed. */
   adx: AdxFormValues;
+  smt: SmtFormValues;
   oppositePolicy: OppositePolicy;
   signalMaxAgeSeconds: string;
   maxPriceDeviationPct: string;
@@ -74,6 +77,7 @@ const formFrom = (generator: SignalGenerator, v?: StrategyVersionDto, fallbackPa
   permittedDirections: v?.permittedDirections ?? PAPER_TEMPLATE.permittedDirections,
   emaFilter: v?.emaFilter ?? PAPER_TEMPLATE.emaFilter,
   adx: adxFormFrom(v?.adxFilter),
+  smt: smtFormFrom(v?.smtFilter),
   oppositePolicy: v?.oppositePolicy ?? PAPER_TEMPLATE.oppositePolicy,
   signalMaxAgeSeconds: String(v?.signalMaxAgeSeconds ?? PAPER_TEMPLATE.signalMaxAgeSeconds),
   maxPriceDeviationPct: v?.maxPriceDeviationPct ?? PAPER_TEMPLATE.maxPriceDeviationPct,
@@ -88,6 +92,7 @@ const body = (f: Form) => ({
   permittedDirections: f.permittedDirections,
   emaFilter: f.emaFilter,
   adxFilter: adxBodyOf(f.adx),
+  smtFilter: smtBodyOf(f.smt),
   oppositePolicy: f.oppositePolicy,
   signalMaxAgeSeconds: Number(f.signalMaxAgeSeconds),
   maxPriceDeviationPct: f.maxPriceDeviationPct.trim(),
@@ -122,6 +127,7 @@ function VersionForm({ form, onChange, errors, pairs }: { form: Form; onChange: 
         <SegmentedControl<EmaFilter> label="Trend filter" value={form.emaFilter} onChange={(v) => set({ emaFilter: v })} options={EMA_FILTERS.map((e) => ({ value: e, label: EMA_LABELS[e] }))} />
       </div>
       <AdxSection form={form} set={set} errors={errors} pairs={pairs} />
+      <SmtFields value={form.smt} onChange={(smt) => set({ smt })} errors={errors} timeframe={form.timeframe} pairs={pairs} approvedIds={form.instrumentIds} />
       {form.generator === 'HULL_SUITE' && (
         <div className="space-y-3 rounded-lg border border-line bg-inset/50 p-3" data-testid="hull-settings">
           <p className="text-xs text-muted">
@@ -182,7 +188,7 @@ function VersionRow({ v, pairs, hasDraft, archived, onEdit, onDelete, onDeriveFr
         <StatusPill tone="warn">Draft</StatusPill>
       )}
       <span className="text-xs text-muted">
-        {v.timeframe} · {indicatorSummary(v)} · {v.emaFilter === 'OFF' ? 'EMA off' : 'EMA 200'} · <span data-testid="version-adx">{adxSummary(v.adxFilter)}</span> · {DIRECTION_LABELS[v.permittedDirections]} · {OPPOSITE_LABELS[v.oppositePolicy]} · pairs: {names}
+        {v.timeframe} · {indicatorSummary(v)} · {v.emaFilter === 'OFF' ? 'EMA off' : 'EMA 200'} · <span data-testid="version-adx">{adxSummary(v.adxFilter)}</span> · <span data-testid="version-smt">{smtSummary(v.smtFilter)}</span> · {DIRECTION_LABELS[v.permittedDirections]} · {OPPOSITE_LABELS[v.oppositePolicy]} · pairs: {names}
       </span>
       {!archived && (
         <span className="ml-auto flex gap-1.5">
@@ -246,6 +252,12 @@ function PackageCard({ pkg, pairs, autoOpen }: { pkg: PackageDto; pairs: Instrum
     if (Object.keys(local).length) {
       setErrors(local);
       toast.error('Check the trend strength and direction filter settings.', { duration: 10_000 });
+      return null;
+    }
+    const smt = smtClientErrors(form.smt);
+    if (Object.keys(smt).length) {
+      setErrors(smt);
+      toast.error('Check the SMT divergence settings.', { duration: 10_000 });
       return null;
     }
     const r = draft

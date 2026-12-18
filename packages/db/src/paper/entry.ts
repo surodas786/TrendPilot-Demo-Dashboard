@@ -29,6 +29,7 @@ import {
   PAPER_POLICY,
   type EntryReason,
   type AdxGateResult,
+  type SmtGateResult,
   type Weekday
 } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
@@ -51,7 +52,8 @@ import { scheduleTakeProfitSync } from '../live/takeProfitLimits';
 import { adxGateFor, adxGateForIntent } from '../market/adx';
 import { dmiGateFor } from '../market/dmiFilter';
 import { observeCandidate } from '../market/adxObservation';
-import { adxSettingsOfVersion } from '../repos/catalog';
+import { recordSmtObservation, smtGateFor, smtGateForIntent } from '../market/smt';
+import { adxSettingsOfVersion, smtSettingsOfVersion } from '../repos/catalog';
 
 /**
  * STR-01/02 paper entries from a confirmed flat scope (EXE-01…04, ARC-02).
@@ -137,7 +139,7 @@ function snapshotOf(block: BlockRow, version: VersionRow, side: 'LONG' | 'SHORT'
       /** Order execution in force for this entry (null = market, the behaviour before maker execution). */
       execution: block.execution ?? null
     },
-    strategyVersion: { id: version.id, packageId: version.packageId, signalGenerator: version.signalGenerator, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, adxFilter: adxSettingsOfVersion(version), oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
+    strategyVersion: { id: version.id, packageId: version.packageId, signalGenerator: version.signalGenerator, version: version.version, timeframe: version.timeframe, emaFilter: version.emaFilter, adxFilter: adxSettingsOfVersion(version), smtFilter: smtSettingsOfVersion(version), oppositePolicy: version.oppositePolicy, signalMaxAgeSeconds: version.signalMaxAgeSeconds }
   };
 }
 
@@ -150,6 +152,8 @@ export interface EntryAssessment {
   availableUsdt: string;
   /** The trend strength and direction filter outcome (always evaluated when the version reached it). */
   adx?: AdxGateResult | null;
+  /** The SMT divergence check (null = off for this version). */
+  smt?: SmtGateResult | null;
 }
 
 /**
@@ -243,6 +247,9 @@ export async function assessEntry(
           context: { signalEventId: event.id ?? null, signalSource, strategyVersionId: version.id, strategyVersion: version.version, orderBlockId: block.id },
           recovery: { barCloseAt: event.barCloseAt ?? null, signalMaxAgeSeconds: version.signalMaxAgeSeconds ?? null }
         });
+  // SMT divergence (off: no query). Reads the shared analysis of the pair; can only refuse an entry, and
+  // only in an enforcing mode.
+  const smt = await smtGateFor(tx, { version, instrument: inst!, side, now, signal: { barOpen: event.barOpenAt, interval: event.interval } });
   // Currency of the TradingView reference: that of the route's own (primary) contract, which the
   // source chart is configured for. Without the route's contract (preflight), the block's own.
   let referenceCurrency: string | null = inst!.quote;
@@ -270,6 +277,7 @@ export async function assessEntry(
     quote,
     ema,
     adx,
+    smt,
     spec: instrumentSpec(inst!),
     priceComparison: { referenceCurrency, venueCurrency: inst!.quote, mode: block.mode === 'LIVE' ? 'LIVE' : 'PAPER' },
     account: { availableUsdt },
@@ -279,6 +287,7 @@ export async function assessEntry(
   });
   // Every decision of an ADX version records the ADX outcome, also when an earlier check stopped it.
   if (adx && !result.ok && !(result.detail as Record<string, unknown>).adx) Object.assign(result.detail as Record<string, unknown>, { adx: adx.detail });
+  if (smt && !result.ok && !(result.detail as Record<string, unknown>).smt) Object.assign(result.detail as Record<string, unknown>, { smt: smt.detail });
   // Signal logs: which exchange, contract and price source the decision used, and for feed problems
   // whether a price never arrived (feed off / not covering this contract) or is only stale.
   if (!result.ok && (result.reason === 'FEED_STALE' || result.reason === 'PRICE_DEVIATION')) {
@@ -343,7 +352,7 @@ export async function assessEntry(
     result.ok && block.mode === 'LIVE'
       ? await liveEntryEligibility(tx, { ownerId: block.ownerId, instrumentId: block.instrumentId, contracts: result.sizing.contracts, price: result.sizing.entryPrice, leverage: block.leverage, openContracts: '0' })
       : null;
-  return { result, live, availableUsdt, adx };
+  return { result, live, availableUsdt, adx, smt };
 }
 
 type EntryInputRow = { event: EventRow; block: BlockRow; version: VersionRow; side: 'LONG' | 'SHORT'; now: Date; extraDetail?: Record<string, unknown> };
@@ -359,6 +368,7 @@ export async function evaluateAndReserveEntry(tx: Executor, input: EntryInputRow
     assessed = a;
   });
   if (assessed) await observeCandidate(tx, { event: input.event, block: input.block, version: input.version, side: input.side, now: input.now, active: (assessed as EntryAssessment).adx ?? null, outcome });
+  if (assessed) await recordSmtObservation(tx, { eventId: input.event.id, block: input.block, side: input.side, gate: (assessed as EntryAssessment).smt ?? null, now: input.now });
   return outcome;
 }
 
@@ -841,6 +851,13 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
       await completeJob(tx, job);
       return { kind: 'stopped' as const, intent, reason: adx.reason };
     }
+    // SMT (enforcing modes only): an event can appear, expire or be invalidated since the approval.
+    const smt = await smtGateForIntent(tx, intent, now);
+    if (smt && !smt.pass) {
+      await release(tx, intent, 'CANCELLED', `${smt.reason} at submission`, now);
+      await completeJob(tx, job);
+      return { kind: 'stopped' as const, intent, reason: smt.reason };
+    }
     // MKT-02 and slippage policy at submission.
     const q = await latestQuote(tx, intent.instrumentId, now);
     const fresh = q && now.getTime() - q.asOf.getTime() <= PAPER_POLICY.maxQuoteAgeSeconds * 1000;
@@ -889,7 +906,7 @@ export async function processPaperSubmit(db: Db, job: JobRow, now: Date, hooks: 
   if (step.kind === 'stopped')
     return {
       intentId,
-      state: step.intent.state === 'INTENT' ? (step.reason === 'VENUE_UNAVAILABLE' ? 'REJECTED' : step.reason === 'DAY_DISABLED' || step.reason === 'OUTSIDE_TRADING_WINDOW' || step.reason.startsWith('ADX_') ? 'CANCELLED' : 'EXPIRED') : step.intent.state,
+      state: step.intent.state === 'INTENT' ? (step.reason === 'VENUE_UNAVAILABLE' ? 'REJECTED' : step.reason === 'DAY_DISABLED' || step.reason === 'OUTSIDE_TRADING_WINDOW' || step.reason.startsWith('ADX_') || step.reason.startsWith('SMT_') ? 'CANCELLED' : 'EXPIRED') : step.intent.state,
       reason: step.reason,
       reconciled: false
     };

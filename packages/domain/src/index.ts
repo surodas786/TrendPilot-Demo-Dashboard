@@ -21,3 +21,4 @@ export * from './tradingWindow';
 export * from './makerExecution';
 export * from './adx';
 export * from './dmiFilter';
+export * from './smt';

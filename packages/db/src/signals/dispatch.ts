@@ -1,8 +1,8 @@
 import { and, eq, inArray, lte, ne, or, isNull, sql } from 'drizzle-orm';
-import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, ENTRY_REASON_TEXT, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type Weekday } from '@trendpilot/domain';
+import { DECISION_REASON_TEXT, decideSignalExit, DMI_LEGACY_CAUSES, ENTRY_REASON_TEXT, EMA_CANDLE_RETRY_MS, emaCandleWaitAllowed, EXIT_REASON_TEXT, evaluateBlockForSignal, isSmtEnforcing, type OppositePolicy, type SignalAction, type SignalGenerator, type SignalInterval, type SmtGateDetail, type Weekday } from '@trendpilot/domain';
 import type { Db, Executor } from '../client';
 import { claimNextJob, completeJob, enqueueJob, failJob, FenceLostError, type JobRow } from '../jobs';
-import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, strategyPackages, strategyVersions, users } from '../schema';
+import { instruments, orderBlocks, orderIntents, positions, signalDecisions, signalEvents, smtObservations, strategyPackages, strategyVersions, users } from '../schema';
 import { SIGNAL_DISPATCH_JOB } from './intake';
 import { ENTRY_STEP, evaluateAndReserveEntry, PAPER_SUBMIT_JOB, processPaperSubmit, windowOf, type SubmitHooks, type SubmitSummary } from '../paper/entry';
 import { MARKET_TICK_JOB, PAPER_CLOSE_JOB, PAPER_REVERSE_JOB, processMarketTick, processPaperClose, requestExit, type CloseSummary, type TickSummary } from '../paper/exits';
@@ -12,6 +12,7 @@ import { signalCandlePending } from '../paper/market';
 import { MAKER_ENTRY_JOB, processMakerEntry, supersedeMakerEntries, type MakerEntryStep } from '../live/makerEntry';
 import { processTakeProfitLimits, TP_LIMIT_JOB, type TakeProfitSyncSummary } from '../live/takeProfitLimits';
 import { refreshAdxContexts } from '../market/adx';
+import { refreshSmtForEvent, smtCandlePending } from '../market/smt';
 import { adxModeOfVersion, adxSettingsOfVersion } from '../repos/catalog';
 import { dmiDataPending, recoverDmiForEvent } from '../market/dmiRecovery';
 
@@ -214,12 +215,18 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
         // FIXED / CONDITIONAL ADX also waits while its window has a recoverable data problem (a gap,
         // too little history or an invalid candle that a refetch may correct, see dmiRecovery.ts): the
         // same bounded wait, never past the signal max age, and only for the original signal candle.
+        // SMT in an enforcing mode waits the same way for the newest closed candle of both contracts of
+        // its pair. SMT in OBSERVE mode never waits.
         const adxMode = adxModeOfVersion(c.version);
+        const ownCandle = c.version.emaFilter === 'EMA200' || adxMode !== 'OFF';
+        const smtEnforced = isSmtEnforcing(c.version.smtMode);
         if (
-          (c.version.emaFilter === 'EMA200' || adxMode !== 'OFF') &&
+          (ownCandle || smtEnforced) &&
           emaCandleWaitAllowed({ barCloseAt: event.barCloseAt, now, signalMaxAgeSeconds: c.version.signalMaxAgeSeconds }) &&
           !(await entryDecided(tx, event.id, c.block.id)) &&
-          ((await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt)) || ((adxMode === 'FIXED' || adxMode === 'CONDITIONAL') && (await adxWindowPending(tx, c.block.instrumentId, c.version, event.interval, event.barOpenAt, now))))
+          ((ownCandle && (await signalCandlePending(tx, c.block.instrumentId, event.interval, event.barOpenAt))) ||
+            (smtEnforced && (await smtWindowPending(tx, c.block.instrumentId, c.version, event.interval, event.barOpenAt))) ||
+            ((adxMode === 'FIXED' || adxMode === 'CONDITIONAL') && (await adxWindowPending(tx, c.block.instrumentId, c.version, event.interval, event.barOpenAt, now))))
         ) {
           summary.entriesWaitingForCandle += 1;
           continue;
@@ -262,6 +269,11 @@ export async function dispatchSignalEvent(tx: Executor, eventId: string, now: Da
   }
   await tx.update(signalEvents).set({ status: 'DISPATCHED', dispatchedAt: event.dispatchedAt ?? now }).where(eq(signalEvents.id, event.id));
   return summary;
+}
+
+async function smtWindowPending(tx: Executor, instrumentId: string, version: typeof strategyVersions.$inferSelect, interval: string, barOpen: Date): Promise<boolean> {
+  const [inst] = await tx.select().from(instruments).where(eq(instruments.id, instrumentId));
+  return !!inst && smtCandlePending(tx, { version, instrument: inst, signalBarOpen: barOpen, interval });
 }
 
 async function adxWindowPending(tx: Executor, instrumentId: string, version: typeof strategyVersions.$inferSelect, interval: string, barOpen: Date, now: Date): Promise<boolean> {
@@ -346,6 +358,7 @@ export async function processNextJob(
     }
     const { eventId } = job.payload as { eventId: string };
     await refreshAdxForEvent(db, eventId, now);
+    await refreshSmtForEvent(db, eventId, now);
     // Bounded candle recovery for pending ADX entries (market data only; never throws).
     const startedMs = Date.now();
     const recovered = await recoverDmiForEvent(db, eventId, now);
@@ -444,6 +457,8 @@ export interface SignalOutcomeDto {
         lastSyncError: string | null;
       } | null;
     } | null;
+    /** The SMT divergence check as recorded with the decision (null = off, or decided before it existed). */
+    smt?: SmtGateDetail | null;
     /**
      * The ADX entry filter as recorded with the decision (null when the version has ADX off or the
      * decision predates it). Recorded separately from EMA; `reason` is machine-readable.
@@ -559,12 +574,13 @@ export async function listMyOutcomes(db: Executor, ownerId: string, limit = 50):
 async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutcomeDto[]): Promise<SignalOutcomeDto[]> {
   if (!outcomes.length) return outcomes;
   const entries = await db
-    .select({ d: signalDecisions, intentId: orderIntents.id, intentState: orderIntents.state, intentReason: orderIntents.stateReason, positionId: positions.id, fillPrice: positions.avgEntryPrice, openedAt: positions.openedAt, exchange: instruments.exchange, symbol: instruments.exchangeSymbol, currency: instruments.quote })
+    .select({ d: signalDecisions, observed: smtObservations.detail, intentId: orderIntents.id, intentState: orderIntents.state, intentReason: orderIntents.stateReason, positionId: positions.id, fillPrice: positions.avgEntryPrice, openedAt: positions.openedAt, exchange: instruments.exchange, symbol: instruments.exchangeSymbol, currency: instruments.quote })
     .from(signalDecisions)
     .leftJoin(orderIntents, eq(orderIntents.decisionId, signalDecisions.id))
     .leftJoin(positions, eq(positions.openIntentId, orderIntents.id))
     .leftJoin(orderBlocks, eq(orderBlocks.id, signalDecisions.orderBlockId))
     .leftJoin(instruments, eq(instruments.id, orderBlocks.instrumentId))
+    .leftJoin(smtObservations, and(eq(smtObservations.eventId, signalDecisions.eventId), eq(smtObservations.orderBlockId, signalDecisions.orderBlockId), eq(smtObservations.ownerId, ownerId)))
     .where(and(eq(signalDecisions.ownerId, ownerId), eq(signalDecisions.step, ENTRY_STEP), inArray(signalDecisions.eventId, outcomes.map((o) => o.signal.eventId))));
   const exits = await db
     .select({ d: signalDecisions, intentState: orderIntents.state })
@@ -587,7 +603,8 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
       ema?: string;
       close?: string;
       checks?: {
-        ema?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string }; quote?: { bid?: string; ask?: string; mark?: string; asOf?: string; source?: string; currency?: string; priceTypes?: string }; reference?: { currency?: string | null }; comparison?: { policy?: string; note?: string }; deviationPct?: string; adx?: Record<string, unknown> };
+        ema?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string }; quote?: { bid?: string; ask?: string; mark?: string; asOf?: string; source?: string; currency?: string; priceTypes?: string }; reference?: { currency?: string | null }; comparison?: { policy?: string; note?: string }; deviationPct?: string; adx?: Record<string, unknown>; smt?: SmtGateDetail };
+      smt?: SmtGateDetail;
       referenceCurrency?: string | null;
       venueCurrency?: string;
       emaCheck?: { emaFilter?: 'OFF' | 'EMA200'; relation?: 'ABOVE' | 'BELOW' | 'EQUAL'; ema?: string; close?: string };
@@ -684,6 +701,8 @@ async function attachEntries(db: Executor, ownerId: string, outcomes: SignalOutc
       entry: {
         ema,
         adx,
+        // OBSERVE: the completed record, when the signal candle arrived after the decision.
+        smt: e.observed ?? detail.checks?.smt ?? detail.smt ?? null,
         prices,
         status: e.d.status as 'ENTRY_APPROVED' | 'SKIPPED',
         reason: e.d.reason,

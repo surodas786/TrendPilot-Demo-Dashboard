@@ -1,6 +1,7 @@
-import { getDb, getFeedTransport, listAdxStatus, listCandleReadiness, listFeedEvents, listFeedHealth } from '@trendpilot/db';
+import { getDb, getFeedTransport, listAdxStatus, listCandleReadiness, listFeedEvents, listFeedHealth, listSmtStatus } from '@trendpilot/db';
 import { AdxStatus } from '@/components/admin/AdxStatus';
 import { CandleReadiness } from '@/components/admin/CandleReadiness';
+import { SmtStatus } from '@/components/admin/SmtStatus';
 import { MarketFeedsAdmin } from '@/components/admin/MarketFeedsAdmin';
 import { PageContainer } from '@/components/layout/PageContainer';
 import { now } from '@/server/clock';
@@ -12,7 +13,7 @@ export default async function AdminMarketDataPage() {
   const { user } = await requirePageRole('ADMIN');
   const db = getDb();
   const at = now();
-  const [items, events, transport, readiness, adx] = await Promise.all([listFeedHealth(db, at), listFeedEvents(db, 50), getFeedTransport(db, at), listCandleReadiness(db, at), listAdxStatus(db, at)]);
+  const [items, events, transport, readiness, adx, smt] = await Promise.all([listFeedHealth(db, at), listFeedEvents(db, 50), getFeedTransport(db, at), listCandleReadiness(db, at), listAdxStatus(db, at), listSmtStatus(db, at)]);
   return (
     <PageContainer
       title="Market Data Feed"
@@ -23,6 +24,7 @@ export default async function AdminMarketDataPage() {
         <MarketFeedsAdmin initial={{ items, events, transport, checkedAt: at.toISOString() }} timezone={user.timezone} />
         <CandleReadiness items={readiness} timezone={user.timezone} checkedAt={at.toISOString()} />
         <AdxStatus items={adx} timezone={user.timezone} checkedAt={at.toISOString()} />
+        <SmtStatus {...smt} timezone={user.timezone} checkedAt={at.toISOString()} />
       </div>
     </PageContainer>
   );

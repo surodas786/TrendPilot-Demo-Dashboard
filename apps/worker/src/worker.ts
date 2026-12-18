@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { sql } from 'drizzle-orm';
-import { assessLiveReconciliation, reconciliationIssueText, BitunixAccountSupervisor, BitunixKlineSource, configureDmiRecoverySource, MexcPublicClient, MEXC_PUBLIC_DEFAULT_BASE_URL, refreshAdxContexts, codeRevision, makerExecutionFlag, limitTakeProfitFlag, createDb, emailDeliveryMode, heartbeat, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, lighterExposure, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
+import { assessLiveReconciliation, reconciliationIssueText, BitunixAccountSupervisor, BitunixKlineSource, configureDmiRecoverySource, MexcPublicClient, MEXC_PUBLIC_DEFAULT_BASE_URL, refreshAdxContexts, refreshSmtContexts, completeSmtObservations, codeRevision, makerExecutionFlag, limitTakeProfitFlag, createDb, emailDeliveryMode, heartbeat, markStopped, processNextEmailJob, processNextJob, pruneRetention, recoverAutomaticHalts, requireEnv, RETENTION_DEFAULTS, signalClockFromEnv, lighterExposure, syncAllLiveAccounts, type DbHandle, type ProcessResult } from '@trendpilot/db';
 import { assertLiveTransportAllowed } from '@trendpilot/domain';
 
 /**
@@ -243,6 +243,25 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
     }
   };
   const adxTimer = opts.processJobs === false ? null : setInterval(() => (adxBusy = adxBusy.then(refreshAdx)), Number(env.ADX_REFRESH_MS ?? 5_000));
+  // SMT divergence: the same arrangement (only analyses used by a version with SMT on; market data only).
+  let smtBusy: Promise<void> = Promise.resolve();
+  const smtErrors = new Map<string, string>();
+  const refreshSmt = async () => {
+    if (stopping) return;
+    try {
+      const r = await refreshSmtContexts(handle.db, clock());
+      for (const o of r.outcomes) for (const e of o.events) log(`smt ${e.status} ${e.direction} ${e.pairKey} ${e.timeframe}: ${e.breaker} broke, ${e.nonConfirming} did not confirm; detected=${e.detectedAt} expires=${e.expiresAt}${e.statusReason ? ` reason=${e.statusReason}` : ''}`);
+      for (const e of r.errors) {
+        if (smtErrors.get(e.context) === e.error) continue;
+        smtErrors.set(e.context, e.error);
+        log(`smt refresh ${e.context} failed: ${e.error}`);
+      }
+      await completeSmtObservations(handle.db, clock());
+    } catch (e) {
+      log(`smt refresh failed: ${(e as Error).message}`);
+    }
+  };
+  const smtTimer = opts.processJobs === false ? null : setInterval(() => (smtBusy = smtBusy.then(refreshSmt)), Number(env.SMT_REFRESH_MS ?? 5_000));
   const pruneStart = opts.processJobs === false ? null : setTimeout(() => void prune(), 60_000);
   const pruneTimer = opts.processJobs === false ? null : setInterval(() => void prune(), 3_600_000);
 
@@ -255,6 +274,7 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       if (syncTimer) clearInterval(syncTimer);
       if (bitunixTimer) clearInterval(bitunixTimer);
       if (adxTimer) clearInterval(adxTimer);
+      if (smtTimer) clearInterval(smtTimer);
       if (reconTimer) clearInterval(reconTimer);
       clearInterval(beatTimer);
       if (pruneStart) clearTimeout(pruneStart);
@@ -264,6 +284,7 @@ export async function startWorker(opts: WorkerOptions = {}): Promise<RunningWork
       await syncBusy;
       await bitunixBusy;
       await adxBusy;
+      await smtBusy;
       await bitunix?.stop();
       await markStopped(handle.db, 'worker', workerId).catch(() => undefined);
       await handle.close();

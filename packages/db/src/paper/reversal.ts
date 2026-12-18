@@ -8,6 +8,7 @@ import { resolveAccountVenue } from '../live/liveMode';
 import { refreshLiveBalance } from '../live/liveSync';
 import type { ExecutionVenue } from '../venue/types';
 import { refreshAdxContexts } from '../market/adx';
+import { refreshSmtContexts } from '../market/smt';
 import { recoverDmiForEvent } from '../market/dmiRecovery';
 
 /**
@@ -48,6 +49,7 @@ export async function processPaperReverse(db: Db, job: JobRow, now: Date, hooks:
   // The opening leg is a new entry: an ADX version's state is brought up to date first (own short
   // transaction; the close itself never depended on it). Failure → the gate reports a data reason.
   if (peek) await refreshAdxContexts(db, now, { orderBlockId: peek.orderBlockId }).catch(() => undefined);
+  if (peek) await refreshSmtContexts(db, now, { orderBlockId: peek.orderBlockId }).catch(() => undefined);
   // FIXED / CONDITIONAL ADX: one bounded recovery step for the signal candle's window (market data only,
   // inside the signal's candle wait, durable attempt limit; never throws). The opening leg does not
   // wait or re-run for data: if the window is still missing or invalid afterwards, the entry is
