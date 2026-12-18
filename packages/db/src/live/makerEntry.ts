@@ -30,6 +30,7 @@ import type { SimResult } from '../paper/simulator';
 import type { ExecutionVenue, LimitPlacement, MakerVenueOps } from '../venue/types';
 import { liveEntryEligibility, resolveAccountVenue } from './liveMode';
 import { adxGateForIntent } from '../market/adx';
+import { smtGateForIntent } from '../market/smt';
 import { UncertainSubmissionError } from './mexcVenue';
 
 /**
@@ -152,6 +153,8 @@ async function interruption(db: Executor, intent: IntentRow, ex: ExecRow, now: D
   // unavailable; the remainder is cancelled (fills during the cancel are reconciled and protected).
   const adx = await adxGateForIntent(db, intent, now);
   if (adx && !adx.pass) return 'ADX_ENTRY_BLOCKED';
+  const smt = await smtGateForIntent(db, intent, now);
+  if (smt && !smt.pass) return 'SMT_ENTRY_BLOCKED';
   return null;
 }
 
@@ -614,7 +617,7 @@ async function finalize(c: Ctx): Promise<MakerEntryStep> {
   const orders = (await ordersOf(c.db, c.intent.id)).filter((r) => D(r.filledContracts).gt(0));
   if (!orders.length) {
     const skip = c.ex.skipReason ?? 'NO_FILL';
-    const state = ['SUPERSEDED_BY_SIGNAL', 'TRADING_DISABLED', 'OUTSIDE_TRADING_WINDOW', 'LIVE_GATE_CLOSED', 'ADX_ENTRY_BLOCKED'].includes(skip) ? 'CANCELLED' : skip.startsWith('ORDER_REJECTED') || skip.startsWith('FALLBACK_REJECTED') ? 'REJECTED' : 'EXPIRED';
+    const state = ['SUPERSEDED_BY_SIGNAL', 'TRADING_DISABLED', 'OUTSIDE_TRADING_WINDOW', 'LIVE_GATE_CLOSED', 'ADX_ENTRY_BLOCKED', 'SMT_ENTRY_BLOCKED'].includes(skip) ? 'CANCELLED' : skip.startsWith('ORDER_REJECTED') || skip.startsWith('FALLBACK_REJECTED') ? 'REJECTED' : 'EXPIRED';
     return finalizeEmpty(c.db, c.job, c.intent, c.ex, state, `MAKER_ENTRY_NO_FILL: ${skip}`, c.now);
   }
   // Fills from the exchange's trade history per order (authoritative); wait while they are not listed.

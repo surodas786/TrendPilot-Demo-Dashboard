@@ -8,6 +8,7 @@ import {
   getObservationConfig,
   getVersion,
   leverageChoicesFor,
+  listAllInstruments,
   observationSummary,
   setObservationConfig,
   MexcPublicClient,
@@ -29,6 +30,9 @@ import {
 } from '@trendpilot/db';
 import {
   adxObservationBodySchema,
+  isSmtEnforcing,
+  smtPairFor,
+  type SmtSettings,
   DomainError,
   ErrorCode,
   instrumentCreateSchema,
@@ -163,6 +167,28 @@ async function checkPairs(instrumentIds: string[]): Promise<void> {
   if (issues.length) throw validationError(issues);
 }
 
+/**
+ * The SMT comparison contract must be a published pair with a published counterpart on the same
+ * exchange (confirmed in the pair registry, never assumed). An enforcing mode must cover every approved
+ * pair, or the uncovered ones could never open a position; OBSERVE must cover at least one.
+ */
+async function checkSmt(draft: { smtFilter: SmtSettings; timeframe: string; instrumentIds: string[] }): Promise<void> {
+  const s = draft.smtFilter;
+  if (s.mode === 'OFF') return;
+  const all = await listAllInstruments(getDb());
+  const published = all.filter((p) => p.status === 'PUBLISHED');
+  const bad = (field: string, message: string) => validationError([{ path: `smtFilter.${field}`, message }]);
+  const contract = published.find((p) => p.exchange === s.comparisonExchange && p.symbol === s.comparisonSymbol);
+  if (!contract) throw bad('comparisonSymbol', `${s.comparisonExchange} ${s.comparisonSymbol} is not a published pair.`);
+  const pair = smtPairFor(contract, s);
+  if (!pair.ok) throw bad('comparisonSymbol', 'SMT supports only the positively correlated XAU / XAG pair.');
+  if (!published.some((p) => p.exchange === contract.exchange && p.symbol === pair.counterpart)) throw bad('comparisonSymbol', `${contract.exchange} ${pair.counterpart} is not a published pair, so its candles are not collected. SMT needs both contracts.`);
+  const approved = all.filter((p) => draft.instrumentIds.includes(p.id));
+  const uncovered = approved.filter((p) => !smtPairFor(p, s).ok);
+  if (uncovered.length === approved.length) throw bad('comparisonSymbol', 'No approved pair belongs to this comparison pair on the same exchange.');
+  if (isSmtEnforcing(s.mode) && uncovered.length) throw bad('mode', `This mode would skip every entry on ${uncovered.map((p) => `${p.exchange} ${p.symbol}`).join(', ')}: not part of the comparison pair. Use Observe or remove those pairs.`);
+}
+
 const versionSummary = (v: StrategyVersionDto) => ({
   version: v.version,
   timeframe: v.timeframe,
@@ -171,6 +197,7 @@ const versionSummary = (v: StrategyVersionDto) => ({
   permittedDirections: v.permittedDirections,
   emaFilter: v.emaFilter,
   adxFilter: v.adxFilter,
+  smtFilter: v.smtFilter,
   oppositePolicy: v.oppositePolicy,
   signalMaxAgeSeconds: v.signalMaxAgeSeconds,
   maxPriceDeviationPct: v.maxPriceDeviationPct,
@@ -181,6 +208,7 @@ export async function createVersionDraft(admin: PublicUser, packageId: string, r
   const pkg = await assertPackageActive(packageId);
   const draft = parse(versionDraftSchemaFor(pkg.signalGenerator), raw);
   await checkPairs(draft.instrumentIds);
+  await checkSmt(draft);
   return getDb().transaction(async (tx) => {
     const v = await createDraft(tx, packageId, draft, admin.id);
     await recordAudit(tx, { actorUserId: admin.id, action: 'ADMIN_STRATEGY_DRAFT_CREATE', targetType: 'strategy_version', targetId: v.id, result: 'SUCCESS', after: versionSummary(v), metadata: { packageId }, correlationId });
@@ -194,6 +222,7 @@ export async function editVersionDraft(admin: PublicUser, id: string, revision: 
   // The draft schema of the package's generator (unknown id: Supertrend's, then 404 from the update).
   const draft = parse(versionDraftSchemaFor(current?.signalGenerator ?? 'SUPERTREND'), raw);
   await checkPairs(draft.instrumentIds);
+  await checkSmt(draft);
   return getDb().transaction(async (tx) => {
     const r = await updateDraft(tx, id, revision, draft);
     if (!r.ok) throw r.reason === 'NOT_FOUND' ? notFound() : r.reason === 'IMMUTABLE' ? immutable() : conflict('draft');

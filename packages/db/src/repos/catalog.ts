@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { adxDefaults, DomainError, type AdxMode, type AdxSettings, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type StrategyVersionDraft } from '@trendpilot/domain';
+import { adxDefaults, DomainError, type AdxMode, type AdxSettings, ErrorCode, hullEffectiveLength, isHullDraft, normDecimal, type Direction, type HullSource, type HullVariation, type SignalGenerator, type SmtSettings, type StrategyVersionDraft, smtDefaults } from '@trendpilot/domain';
 import type { Executor } from '../client';
 import { FIXTURE_LABEL, leverageChoicesFor, type MexcContractFixture } from '../mexcFixtures';
 import { instruments, strategyPackages, strategyVersionInstruments, strategyVersions } from '../schema';
@@ -157,6 +157,8 @@ export interface StrategyVersionDto {
   emaFilter: 'OFF' | 'EMA200';
   /** Optional ADX entry filter (independent of emaFilter); off on every version created before migration 0043. */
   adxFilter: AdxSettings;
+  /** Optional SMT divergence context; OFF on every version created before migration 0050. */
+  smtFilter: SmtSettings;
   oppositePolicy: 'KEEP_OPEN' | 'CLOSE_ONLY' | 'CLOSE_AND_REVERSE';
   signalMaxAgeSeconds: number;
   maxPriceDeviationPct: string;
@@ -236,6 +238,40 @@ const adxColumns = (a: AdxSettings | undefined) => {
   };
 };
 
+/** The SMT settings of a version row. */
+export const smtSettingsOfVersion = (v: typeof strategyVersions.$inferSelect): SmtSettings => ({
+  mode: v.smtMode,
+  comparisonExchange: v.smtComparisonExchange,
+  comparisonSymbol: v.smtComparisonSymbol,
+  timeframe: v.smtTimeframe,
+  pivotLeft: v.smtPivotLeft,
+  pivotRight: v.smtPivotRight,
+  pairToleranceCandles: v.smtPairTolerance,
+  minSwingBps: Number(v.smtMinSwingBps),
+  validityCandles: v.smtValidity,
+  correlationEnabled: v.smtCorrelationEnabled,
+  correlationLookback: v.smtCorrelationLookback,
+  minCorrelation: Number(v.smtMinCorrelation)
+});
+
+const smtColumns = (x: SmtSettings | undefined) => {
+  const s = x ?? smtDefaults();
+  return {
+    smtMode: s.mode,
+    smtComparisonExchange: s.comparisonExchange,
+    smtComparisonSymbol: s.comparisonSymbol,
+    smtTimeframe: s.timeframe,
+    smtPivotLeft: s.pivotLeft,
+    smtPivotRight: s.pivotRight,
+    smtPairTolerance: s.pairToleranceCandles,
+    smtMinSwingBps: String(s.minSwingBps),
+    smtValidity: s.validityCandles,
+    smtCorrelationEnabled: s.correlationEnabled,
+    smtCorrelationLookback: s.correlationLookback,
+    smtMinCorrelation: String(s.minCorrelation)
+  };
+};
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function hullOf(v: typeof strategyVersions.$inferSelect): StrategyVersionDto['hull'] {
@@ -269,6 +305,7 @@ async function hydrateVersions(db: Executor, rows: { v: typeof strategyVersions.
     permittedDirections: v.permittedDirections,
     emaFilter: v.emaFilter,
     adxFilter: adxSettingsOfVersion(v),
+    smtFilter: smtSettingsOfVersion(v),
     oppositePolicy: v.oppositePolicy,
     signalMaxAgeSeconds: v.signalMaxAgeSeconds,
     maxPriceDeviationPct: normDecimal(v.maxPriceDeviationPct),
@@ -333,6 +370,7 @@ const draftColumns = (d: StrategyVersionDraft) => ({
   permittedDirections: d.permittedDirections,
   emaFilter: d.emaFilter,
   ...adxColumns(d.adxFilter),
+  ...smtColumns(d.smtFilter),
   oppositePolicy: d.oppositePolicy,
   signalMaxAgeSeconds: d.signalMaxAgeSeconds,
   maxPriceDeviationPct: d.maxPriceDeviationPct

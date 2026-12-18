@@ -3,6 +3,7 @@ import type { MarketSource } from './marketFeed';
 import { applyEmaFilter, type EmaResult } from './market';
 import { ADX_REASON_TEXT, type AdxGateResult } from './adx';
 import { DMI_REASON_TEXT, type DmiBlockReason } from './dmiFilter';
+import { SMT_REASON_TEXT, type SmtBlockReason, type SmtGateResult } from './smt';
 import { PLATFORM_CEILINGS, type OrderBlockSettings } from './orderBlock';
 import { previewOrder, type ContractSpec, type SidePreview } from './preview';
 
@@ -53,7 +54,9 @@ export type EntryReason =
   | 'ADX_CONFIRMATION_PENDING'
   | 'ADX_BELOW_BLOCKING_THRESHOLD'
   /** Trend strength and direction filter, FIXED / CONDITIONAL modes (signal candle; migration 0044). */
-  | DmiBlockReason;
+  | DmiBlockReason
+  /** Optional SMT divergence check, enforcing modes only (migration 0050). */
+  | SmtBlockReason;
 
 export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   PRICE_COMPARISON_UNAVAILABLE: "The TradingView reference price and this exchange's price are in different currencies and no approved comparison exists for this mode, so the price-deviation check cannot run. The entry was not opened.",
@@ -89,7 +92,12 @@ export const ENTRY_REASON_TEXT: Record<EntryReason, string> = {
   DI_EQUAL: DMI_REASON_TEXT.DI_EQUAL,
   DI_DIFFERENCE_BELOW_MINIMUM: DMI_REASON_TEXT.DI_DIFFERENCE_BELOW_MINIMUM,
   INDICATOR_DATA_UNAVAILABLE: DMI_REASON_TEXT.INDICATOR_DATA_UNAVAILABLE,
-  INDICATOR_DATA_INVALID: DMI_REASON_TEXT.INDICATOR_DATA_INVALID
+  INDICATOR_DATA_INVALID: DMI_REASON_TEXT.INDICATOR_DATA_INVALID,
+  SMT_OPPOSING_DIVERGENCE: SMT_REASON_TEXT.SMT_OPPOSING_DIVERGENCE,
+  SMT_NO_SUPPORTING_DIVERGENCE: SMT_REASON_TEXT.SMT_NO_SUPPORTING_DIVERGENCE,
+  SMT_NOT_READY: SMT_REASON_TEXT.SMT_NOT_READY,
+  SMT_DATA_UNAVAILABLE: SMT_REASON_TEXT.SMT_DATA_UNAVAILABLE,
+  SMT_CORRELATION_INSUFFICIENT: SMT_REASON_TEXT.SMT_CORRELATION_INSUFFICIENT
 };
 
 export interface PaperQuote {
@@ -113,6 +121,8 @@ export interface EntryInput {
    * filter is off (no ADX dependency). Independent of EMA: each enabled filter must pass on its own.
    */
   adx?: AdxGateResult | null;
+  /** SMT divergence check; null/absent = off. OBSERVE always passes. It can only refuse an entry, never allow one. */
+  smt?: SmtGateResult | null;
   spec: ContractSpec;
   account: { availableUsdt: string };
   exposure: { openPositionInScope: boolean; unresolvedIntentInScope: boolean; openPositionsForOwner: number };
@@ -197,8 +207,11 @@ export function evaluatePaperEntry(i: EntryInput): EntryEvaluation {
   checks.ema = ema.detail;
   const adx = i.adx ?? null;
   if (adx) checks.adx = adx.detail;
+  const smt = i.smt ?? null;
+  if (smt) checks.smt = smt.detail;
   if (!ema.pass) return { ok: false, reason: ema.reason, detail: { ...ema.detail, ...(adx ? { adx: adx.detail } : {}) } };
   if (adx && !adx.pass) return { ok: false, reason: adx.reason, detail: { adx: adx.detail, emaCheck: ema.detail } };
+  if (smt && !smt.pass) return { ok: false, reason: smt.reason, detail: { smt: smt.detail, emaCheck: ema.detail, ...(adx ? { adx: adx.detail } : {}) } };
 
   // EXE-01 sizing from the executable side of the fresh quote.
   const quote = { bid: i.quote.bid, ask: i.quote.ask, mark: i.quote.mark, asOf: i.quote.asOf.toISOString(), source };

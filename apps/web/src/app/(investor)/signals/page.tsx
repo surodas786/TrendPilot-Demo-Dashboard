@@ -1,10 +1,11 @@
 import Link from 'next/link';
 import { BellRingIcon } from 'lucide-react';
 import { getDb, listMyOutcomes, orderBlocksFor } from '@trendpilot/db';
-import { EMA_CATEGORY_LABELS, EMA_CAUSE_CATEGORY, exchangeLabel, isReversalWithheld, OUTSIDE_WINDOW_TEXT, SIGNAL_GENERATOR_LABELS, type EmaUnavailableCause } from '@trendpilot/domain';
+import { EMA_CATEGORY_LABELS, EMA_CAUSE_CATEGORY, exchangeLabel, isReversalWithheld, OUTSIDE_WINDOW_TEXT, SIGNAL_GENERATOR_LABELS, SMT_MODE_LABELS, type EmaUnavailableCause, type SmtGateDetail } from '@trendpilot/domain';
 import type { SignalOutcomeDto } from '@trendpilot/db';
 import { PageContainer } from '@/components/layout/PageContainer';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { SmtEventText } from '@/components/smt/SmtEventText';
 import { StatusPill } from '@/components/ui/StatusPill';
 import { requirePageRole } from '@/server/pageSession';
 
@@ -30,12 +31,18 @@ const REASON_LABEL: Record<string, string> = {
   DI_DIFFERENCE_BELOW_MINIMUM: 'DI difference below minimum',
   INDICATOR_DATA_UNAVAILABLE: 'Candle data unavailable',
   INDICATOR_DATA_INVALID: 'Candle data invalid',
+  SMT_OPPOSING_DIVERGENCE: 'Opposing SMT divergence',
+  SMT_NO_SUPPORTING_DIVERGENCE: 'No supporting SMT divergence',
+  SMT_NOT_READY: 'SMT waiting for matched pivots',
+  SMT_DATA_UNAVAILABLE: 'SMT data unavailable',
+  SMT_CORRELATION_INSUFFICIENT: 'SMT suspended: correlation insufficient',
+  SMT_PASSED: 'would pass',
   FILTER_PASSED: 'filter passed',
   FILTER_DISABLED: 'filter off'
 };
 const reasonLabel = (code: string | null | undefined) => (code ? (REASON_LABEL[code] ?? code) : '');
 /** An entry cancelled at submission records "<CODE> at submission (…)" on the order. */
-const submissionBlock = (stateReason: string | null | undefined) => (stateReason ? (/^(OUTSIDE_TRADING_WINDOW|DAY_DISABLED|ADX_[A-Z_]+) at submission/.exec(stateReason)?.[1] ?? null) : null);
+const submissionBlock = (stateReason: string | null | undefined) => (stateReason ? (/^(OUTSIDE_TRADING_WINDOW|DAY_DISABLED|ADX_[A-Z_]+|SMT_[A-Z_]+) at submission/.exec(stateReason)?.[1] ?? null) : null);
 /** The block's own mode as recorded at evaluation: a Live block's order is never labelled Paper. */
 const modeLabel = (mode: 'PAPER' | 'LIVE') => (mode === 'LIVE' ? 'Live' : 'Paper');
 const sideLabel = (side: 'LONG' | 'SHORT' | null) => (side === 'LONG' ? 'Long' : 'Short');
@@ -70,6 +77,36 @@ function EmaLine({ ema, fmt }: { ema: EntryEma; fmt: (iso: string) => string }) 
           stored candle {d.latestEligibleCandle ? fmt(d.latestEligibleCandle) : 'none'}
           {d.lastSyncError ? ` · candle sync error: ${d.lastSyncError}` : ''}
         </span>
+      )}
+    </span>
+  );
+}
+
+/** The SMT divergence check of this entry: comparison, status, event evidence and the decision (or the hypothetical one). */
+function SmtLine({ smt, fmt }: { smt: SmtGateDetail; fmt: (iso: string) => string }) {
+  const age = smt.eventAgeSeconds;
+  return (
+    <span className="mt-1 block text-[11px] text-subtle" data-testid="outcome-smt" data-smt-status={smt.status} data-smt-mode={smt.mode} data-smt-reason={smt.reason}>
+      SMT ({SMT_MODE_LABELS[smt.mode].toLowerCase()}) {smt.comparison.exchange ? `${exchangeLabel(smt.comparison.exchange)} ` : ''}
+      {smt.comparison.traded} vs {smt.comparison.comparison ?? '—'} {smt.comparison.timeframe}: <span className="font-semibold text-ink">{smt.statusText}</span>
+      {smt.causeText ? ` ${smt.causeText}${smt.causeAt ? ` (${smt.causeAt})` : ''}` : ''}
+      {smt.event ? (
+        <>
+          {' · '}
+          <SmtEventText event={smt.event} fmt={fmt} />
+          {age !== null ? ` Age at the decision: ${Math.floor(age / 60)} min.` : ''}
+        </>
+      ) : null}
+      {smt.correlation ? ` · return correlation ${smt.correlation.value === null ? 'unavailable' : smt.correlation.value.toFixed(3)} (minimum ${smt.correlation.minimum})` : ''}
+      {smt.enforced ? (
+        <>
+          {' · '}
+          <span className={smt.pass ? 'font-semibold text-gain' : 'font-semibold text-warn'}>{smt.pass ? 'SMT check passed' : reasonLabel(smt.reason)}</span>
+        </>
+      ) : smt.cause === 'CANDLE_PENDING' ? (
+        ' · observing only: evaluated when the signal candle is stored; entry not affected'
+      ) : (
+        ` · observing only, entry not affected. Block opposing: ${reasonLabel(smt.hypothetical.BLOCK_OPPOSING.reason)}; Require supporting: ${reasonLabel(smt.hypothetical.REQUIRE_SUPPORTING.reason)}`
       )}
     </span>
   );
@@ -227,6 +264,7 @@ export default async function SignalsPage() {
                     )}
                     {o.entry?.ema && <EmaLine ema={o.entry.ema} fmt={fmt} />}
                     {o.entry?.adx && <AdxLine adx={o.entry.adx} fmt={fmt} />}
+                    {o.entry?.smt && <SmtLine smt={o.entry.smt} fmt={fmt} />}
                   </td>
                   <td className="px-4 py-2.5 text-xs text-muted">
                     {o.exit ? (

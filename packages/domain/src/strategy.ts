@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Decimal, percentDistance, positiveDecimal } from './decimal';
 import { DIRECTIONS } from './orderBlock';
 import { adxDefaults, adxSettingsSchema } from './adx';
+import { smtDefaults, smtSettingsSchema } from './smt';
 
 /** CFG-02 strategy package versions and UI-05 trading pairs (admin configuration). */
 
@@ -87,6 +88,8 @@ const versionCommon = {
    * defaults; when sent, every value is validated (also while disabled), never silently defaulted.
    */
   adxFilter: adxSettingsSchema.default(adxDefaults),
+  /** Optional SMT divergence context. Omitted (older clients) = OFF; every sent value is validated. */
+  smtFilter: smtSettingsSchema.default(smtDefaults),
   /** Approved contract mappings: pairs this version may trade. */
   instrumentIds: z.array(z.uuid()).min(1, 'Approve at least one pair.').max(50)
 };
@@ -133,6 +136,7 @@ export const PAPER_TEMPLATE: Omit<SupertrendVersionDraft, 'instrumentIds'> = {
   permittedDirections: 'BOTH',
   emaFilter: 'OFF',
   adxFilter: adxDefaults(),
+  smtFilter: smtDefaults(),
   oppositePolicy: 'KEEP_OPEN',
   signalMaxAgeSeconds: 120,
   maxPriceDeviationPct: '0.5'

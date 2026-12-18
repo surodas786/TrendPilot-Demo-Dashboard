@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import type { AdxMode, DiConfirmationScope, HullSource, HullVariation, SignalGenerator } from '@trendpilot/domain';
+import type { AdxMode, DiConfirmationScope, HullSource, HullVariation, SignalGenerator, SmtConfig, SmtEvent, SmtEventStatus, SmtGateDetail, SmtMode, SmtState, SmtTimeframe } from '@trendpilot/domain';
 import {
   bigint,
   boolean,
@@ -195,6 +195,19 @@ export const strategyVersions = pgTable(
     adxDiScope: text('adx_di_scope').$type<DiConfirmationScope>().notNull().default('OFF'),
     /** Minimum directional DI difference in DI points (migration 0045). 0 = direction check only. */
     adxMinDiDifference: numeric('adx_min_di_difference', { precision: 5, scale: 2 }).notNull().default('0'),
+    /** Optional SMT divergence context (migration 0050); OFF on every version created before it. */
+    smtMode: text('smt_mode').$type<SmtMode>().notNull().default('OFF'),
+    smtComparisonExchange: text('smt_comparison_exchange'),
+    smtComparisonSymbol: text('smt_comparison_symbol'),
+    smtTimeframe: text('smt_timeframe').$type<SmtTimeframe>().notNull().default('STRATEGY'),
+    smtPivotLeft: integer('smt_pivot_left').notNull().default(2),
+    smtPivotRight: integer('smt_pivot_right').notNull().default(2),
+    smtPairTolerance: integer('smt_pair_tolerance').notNull().default(2),
+    smtMinSwingBps: numeric('smt_min_swing_bps', { precision: 6, scale: 2 }).notNull().default('0'),
+    smtValidity: integer('smt_validity').notNull().default(3),
+    smtCorrelationEnabled: boolean('smt_correlation_enabled').notNull().default(false),
+    smtCorrelationLookback: integer('smt_correlation_lookback').notNull().default(50),
+    smtMinCorrelation: numeric('smt_min_correlation', { precision: 3, scale: 2 }).notNull().default('0.5'),
     oppositePolicy: oppositePolicy('opposite_policy').notNull().default('KEEP_OPEN'),
     signalMaxAgeSeconds: integer('signal_max_age_seconds').notNull().default(120),
     maxPriceDeviationPct: numeric('max_price_deviation_pct', { precision: 10, scale: 4 }).notNull().default('0.5'),
@@ -1285,6 +1298,80 @@ export const adxObservationDecisions = pgTable(
     createdAt: createdAt()
   },
   (t) => [uniqueIndex('adx_observation_decisions_unique').on(t.eventId, t.orderBlockId), index('adx_observation_decisions_version_idx').on(t.strategyVersionId, t.evaluatedAt)]
+);
+
+/* ─────────────────────── SMT divergence (migration 0050) ─────────────────────── */
+
+/**
+ * One row per SMT analysis configuration (smtConfigKey: exchange, canonical pair, timeframe and
+ * parameters). Market data only: shared by every strategy version using it, no investor information.
+ */
+export const smtStates = pgTable('smt_states', {
+  configKey: text('config_key').primaryKey(),
+  config: jsonb('config').$type<SmtConfig>().notNull(),
+  instrumentAId: uuid('instrument_a_id')
+    .notNull()
+    .references(() => instruments.id),
+  instrumentBId: uuid('instrument_b_id')
+    .notNull()
+    .references(() => instruments.id),
+  /** Null until the first synchronized candles were processed. */
+  state: jsonb('state').$type<SmtState>(),
+  source: text('source'),
+  /** Open of the newest synchronized candle processed. */
+  lastCandleOpen: timestamp('last_candle_open', { withTimezone: true }),
+  /** Why processing stopped before the newest closed candle (null = up to date when last run). */
+  cause: text('cause'),
+  causeSymbol: text('cause_symbol'),
+  blockedAt: timestamp('blocked_at', { withTimezone: true }),
+  createdAt: createdAt(),
+  updatedAt: updatedAt()
+});
+
+/** Divergence events. Only ever move ACTIVE → ended; detection and expiry are never rewritten. */
+export const smtEvents = pgTable(
+  'smt_events',
+  {
+    id: text('id').primaryKey(),
+    configKey: text('config_key')
+      .notNull()
+      .references(() => smtStates.configKey),
+    direction: text('direction').$type<'BEARISH' | 'BULLISH'>().notNull(),
+    status: text('status').$type<SmtEventStatus>().notNull(),
+    statusReason: text('status_reason'),
+    detectedAt: timestamp('detected_at', { withTimezone: true }).notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    event: jsonb('event').$type<SmtEvent>().notNull(),
+    createdAt: createdAt()
+  },
+  (t) => [uniqueIndex('smt_events_one_active').on(t.configKey).where(sql`status = 'ACTIVE'`), index('smt_events_config_idx').on(t.configKey, t.detectedAt)]
+);
+
+/** OBSERVE decisions, private to their owner. Never read by order code. */
+export const smtObservations = pgTable(
+  'smt_observations',
+  {
+    eventId: uuid('event_id')
+      .notNull()
+      .references(() => signalEvents.id),
+    orderBlockId: uuid('order_block_id')
+      .notNull()
+      .references(() => orderBlocks.id),
+    ownerId: uuid('owner_id')
+      .notNull()
+      .references(() => users.id),
+    strategyVersionId: uuid('strategy_version_id')
+      .notNull()
+      .references(() => strategyVersions.id),
+    side: text('side').$type<'LONG' | 'SHORT'>().notNull(),
+    detail: jsonb('detail').$type<SmtGateDetail>().notNull(),
+    evaluatedAt: timestamp('evaluated_at', { withTimezone: true }).notNull(),
+    /** Null while the signal candle was not stored yet at the decision. */
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: createdAt()
+  },
+  (t) => [primaryKey({ name: 'smt_observations_pk', columns: [t.eventId, t.orderBlockId] }), index('smt_observations_version_idx').on(t.strategyVersionId, t.evaluatedAt)]
 );
 
 /* ─────────────────────── Step 8: MKT-01/02 public market-data feed ─────────────────────── */
